@@ -42,8 +42,18 @@ public:
     size_t       station_count() const { return stations_.size(); }
     std::wstring station_name(int i) const;
 
+    // Now playing: "Artist - Title" from the file's tags (or the file name / stream title).
+    // now_playing_seq() changes every time the text changes, so callers can poll cheaply.
+    std::string  now_playing() const;
+    unsigned     now_playing_seq() const { return title_seq_.load(); }
+
 private:
     void worker();
+    void publish_title(const std::string& t);
+
+    mutable std::mutex title_mx_;
+    std::string title_;
+    std::atomic<unsigned> title_seq_{0};
 
     LogFn log_ = nullptr;
     std::vector<Station> stations_;

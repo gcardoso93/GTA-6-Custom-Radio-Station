@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace fm {
 namespace {
@@ -32,8 +33,36 @@ DictLookupFn g_orig = nullptr;
 std::atomic<void*> g_template{nullptr};   // a real text object (for the template label)
 std::atomic<void*> g_fake{nullptr};       // our object for kCustomLabel
 uint32_t g_template_label = 0;
-uint8_t* g_mem = nullptr;                 // fake object at +0, name at +0x400
+uint8_t* g_mem = nullptr;                 // fake object at +0, name buffers at +0x400 / +0x800
 bool g_installed = false;
+int g_kind = 0;                           // 1 = UTF-8, 2 = UTF-16 (as the template uses)
+int g_active = 0;                         // which name buffer the fake object points at
+
+constexpr size_t kNameBuf[2] = {0x400, 0x800};   // two 0x400-byte buffers (trampoline is at +0x1000)
+
+// Writes text into name buffer i in the template's encoding. Returns false if it can't be encoded.
+bool write_name(int i, const std::string& text)
+{
+    uint8_t* str = g_mem + kNameBuf[i];
+    memset(str, 0, 0x400);
+    if (g_kind == 1) {
+        size_t n = text.size() < 0x3FF ? text.size() : 0x3FF;
+        while (n > 0 && n < text.size() && ((unsigned char)text[n] & 0xC0) == 0x80) --n;   // whole characters only
+        memcpy(str, text.data(), n);
+        return true;
+    }
+    const int n = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, reinterpret_cast<wchar_t*>(str), 0x1FF);
+    if (n <= 0) {
+        // Too long for the buffer: take the longest prefix that fits.
+        std::wstring w(text.size() + 1, L'\0');
+        const int m = MultiByteToWideChar(CP_UTF8, 0, text.c_str(), -1, w.data(), (int)w.size());
+        if (m <= 0) return false;
+        wchar_t* ws = reinterpret_cast<wchar_t*>(str);
+        wcsncpy(ws, w.c_str(), 0x1FE);
+        ws[0x1FE] = 0;   // the failed call may have left bytes here
+    }
+    return true;
+}
 
 void* __fastcall detour(uint32_t dict, uint32_t hash)
 {
@@ -145,19 +174,27 @@ bool text_hook_build(LogFn L, const std::string& name)
     L("text: template text at +%02X (%s): \"%s\"", field, kind == 1 ? "UTF-8" : "UTF-16", preview);
 
     uint8_t* fake = g_mem;
-    uint8_t* str = g_mem + 0x400;
     memset(g_mem, 0, 0x1000);
     memcpy(fake, obj, 0x10);   // vtable + text pointer only
-    if (kind == 1) {
-        strncpy(reinterpret_cast<char*>(str), name.c_str(), 0x3FF);
-    } else {
-        const int n = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, reinterpret_cast<wchar_t*>(str), 0x1FF);
-        if (n <= 0) return false;
-    }
-    const uint64_t sp = (uint64_t)(uintptr_t)str;
+    g_kind = kind;
+    g_active = 0;
+    if (!write_name(0, name)) return false;
+    const uint64_t sp = (uint64_t)(uintptr_t)(g_mem + kNameBuf[0]);
     memcpy(fake + field, &sp, 8);
     g_fake = fake;
     L("text: Custom label %08X now reads \"%s\"", kCustomLabel, name.c_str());
+    return true;
+}
+
+bool text_hook_set(const std::string& text)
+{
+    if (!g_fake.load() || !g_kind || text.empty()) return false;
+    // Fill the buffer the game is NOT reading, then switch the text pointer in one aligned
+    // 8-byte store, so a lookup on another thread sees either the old or the new name.
+    const int next = g_active ^ 1;
+    if (!write_name(next, text)) return false;
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(g_mem + 8), (LONG64)(uintptr_t)(g_mem + kNameBuf[next]));
+    g_active = next;
     return true;
 }
 

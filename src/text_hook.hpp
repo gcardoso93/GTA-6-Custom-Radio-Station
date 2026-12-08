@@ -17,6 +17,9 @@ bool text_hook_have_template();
 // Builds Custom's text object once a template has been seen. Returns true when Custom has a name.
 bool text_hook_build(LogFn log, const std::string& name);
 bool text_hook_ready();
+// Changes Custom's label text after text_hook_build succeeded (game thread). The game may keep
+// showing the old text until the radio wheel is opened again.
+bool text_hook_set(const std::string& text);
 // Stop answering Custom's label (falls back to the game's normal lookup).
 void text_hook_disable();
 

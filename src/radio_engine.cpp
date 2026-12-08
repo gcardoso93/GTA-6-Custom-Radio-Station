@@ -6,6 +6,7 @@
 // Streams use WinHTTP, so both http:// and https:// station URLs work.
 
 #include "radio_engine.hpp"
+#include "tags.hpp"
 
 #include <windows.h>
 #include <mmsystem.h>
@@ -142,7 +143,13 @@ std::unique_ptr<Source> open_file(const std::wstring& path)
     std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
     const size_t dot = name.find_last_of(L'.');
     if (dot != std::wstring::npos) name.resize(dot);
-    s->title = narrow(name);
+    // Title / artist from the file's tags; the file name when it has none.
+    TrackTags tags;
+    if (FILE* tf = _wfopen(path.c_str(), L"rb")) {
+        read_tags(tf, tags);
+        fclose(tf);
+    }
+    s->title = format_track(tags, narrow(name));
     s->title_changed = true;
     return s;
 }
@@ -536,6 +543,20 @@ std::wstring RadioEngine::station_name(int i) const
     return (i >= 0 && i < (int)stations_.size()) ? stations_[i].name : L"";
 }
 
+void RadioEngine::publish_title(const std::string& t)
+{
+    std::lock_guard<std::mutex> lk(title_mx_);
+    if (t == title_) return;
+    title_ = t;
+    title_seq_++;
+}
+
+std::string RadioEngine::now_playing() const
+{
+    std::lock_guard<std::mutex> lk(title_mx_);
+    return title_;
+}
+
 void RadioEngine::worker()
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -617,6 +638,7 @@ void RadioEngine::worker()
             cur_rate_ = src->rate;
             log_("custom-radio: [%s] %s", narrow(s.name).c_str(), src->title.c_str());
             src->title_changed = false;
+            publish_title(src->title);
             if (!out.matches(src->channels, src->rate) && !out.open(src->channels, src->rate)) {
                 log_("custom-radio: could not open audio output (%u Hz, %u ch)", src->rate, src->channels);
                 src.reset();
@@ -639,6 +661,7 @@ void RadioEngine::worker()
         if (src->title_changed) {
             src->title_changed = false;
             log_("custom-radio: [%s] %s", narrow(stations_[src_station].name).c_str(), src->title.c_str());
+            publish_title(src->title);
         }
         if (got > 0) { out.submit(got, volume_.load()); played += got; }
         if (got < frames && station_gen_.load() == src_gen) {
