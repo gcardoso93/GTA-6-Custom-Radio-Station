@@ -67,7 +67,7 @@ The mod doesn't change any game files or saves; everything happens in memory whi
 ## How to use
 
 - **Pick Custom on the radio wheel** in any car to hear your music. Pick another station to switch back.
-- Custom **pauses** when you pause the game, get out of the car or switch away from the game window,
+- Custom **pauses** when you pause the game, get out of the car, turn the car radio off or switch away from the game window,
   and resumes where it left off.
 - After you **load a save**, your car goes back to Custom if that was your last choice.
 - The music only plays while you're in a vehicle.
@@ -112,6 +112,7 @@ with `;` are comments.
 | `volume` | `35` | Starting volume, `0`-`100`. |
 | `shuffle` | `1` | `1` = play Local Music in random order (each song once before any repeats), `0` = folder order. |
 | `pause_when_unfocused` | `1` | `1` = pause when you switch away from the game window. |
+| `respect_turn_off` | `1` | `1` = Custom stops when you turn the car radio off with the wheel's Turn Off button, and plays again when you turn it on. |
 | `mute_game_radio` | `1` | `1` = turn the car's own radio volume down while Custom plays. Not needed in `wheel` mode, since Custom has no songs of its own; set `0` if a car's radio ever stays quieter than usual. |
 | `silence_clone` | `1` | `1` = Custom has no game songs of its own, so only your music plays. Leave on. |
 | `song_lines` | `1` | `1` = show the song title and artist on the radio wheel's own song lines (the smaller text under the station name), like the game's stations. Needs `custom_text=1`. |

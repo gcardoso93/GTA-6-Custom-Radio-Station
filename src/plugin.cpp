@@ -81,6 +81,7 @@ struct Config {
     bool wheel_mode = true;          // mode=wheel: Custom station on the radio wheel
     std::string station_name = "Custom";
     bool silence_clone = true;
+    bool respect_turn_off = true;        // wheel mode: Custom stops while the car radio is turned off
     bool custom_text = true;
     int  station_icon = 0;
     bool mute_game_radio = true;
@@ -127,6 +128,8 @@ const char kDefaultIni[] =
     "shuffle=1\n"
     "volume=35\n"
     "pause_when_unfocused=1\n"
+    "; wheel mode: 1 = Custom stops when you turn the car radio off (the wheel's Turn Off button)\n"
+    "respect_turn_off=1\n"
     "; wheel mode: 1 = show the song title and artist on the radio wheel's own song lines\n"
     "; (the smaller text under the station name), like the game's stations. Needs custom_text=1.\n"
     "song_lines=1\n"
@@ -307,6 +310,7 @@ Config load_config(const std::wstring& path)
         else if (k == "STATION_NAME") c.station_name = v;
         else if (k == "CUSTOM_TEXT") c.custom_text = atoi(v.c_str()) != 0;
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
+        else if (k == "RESPECT_TURN_OFF") c.respect_turn_off = atoi(v.c_str()) != 0;
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
         else if (k == "MUTE_GAME_RADIO") c.mute_game_radio = atoi(v.c_str()) != 0;
         else if (k == "SHUFFLE") c.shuffle = atoi(v.c_str()) != 0;
@@ -545,6 +549,7 @@ bool g_active = false;                 // Custom audio currently playing
 vise::NativeHandle g_muted_veh{};      // vehicle whose radio we silenced
 double g_mute_timer = 0.0;
 uint32_t g_last_station_hash = 0xFFFFFFFFu;
+int32_t g_last_radio_power = -1;
 bool g_logged_mute_result = false;
 
 constexpr uint32_t kRadioOffHash = 0x077E9145u;   // joaat("OFF"), per VISE RE docs
@@ -719,12 +724,18 @@ void VISE_CALL on_tick(void*, double dt)
     if (g_cfg.wheel_mode) {
         if (in_vehicle) {
             const uint32_t h = inv.call<uint32_t>(N::AUDIO::_GET_PLAYER_RADIO_STATION_HASH);
-            if (h != g_last_station_hash) {
-                logf("custom-radio: game radio station %08X%s (wheel current=clone: %d)", h,
-                     h == fm::kCustomHash ? " = Custom" : "", fm::wheel_custom_is_current() ? 1 : 0);
+            // The car radio's power (the wheel's Turn Off / Turn On button). With the second
+            // argument true, the native returns the vehicle radio emitter's state byte
+            // (+0x3D7 on 1.0.2.1); bit 0 = on. The station hash alone does not change.
+            const int32_t power = inv.call<int32_t>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, veh, true);
+            const bool radio_on = (power & 1) != 0;
+            if (h != g_last_station_hash || power != g_last_radio_power) {
+                logf("custom-radio: game radio station %08X%s, radio %s (state %02X)", h,
+                     h == fm::kCustomHash ? " = Custom" : "", radio_on ? "on" : "OFF", (unsigned)power & 0xFF);
                 g_last_station_hash = h;
+                g_last_radio_power = power;
             }
-            selected = h == fm::kCustomHash || g_custom_on;
+            selected = (h == fm::kCustomHash && (radio_on || !g_cfg.respect_turn_off)) || g_custom_on;
             // The wheel's song lines: only this vehicle, and only while it is tuned to Custom.
             if (h == fm::kCustomHash) fm::song_hook_set_vehicle(veh.lo, veh.hi);
             else fm::song_hook_set_vehicle(0, 0);
