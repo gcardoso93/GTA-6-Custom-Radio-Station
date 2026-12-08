@@ -90,6 +90,11 @@ game's own controls.
 Custom plays the music files in `plugins\gta6-custom-radio\music\` (MP3, FLAC, WAV, OGG).
 Sub-folders are scanned too. Restart the game after adding music, because the folder is read at startup.
 
+Song names come from the files' own tags (ID3 in MP3, Vorbis comments in FLAC and OGG, INFO or ID3
+in WAV) and show as **Artist - Title**. A file without tags shows its file name instead. The song
+playing on Custom is shown on the radio wheel next to the station name (see `show_song`) and written
+to `radio.log`.
+
 ---
 
 ## Settings (`plugins\gta6-custom-radio\radio.ini`)
@@ -109,6 +114,9 @@ with `;` are comments.
 | `pause_when_unfocused` | `1` | `1` = pause when you switch away from the game window. |
 | `mute_game_radio` | `1` | `1` = turn the car's own radio volume down while Custom plays. Not needed in `wheel` mode, since Custom has no songs of its own; set `0` if a car's radio ever stays quieter than usual. |
 | `silence_clone` | `1` | `1` = Custom has no game songs of its own, so only your music plays. Leave on. |
+| `show_song` | `1` | `1` = show the song playing on Custom next to its name on the radio wheel, like `My Playlist \| Artist - Title`. Needs `custom_text=1`. The wheel may only pick up a new song the next time you open it. |
+| `song_separator` | `" \| "` | Text between the station name and the song. Keep the quotes if you want spaces at the ends. |
+| `song_max_chars` | `40` | Longest song text on the wheel, in characters; longer names end in `...`. `0` = no limit. |
 | `custom_text` | `1` | `1` = Custom has its own name. `0` = safe mode: Custom shows a hidden station's name instead (use only if the game has trouble loading). |
 
 ### Keyboard
