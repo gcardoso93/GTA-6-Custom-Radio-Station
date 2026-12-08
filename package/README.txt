@@ -79,6 +79,11 @@ Your music
 Custom plays the music files in plugins\gta6-custom-radio\music\ (MP3, FLAC, WAV, OGG).
 Sub-folders are scanned too. Restart the game after adding music, because the folder is read at startup.
 
+Song names come from the files' own tags (ID3 in MP3, Vorbis comments in FLAC and OGG, INFO or ID3
+in WAV) and show as "Artist - Title". A file without tags shows its file name instead. The song
+playing on Custom is shown on the radio wheel next to the station name (see show_song) and written
+to radio.log.
+
 SETTINGS (PLUGINS\GTA6-CUSTOM-RADIO\RADIO.INI)
 ------------------------------------
 
@@ -118,6 +123,18 @@ General
 
   silence_clone   (default: 1)
       1 = Custom has no game songs of its own, so only your music plays. Leave on.
+
+  show_song   (default: 1)
+      1 = show the song playing on Custom on the radio wheel. Needs custom_text=1.
+
+  wheel_text   (default: "{station} | {song}")
+      What Custom's wheel label says while a song plays. {station} = station_name, {title} and
+      {artist} come from the file's tags, {song} = Artist - Title. ~n~ starts a new line if the
+      game supports it, e.g. "{station}~n~{title}~n~{artist}".
+
+  song_max_chars   (default: 40)
+      Longest title, artist or song on the wheel, in characters; longer names end in "...".
+      0 = no limit.
 
   custom_text   (default: 1)
       1 = Custom has its own name. 0 = safe mode: Custom shows a hidden station's name
