@@ -727,13 +727,20 @@ void VISE_CALL on_tick(void*, double dt)
             // The car radio's power (the wheel's Turn Off / Turn On button). With the second
             // argument true, the native returns the vehicle radio emitter's state byte
             // (+0x3D7 on 1.0.2.1); bit 0 = on. The station hash alone does not change.
+            // With false it also asks the emitter's own is-on check (vtable +0x68). Right after
+            // getting into a car the state byte already reads on while the radio is still off (the
+            // wheel shows OFF); the emitter check only turns on with the radio itself. Need both.
             const int32_t power = inv.call<int32_t>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, veh, true);
-            const bool radio_on = (power & 1) != 0;
-            if (h != g_last_station_hash || power != g_last_radio_power) {
-                logf("custom-radio: game radio station %08X%s, radio %s (state %02X)", h,
-                     h == fm::kCustomHash ? " = Custom" : "", radio_on ? "on" : "OFF", (unsigned)power & 0xFF);
+            const bool power_v = inv.call<bool>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, veh, false);
+            const bool radio_on = (power & 1) != 0 && power_v;
+            static int s_last_power_v = -1;
+            if (h != g_last_station_hash || power != g_last_radio_power || (int)power_v != s_last_power_v) {
+                logf("custom-radio: game radio station %08X%s, radio %s (state %02X, emitter check %d)", h,
+                     h == fm::kCustomHash ? " = Custom" : "", radio_on ? "on" : "OFF", (unsigned)power & 0xFF,
+                     power_v ? 1 : 0);
                 g_last_station_hash = h;
                 g_last_radio_power = power;
+                s_last_power_v = power_v ? 1 : 0;
             }
             selected = (h == fm::kCustomHash && (radio_on || !g_cfg.respect_turn_off)) || g_custom_on;
             // The wheel's song lines: only this vehicle, and only while it is tuned to Custom.
