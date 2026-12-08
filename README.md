@@ -114,9 +114,9 @@ with `;` are comments.
 | `pause_when_unfocused` | `1` | `1` = pause when you switch away from the game window. |
 | `mute_game_radio` | `1` | `1` = turn the car's own radio volume down while Custom plays. Not needed in `wheel` mode, since Custom has no songs of its own; set `0` if a car's radio ever stays quieter than usual. |
 | `silence_clone` | `1` | `1` = Custom has no game songs of its own, so only your music plays. Leave on. |
-| `show_song` | `1` | `1` = show the song playing on Custom next to its name on the radio wheel, like `My Playlist \| Artist - Title`. Needs `custom_text=1`. The wheel may only pick up a new song the next time you open it. |
-| `song_separator` | `" \| "` | Text between the station name and the song. Keep the quotes if you want spaces at the ends. |
-| `song_max_chars` | `40` | Longest song text on the wheel, in characters; longer names end in `...`. `0` = no limit. |
+| `show_song` | `1` | `1` = show the song playing on Custom on the radio wheel. Needs `custom_text=1`. |
+| `wheel_text` | `"{station} \| {song}"` | What Custom's wheel label says while a song plays. `{station}` = `station_name`, `{title}` and `{artist}` come from the file's tags, `{song}` = `Artist - Title`. `~n~` starts a new line if the game supports it, e.g. `"{station}~n~{title}~n~{artist}"`. |
+| `song_max_chars` | `40` | Longest title, artist or song on the wheel, in characters; longer names end in `...`. `0` = no limit. |
 | `custom_text` | `1` | `1` = Custom has its own name. `0` = safe mode: Custom shows a hidden station's name instead (use only if the game has trouble loading). |
 
 ### Keyboard
@@ -133,7 +133,7 @@ a letter or digit, `[` `]` `-` `=` `,`, or a key code like `0x77`. Leave empty t
 | `key_vol_down` | `[` | Volume down |
 | `key_shuffle` | (empty) | Shuffle on / off |
 | `key_toggle` | `F8` | Custom on / off (mainly for `hotkey` mode) |
-| `key_probe` | `F7` | Diagnostics: write radio-wheel details to `radio.log` |
+| `key_probe` | `F7` | Diagnostics: write radio-wheel details to `radio.log`, then record the text the game looks up for 4 seconds |
 
 ### Controller (Xbox / XInput)
 
