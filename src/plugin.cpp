@@ -82,6 +82,7 @@ struct Config {
     std::string station_name = "Custom";
     bool silence_clone = true;
     bool respect_turn_off = true;        // wheel mode: Custom stops while the car radio is turned off
+    bool live_radio = false;             // behave like a real station (no controls, keeps playing)
     bool custom_text = true;
     int  station_icon = 0;
     bool mute_game_radio = true;
@@ -130,6 +131,9 @@ const char kDefaultIni[] =
     "pause_when_unfocused=1\n"
     "; wheel mode: 1 = Custom stops when you turn the car radio off (the wheel's Turn Off button)\n"
     "respect_turn_off=1\n"
+    "; 1 = live radio, like the game's stations: Custom keeps playing while you're not listening\n"
+    "; (you tune back in mid-song), and the song, pause, volume and shuffle controls are off\n"
+    "live_radio=0\n"
     "; wheel mode: 1 = show the song title and artist on the radio wheel's own song lines\n"
     "; (the smaller text under the station name), like the game's stations. Needs custom_text=1.\n"
     "song_lines=1\n"
@@ -311,6 +315,7 @@ Config load_config(const std::wstring& path)
         else if (k == "CUSTOM_TEXT") c.custom_text = atoi(v.c_str()) != 0;
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
         else if (k == "RESPECT_TURN_OFF") c.respect_turn_off = atoi(v.c_str()) != 0;
+        else if (k == "LIVE_RADIO") c.live_radio = atoi(v.c_str()) != 0;
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
         else if (k == "MUTE_GAME_RADIO") c.mute_game_radio = atoi(v.c_str()) != 0;
         else if (k == "SHUFFLE") c.shuffle = atoi(v.c_str()) != 0;
@@ -546,6 +551,8 @@ std::string wheel_label(const fm::NowPlaying& np)
 constexpr uint32_t kTemplateLabel = 0xFD094486u;   // a real label, only read as a model
 double g_wheel_retry = 0.0;
 bool g_active = false;                 // Custom audio currently playing
+bool g_heard = false;                  // live radio: Custom has played at least once
+double g_away = 0.0;                   // live radio: game seconds Custom went unheard
 vise::NativeHandle g_muted_veh{};      // vehicle whose radio we silenced
 double g_mute_timer = 0.0;
 uint32_t g_last_station_hash = 0xFFFFFFFFu;
@@ -607,17 +614,20 @@ void VISE_CALL on_tick(void*, double dt)
     if (ped.valid()) veh = inv.call<vise::NativeHandle>(N::PED::GET_VEHICLE_PED_IS_USING, ped, false);
     const bool in_vehicle = veh.valid();
 
-    // Input.
-    const bool k_toggle = g_keys.pressed(g_cfg.key_toggle, focused) || pad_combo(g_cfg.pad_toggle);
-    const bool k_next = g_keys.pressed(g_cfg.key_next, focused) || pad_combo(g_cfg.pad_next);
-    const bool k_prev = g_keys.pressed(g_cfg.key_prev, focused) || pad_combo(g_cfg.pad_prev);
-    const bool k_pause = g_keys.pressed(g_cfg.key_pause, focused) || pad_combo(g_cfg.pad_pause);
-    const bool k_ntrack = g_keys.pressed(g_cfg.key_next_track, focused) || pad_combo(g_cfg.pad_next_track);
-    const bool k_ptrack = g_keys.pressed(g_cfg.key_prev_track, focused) || pad_combo(g_cfg.pad_prev_track);
+    // Input. Live radio (like the game's stations): no song, pause, volume or shuffle controls;
+    // in wheel mode not the toggle either (the wheel and its Turn Off button do that).
+    const bool ctl = !g_cfg.live_radio;
+    const bool ctl_toggle = !(g_cfg.live_radio && g_cfg.wheel_mode);
+    const bool k_toggle = ctl_toggle && (g_keys.pressed(g_cfg.key_toggle, focused) || pad_combo(g_cfg.pad_toggle));
+    const bool k_next = ctl && (g_keys.pressed(g_cfg.key_next, focused) || pad_combo(g_cfg.pad_next));
+    const bool k_prev = ctl && (g_keys.pressed(g_cfg.key_prev, focused) || pad_combo(g_cfg.pad_prev));
+    const bool k_pause = ctl && (g_keys.pressed(g_cfg.key_pause, focused) || pad_combo(g_cfg.pad_pause));
+    const bool k_ntrack = ctl && (g_keys.pressed(g_cfg.key_next_track, focused) || pad_combo(g_cfg.pad_next_track));
+    const bool k_ptrack = ctl && (g_keys.pressed(g_cfg.key_prev_track, focused) || pad_combo(g_cfg.pad_prev_track));
     const bool k_probe = g_keys.pressed(g_cfg.key_probe, focused) || pad_combo(g_cfg.pad_probe);
-    const bool k_up = g_keys.pressed(g_cfg.key_vol_up, focused) || pad_combo(g_cfg.pad_vol_up);
-    const bool k_down = g_keys.pressed(g_cfg.key_vol_down, focused) || pad_combo(g_cfg.pad_vol_down);
-    const bool k_shuffle = g_keys.pressed(g_cfg.key_shuffle, focused) || pad_combo(g_cfg.pad_shuffle);
+    const bool k_up = ctl && (g_keys.pressed(g_cfg.key_vol_up, focused) || pad_combo(g_cfg.pad_vol_up));
+    const bool k_down = ctl && (g_keys.pressed(g_cfg.key_vol_down, focused) || pad_combo(g_cfg.pad_vol_down));
+    const bool k_shuffle = ctl && (g_keys.pressed(g_cfg.key_shuffle, focused) || pad_combo(g_cfg.pad_shuffle));
     if (k_shuffle) {
         g_cfg.shuffle = !g_cfg.shuffle;
         g_engine.set_shuffle(g_cfg.shuffle);
@@ -786,8 +796,18 @@ void VISE_CALL on_tick(void*, double dt)
 
     const bool active = selected && in_vehicle && !g_user_paused && !g_game_paused &&
                         (focused || !g_cfg.pause_unfocused);
+    // Live radio: the station keeps going while nobody listens (out of the car, another station,
+    // radio off, game in the background), but not while the game itself is paused. The engine
+    // catches up on that time when Custom plays again. Short breaks (a glance at the radio wheel, a
+    // quick off/on) just resume: skipping a few seconds would only sound like a glitch.
+    if (g_cfg.live_radio && g_heard && !active && !g_game_paused) g_away += dt;
     if (active != g_active) {
         g_active = active;
+        if (active && g_cfg.live_radio) {
+            if (g_away >= 10.0) g_engine.skip_ahead(g_away);
+            g_away = 0.0;
+            g_heard = true;
+        }
         g_engine.set_playing(active);
     }
 
@@ -886,13 +906,16 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 
     g_state_path = dir + L"\\state.ini";
     load_state();
+    g_engine.set_live(g_cfg.live_radio);
     g_engine.start(&logf, std::move(stations), std::move(files), g_cfg.shuffle, g_cfg.volume, 0);
     logf("custom-radio: remembered: last choice %s", g_last_custom ? "Custom" : "another station");
     g_engine_started = true;
 
     if (api.register_tick(&on_tick, nullptr, &g_tick) == VISE_OK) {
         g_tick_registered = true;
-        logf("custom-radio: ready. %s", g_cfg.wheel_mode ? "Pick Custom on the radio wheel in a vehicle (F8 also toggles)."
+        logf("custom-radio: ready. %s", g_cfg.wheel_mode
+                                       ? (g_cfg.live_radio ? "Pick Custom on the radio wheel in a vehicle (live radio: no keys)."
+                                                           : "Pick Custom on the radio wheel in a vehicle (F8 also toggles).")
                                    : g_cfg.radio_off_mode ? "Set the radio wheel to OFF in a vehicle to hear Custom."
                                    : "In a vehicle press the toggle key (default F8).");
         logf("custom-radio: radio wheel probe: in a vehicle with the radio on a station, press F7 / RB+Back");

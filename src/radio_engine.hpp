@@ -41,6 +41,10 @@ public:
     void prev_track();                // local music: previous file (restart if >3 s in); stream: previous station
     void change_volume(int delta);
     void set_shuffle(bool on) { shuffle_ = on; reshuffle_req_ = true; }
+    // Live radio: Custom behaves like a real station. The first song joins in the middle, and
+    // skip_ahead() tells the engine how long nobody listened; it catches up when playback resumes.
+    void set_live(bool on) { live_ = on; }
+    void skip_ahead(double seconds) { if (seconds > 0) skip_ms_ += (long long)(seconds * 1000.0); }
     void heartbeat();                 // called every game tick; audio pauses if ticks stop (game paused)
 
     int          volume() const { return volume_.load(); }
@@ -75,6 +79,8 @@ private:
     std::atomic<int>  station_gen_{0};   // bumped on station change / skip
     std::atomic<unsigned long long> hb_ms_{0};
     std::atomic<int>  track_cmd_{0};     // 0 = next file, 2 = previous file
+    std::atomic<bool> live_{false};
+    std::atomic<long long> skip_ms_{0};  // live radio: time to catch up on at the next resume
     bool is_stream(int i) const { return i >= 0 && i < (int)stations_.size() && !stations_[i].url.empty(); }
 };
 

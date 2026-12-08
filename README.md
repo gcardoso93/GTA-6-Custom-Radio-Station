@@ -83,7 +83,7 @@ The mod doesn't change any game files or saves; everything happens in memory whi
 | Custom on / off without the wheel | (not set) | F8 |
 
 The song and pause buttons only work while Custom is playing, so they don't get in the way of the
-game's own controls.
+game's own controls. With `live_radio=1` none of these controls are used, like on the game's stations.
 
 ### Your music
 
@@ -113,6 +113,7 @@ with `;` are comments.
 | `shuffle` | `1` | `1` = play Local Music in random order (each song once before any repeats), `0` = folder order. |
 | `pause_when_unfocused` | `1` | `1` = pause when you switch away from the game window. |
 | `respect_turn_off` | `1` | `1` = Custom stops when you turn the car radio off with the wheel's Turn Off button, and plays again when you turn it on. |
+| `live_radio` | `0` | `1` = live radio, like the game's stations: Custom keeps playing while you're not listening, so you tune back in mid-song (or a few songs later), and the first song starts somewhere in the middle. The song, pause, volume and shuffle controls are off. Time in the pause menu doesn't count, and breaks under 10 seconds (a glance at the radio wheel) just resume. |
 | `mute_game_radio` | `1` | `1` = turn the car's own radio volume down while Custom plays. Not needed in `wheel` mode, since Custom has no songs of its own; set `0` if a car's radio ever stays quieter than usual. |
 | `silence_clone` | `1` | `1` = Custom has no game songs of its own, so only your music plays. Leave on. |
 | `song_lines` | `1` | `1` = show the song title and artist on the radio wheel's own song lines (the smaller text under the station name), like the game's stations. Needs `custom_text=1`. |

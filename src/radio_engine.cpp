@@ -71,11 +71,18 @@ struct Source {
     bool title_changed = false;
     // Returns frames written (interleaved s16). 0 = end of source / error.
     virtual size_t read(int16_t* out, size_t frames) = 0;
+    // Live radio: length in frames (0 = unknown, e.g. a stream) and jumping to a frame.
+    // prepare() does any one-off work that makes both cheap; call it right after opening.
+    virtual void prepare() {}
+    virtual uint64_t length() { return 0; }
+    virtual bool seek(uint64_t) { return false; }
 };
 
 struct Mp3File : Source {
     drmp3 mp3{};
     bool ok = false;
+    std::vector<drmp3_seek_point> seek_points;
+    uint64_t frames = 0;
     explicit Mp3File(const std::wstring& p)
     {
         ok = drmp3_init_file_w(&mp3, p.c_str(), nullptr) != 0;
@@ -83,6 +90,23 @@ struct Mp3File : Source {
     }
     ~Mp3File() override { if (ok) drmp3_uninit(&mp3); }
     size_t read(int16_t* o, size_t f) override { return ok ? (size_t)drmp3_read_pcm_frames_s16(&mp3, f, o) : 0; }
+    // Without a seek table dr_mp3 seeks by decoding everything up to the target. Building the table
+    // only parses frame headers, and is cheapest at the start of the file (it seeks back afterwards).
+    void prepare() override
+    {
+        if (!ok || !seek_points.empty()) return;
+        drmp3_uint32 n = 256;
+        seek_points.resize(n);
+        if (drmp3_calculate_seek_points(&mp3, &n, seek_points.data()) && n > 0) {
+            seek_points.resize(n);
+            drmp3_bind_seek_table(&mp3, n, seek_points.data());
+        } else {
+            seek_points.clear();
+        }
+        frames = drmp3_get_pcm_frame_count(&mp3);
+    }
+    uint64_t length() override { prepare(); return frames; }
+    bool seek(uint64_t f) override { return ok && drmp3_seek_to_pcm_frame(&mp3, f); }
 };
 
 struct FlacFile : Source {
@@ -94,6 +118,8 @@ struct FlacFile : Source {
     }
     ~FlacFile() override { if (fl) drflac_close(fl); }
     size_t read(int16_t* o, size_t f) override { return fl ? (size_t)drflac_read_pcm_frames_s16(fl, f, o) : 0; }
+    uint64_t length() override { return fl ? fl->totalPCMFrameCount : 0; }
+    bool seek(uint64_t f) override { return fl && drflac_seek_to_pcm_frame(fl, f); }
 };
 
 struct WavFile : Source {
@@ -106,6 +132,8 @@ struct WavFile : Source {
     }
     ~WavFile() override { if (ok) drwav_uninit(&wav); }
     size_t read(int16_t* o, size_t f) override { return ok ? (size_t)drwav_read_pcm_frames_s16(&wav, f, o) : 0; }
+    uint64_t length() override { return ok ? wav.totalPCMFrameCount : 0; }
+    bool seek(uint64_t f) override { return ok && drwav_seek_to_pcm_frame(&wav, f); }
 };
 
 struct OggFile : Source {
@@ -128,9 +156,11 @@ struct OggFile : Source {
         if (!v) return 0;
         return (size_t)stb_vorbis_get_samples_short_interleaved(v, (int)channels, o, (int)(f * channels));
     }
+    uint64_t length() override { return v ? (uint64_t)stb_vorbis_stream_length_in_samples(v) : 0; }
+    bool seek(uint64_t f) override { return v && f <= 0xFFFFFFFFull && stb_vorbis_seek(v, (unsigned)f) != 0; }
 };
 
-std::unique_ptr<Source> open_file(const std::wstring& path)
+std::unique_ptr<Source> open_file(const std::wstring& path, bool live)
 {
     const std::wstring l = lower(path);
     auto ends = [&](const wchar_t* e) { const size_t n = wcslen(e); return l.size() >= n && l.compare(l.size() - n, n, e) == 0; };
@@ -155,6 +185,7 @@ std::unique_ptr<Source> open_file(const std::wstring& path)
     s->song = tags.title.empty() ? narrow(name) : tags.title;
     s->artist = tags.title.empty() ? std::string() : tags.artist;
     s->title_changed = true;
+    if (live) s->prepare();
     return s;
 }
 
@@ -589,6 +620,70 @@ void RadioEngine::worker()
     auto paused_since = std::chrono::steady_clock::now();
     bool was_playing = false;
     int fail_streak = 0;
+    bool live_joined = false;    // live radio: the first song starts somewhere in the middle
+
+    // Local music: the next file in the play order (unreadable files are skipped).
+    auto open_next_local = [&] {
+        for (size_t tries = 0; tries < files_.size() && !src; ++tries) {
+            if (order_pos >= order.size()) reshuffle();
+            cur_pos = order_pos;
+            const std::wstring& f = files_[order[order_pos++]];
+            src = open_file(f, live_.load());
+            if (!src) log_("custom-radio: skipped unreadable file %s", narrow(f).c_str());
+        }
+    };
+    // A new source starts: log it, publish its title, make sure the output matches its format.
+    auto begin_source = [&](const Station& s) -> bool {
+        played = 0;
+        cur_rate_ = src->rate;
+        log_("custom-radio: [%s] %s", narrow(s.name).c_str(), src->title.c_str());
+        src->title_changed = false;
+        publish_title(src->title, src->song, src->artist);
+        if (!out.matches(src->channels, src->rate) && !out.open(src->channels, src->rate)) {
+            log_("custom-radio: could not open audio output (%u Hz, %u ch)", src->rate, src->channels);
+            src.reset();
+            return false;
+        }
+        return true;
+    };
+    // Live radio: the station kept playing while nobody listened. Move ahead by skip_ms through the
+    // current song and, past its end, the following ones (at most 40; then a random spot in the next).
+    auto catch_up = [&](const Station& s, long long skip_ms) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const long long asked = skip_ms;
+        int songs = 0;
+        out.flush();   // the ~0.3 s queued before the pause is old news
+        while (skip_ms > 0 && src) {
+            const uint64_t len = src->length();
+            if (!len || !src->rate) break;   // length unknown: carry on where it was
+            const uint64_t skip_f = (uint64_t)skip_ms * src->rate / 1000;
+            if (played + skip_f < len) {
+                if (src->seek(played + skip_f)) played += skip_f;
+                skip_ms = 0;
+                break;
+            }
+            skip_ms -= (long long)((len - std::min(played, len)) * 1000 / src->rate);
+            src.reset();
+            if (++songs > 40) break;
+            open_next_local();
+            played = 0;
+        }
+        if (!src) open_next_local();
+        if (src && songs > 40) {   // a long time away: somewhere in this song
+            const uint64_t len = src->length();
+            if (len > 10) {
+                const uint64_t f = (uint64_t)(rng() % (len * 8 / 10));
+                if (src->seek(f)) played = f;
+            }
+        }
+        if (src && songs > 0) {
+            const uint64_t pos = played;
+            if (!begin_source(s)) return;
+            played = pos;
+        }
+        log_("custom-radio: live radio: %lld s passed, %d song(s) on (%lld ms)", asked / 1000, songs,
+             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    };
 
     while (!quit_) {
         if (stations_.empty()) { Sleep(200); continue; }
@@ -619,14 +714,7 @@ void RadioEngine::worker()
                     const bool restart = cur_rate_ && played > (uint64_t)cur_rate_ * 3;
                     order_pos = restart ? cur_pos : (cur_pos > 0 ? cur_pos - 1 : 0);
                 }
-                // Local music: next file in the play order; skip unreadable files.
-                for (size_t tries = 0; tries < files_.size() && !src; ++tries) {
-                    if (order_pos >= order.size()) reshuffle();
-                    cur_pos = order_pos;
-                    const std::wstring& f = files_[order[order_pos++]];
-                    src = open_file(f);
-                    if (!src) log_("custom-radio: skipped unreadable file %s", narrow(f).c_str());
-                }
+                open_next_local();
             } else {
                 src = open_stream(s.url, log_, &station_gen_, gen);
             }
@@ -641,17 +729,30 @@ void RadioEngine::worker()
                 continue;
             }
             fail_streak = 0;
-            played = 0;
-            cur_rate_ = src->rate;
-            log_("custom-radio: [%s] %s", narrow(s.name).c_str(), src->title.c_str());
-            src->title_changed = false;
-            publish_title(src->title, src->song, src->artist);
-            if (!out.matches(src->channels, src->rate) && !out.open(src->channels, src->rate)) {
-                log_("custom-radio: could not open audio output (%u Hz, %u ch)", src->rate, src->channels);
-                src.reset();
+            if (!begin_source(s)) {
                 Sleep(1000);
                 continue;
             }
+            // Live radio: tuning in for the first time joins a song already in progress.
+            if (live_.load() && s.url.empty() && !live_joined) {
+                live_joined = true;
+                skip_ms_ = 0;   // nothing to catch up on yet
+                const uint64_t len = src->length();
+                if (len > 10) {
+                    const uint64_t f = (uint64_t)(rng() % (len * 8 / 10));
+                    if (src->seek(f)) {
+                        played = f;
+                        log_("custom-radio: live radio: joined at %llu s", (unsigned long long)(f / src->rate));
+                    }
+                }
+            }
+        }
+
+        // Live radio: catch up on the time that passed while nobody was listening.
+        if (live_.load() && src && stations_[src_station].url.empty()) {
+            const long long skip = skip_ms_.exchange(0);
+            if (skip > 0) catch_up(stations_[src_station], skip);
+            if (!src) continue;
         }
 
         if (!was_playing) { out.resume(); was_playing = true; }

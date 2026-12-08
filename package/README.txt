@@ -71,7 +71,7 @@ Controls (defaults)
   Custom on / off without the wheel                         (not set)              F8
 
 The song and pause buttons only work while Custom is playing, so they don't get in the way of the
-game's own controls.
+game's own controls. With live_radio=1 none of these controls are used, like on the game's stations.
 
 Your music
 ~~~~~~~~~~
@@ -119,6 +119,13 @@ General
   respect_turn_off   (default: 1)
       1 = Custom stops when you turn the car radio off with the wheel's Turn Off button, and
       plays again when you turn it on.
+
+  live_radio   (default: 0)
+      1 = live radio, like the game's stations: Custom keeps playing while you're not
+      listening, so you tune back in mid-song (or a few songs later), and the first song starts
+      somewhere in the middle. The song, pause, volume and shuffle controls are off. Time in
+      the pause menu doesn't count, and breaks under 10 seconds (a glance at the
+      radio wheel) just resume.
 
   mute_game_radio   (default: 1)
       1 = turn the car's own radio volume down while Custom plays. Not needed in wheel mode,
