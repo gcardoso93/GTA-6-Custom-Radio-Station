@@ -21,6 +21,12 @@ struct Station {
     std::string  url;    // empty = local music station
 };
 
+struct NowPlaying {
+    std::string text;     // "Artist - Title" (or the title / file name / stream title alone)
+    std::string title;    // song title alone
+    std::string artist;   // empty when the file has no artist tag
+};
+
 class RadioEngine {
 public:
     void start(LogFn log, std::vector<Station> stations, std::vector<std::wstring> local_files,
@@ -42,17 +48,17 @@ public:
     size_t       station_count() const { return stations_.size(); }
     std::wstring station_name(int i) const;
 
-    // Now playing: "Artist - Title" from the file's tags (or the file name / stream title).
-    // now_playing_seq() changes every time the text changes, so callers can poll cheaply.
-    std::string  now_playing() const;
+    // Now playing, from the file's tags (or the file name / stream title).
+    // now_playing_seq() changes every time it changes, so callers can poll cheaply.
+    NowPlaying   now_playing() const;
     unsigned     now_playing_seq() const { return title_seq_.load(); }
 
 private:
     void worker();
-    void publish_title(const std::string& t);
+    void publish_title(const std::string& text, const std::string& song, const std::string& artist);
 
     mutable std::mutex title_mx_;
-    std::string title_;
+    NowPlaying np_;
     std::atomic<unsigned> title_seq_{0};
 
     LogFn log_ = nullptr;

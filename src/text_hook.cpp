@@ -64,13 +64,34 @@ bool write_name(int i, const std::string& text)
     return true;
 }
 
+// Diagnostics: while tracing, remember every label the game finds (game threads only write here).
+constexpr uint32_t kTraceSlots = 4096;
+struct TraceSlot {
+    std::atomic<uint32_t> hash{0};
+    std::atomic<uint32_t> dict{0};
+    std::atomic<void*> obj{nullptr};
+};
+TraceSlot g_trace[kTraceSlots];
+std::atomic<bool> g_tracing{false};
+std::atomic<uint32_t> g_trace_n{0};
+
 void* __fastcall detour(uint32_t dict, uint32_t hash)
 {
     if (hash == kCustomLabel) {
-        if (void* f = g_fake.load()) return f;
+        if (void* f = g_fake.load()) {
+            if (g_tracing.load(std::memory_order_relaxed)) {
+                const uint32_t i = g_trace_n.fetch_add(1);
+                if (i < kTraceSlots) { g_trace[i].dict = dict; g_trace[i].obj = f; g_trace[i].hash = hash; }
+            }
+            return f;
+        }
     }
     void* r = g_orig(dict, hash);
     if (r && hash == g_template_label && !g_template.load()) g_template = r;
+    if (r && g_tracing.load(std::memory_order_relaxed)) {
+        const uint32_t i = g_trace_n.fetch_add(1);
+        if (i < kTraceSlots) { g_trace[i].dict = dict; g_trace[i].obj = r; g_trace[i].hash = hash; }
+    }
     return r;
 }
 
@@ -184,6 +205,39 @@ bool text_hook_build(LogFn L, const std::string& name)
     g_fake = fake;
     L("text: Custom label %08X now reads \"%s\"", kCustomLabel, name.c_str());
     return true;
+}
+
+void text_hook_trace_start()
+{
+    if (!g_installed) return;
+    for (auto& s : g_trace) { s.hash = 0; s.obj = nullptr; s.dict = 0; }
+    g_trace_n = 0;
+    g_tracing = true;
+}
+
+void text_hook_trace_stop(LogFn L)
+{
+    if (!g_tracing.exchange(false)) return;
+    Sleep(5);   // let a lookup that is mid-write finish
+    const uint32_t n = g_trace_n.load() < kTraceSlots ? g_trace_n.load() : kTraceSlots;
+    L("trace: %u text lookups while tracing%s (each label once; text shown as the game stores it):", g_trace_n.load(),
+      g_trace_n.load() > kTraceSlots ? ", list cut short" : "");
+    uint32_t seen[kTraceSlots];
+    uint32_t nseen = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t h = g_trace[i].hash.load();
+        void* o = g_trace[i].obj.load();
+        if (!h || !o) continue;
+        bool dup = false;
+        for (uint32_t k = 0; k < nseen && !dup; ++k) dup = seen[k] == h;
+        if (dup) continue;
+        seen[nseen++] = h;
+        uint64_t p = 0;
+        char preview[96] = {};
+        const int kind = rd((uintptr_t)o + 8, &p, 8) ? text_kind((uintptr_t)p, preview, sizeof preview) : 0;
+        L("trace: label %08X dict %08X -> %s\"%s\"", h, g_trace[i].dict.load(), kind == 2 ? "(UTF-16) " : "",
+          kind ? preview : "<not text>");
+    }
 }
 
 bool text_hook_set(const std::string& text)

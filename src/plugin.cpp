@@ -88,8 +88,8 @@ struct Config {
     int  start_station = 0;
     bool pause_unfocused = true;
     bool show_song = true;               // put the song playing on Custom in its wheel label
-    std::string song_separator = " | ";  // between the station name and the song
-    int  song_max_chars = 40;            // longest song text on the wheel (0 = no limit)
+    std::string wheel_text = "{station} | {song}";   // Custom's wheel label while a song plays
+    int  song_max_chars = 40;            // longest title / artist / song text on the wheel (0 = no limit)
     int  key_toggle = VK_F8, key_pause = VK_PAUSE, key_next = 0, key_prev = 0;
     int  key_next_track = VK_END, key_prev_track = VK_HOME, key_probe = VK_F7;
     int  key_vol_up = VK_OEM_6, key_vol_down = VK_OEM_4;
@@ -125,12 +125,13 @@ const char kDefaultIni[] =
     "shuffle=1\n"
     "volume=35\n"
     "pause_when_unfocused=1\n"
-    "; wheel mode: 1 = show the song playing on Custom next to its name on the radio wheel\n"
-    "; (Artist - Title from the file's tags, or the file name). Needs custom_text=1.\n"
+    "; wheel mode: 1 = show the song playing on Custom on the radio wheel. Needs custom_text=1.\n"
     "show_song=1\n"
-    "; text between the station name and the song (keep the quotes to keep the spaces)\n"
-    "song_separator=\" | \"\n"
-    "; longest song text on the wheel, in characters (0 = no limit)\n"
+    "; what Custom's wheel label says while a song plays. {station} = station_name,\n"
+    "; {title} / {artist} = from the file's tags, {song} = Artist - Title. ~n~ = new line\n"
+    "; (if the game supports it), e.g. wheel_text=\"{station}~n~{title}~n~{artist}\"\n"
+    "wheel_text=\"{station} | {song}\"\n"
+    "; longest title / artist / song on the wheel, in characters (0 = no limit)\n"
     "song_max_chars=40\n"
     ";\n"
     "; Keyboard: F1-F12, PGUP, PGDN, HOME, END, INSERT, DELETE, PAUSE, NUMPLUS, NUMMINUS,\n"
@@ -307,8 +308,8 @@ Config load_config(const std::wstring& path)
         else if (k == "START_STATION") c.start_station = atoi(v.c_str());
         else if (k == "PAUSE_WHEN_UNFOCUSED") c.pause_unfocused = atoi(v.c_str()) != 0;
         else if (k == "SHOW_SONG") c.show_song = atoi(v.c_str()) != 0;
-        else if (k == "SONG_SEPARATOR")
-            c.song_separator = v.size() >= 2 && v.front() == '"' && v.back() == '"' ? v.substr(1, v.size() - 2) : v;
+        else if (k == "WHEEL_TEXT")
+            c.wheel_text = v.size() >= 2 && v.front() == '"' && v.back() == '"' ? v.substr(1, v.size() - 2) : v;
         else if (k == "SONG_MAX_CHARS") c.song_max_chars = atoi(v.c_str());
         else if (k == "KEY_TOGGLE") c.key_toggle = parse_key(v);
         else if (k == "KEY_NEXT") c.key_next = parse_key(v);
@@ -486,15 +487,13 @@ double g_timer_still = 0.0;            // real seconds the game timer has not mo
 int g_wheel_fails = 0;
 int g_text_state = 0;                  // 0 = hook not installed, 1 = waiting for template, 2 = done
 int g_text_tries = 0;
+unsigned long long g_trace_until = 0;  // F7 text trace running until this tick count (0 = off)
 unsigned g_song_seq = 0;               // engine now-playing version last put on the wheel
 bool g_song_logged = false;
 
-// Custom's wheel label: "<station name><separator><song>", the song cut to song_max_chars.
-std::string wheel_label(const std::string& song)
+// Cuts text to song_max_chars characters (UTF-8 aware), ending in "...".
+std::string cut_text(std::string s)
 {
-    const std::string name = g_cfg.station_name.empty() ? std::string("Custom") : g_cfg.station_name;
-    if (song.empty()) return name;
-    std::string s = song;
     if (g_cfg.song_max_chars > 0) {
         size_t chars = 0, i = 0;
         for (; i < s.size(); ++i) {
@@ -508,7 +507,31 @@ std::string wheel_label(const std::string& song)
             s += "...";
         }
     }
-    return name + g_cfg.song_separator + s;
+    return s;
+}
+
+void replace_all(std::string& s, const std::string& from, const std::string& to)
+{
+    for (size_t p = 0; (p = s.find(from, p)) != std::string::npos; p += to.size()) s.replace(p, from.size(), to);
+}
+
+// Custom's wheel label from wheel_text: {station}, {title}, {artist}, {song}.
+std::string wheel_label(const fm::NowPlaying& np)
+{
+    const std::string name = g_cfg.station_name.empty() ? std::string("Custom") : g_cfg.station_name;
+    if (np.text.empty() || g_cfg.wheel_text.empty()) return name;
+    std::string out = g_cfg.wheel_text;
+    replace_all(out, "{station}", name);
+    replace_all(out, "{title}", cut_text(np.title));
+    replace_all(out, "{artist}", cut_text(np.artist));
+    replace_all(out, "{song}", cut_text(np.text));
+    // A file without an artist leaves a separator or line break dangling at the end: drop it.
+    for (bool changed = true; changed;) {
+        changed = false;
+        while (!out.empty() && (out.back() == ' ' || out.back() == '|' || out.back() == '-')) { out.pop_back(); changed = true; }
+        if (out.size() >= 3 && out.compare(out.size() - 3, 3, "~n~") == 0) { out.resize(out.size() - 3); changed = true; }
+    }
+    return out.empty() ? name : out;
 }
 constexpr uint32_t kTemplateLabel = 0xFD094486u;   // a real label, only read as a model
 double g_wheel_retry = 0.0;
@@ -610,6 +633,15 @@ void VISE_CALL on_tick(void*, double dt)
         for (int32_t i = 0; i < pi.unlocked && i < 128; ++i)
             pi.hashes.push_back(inv.call<uint32_t>(N::AUDIO::GET_RADIO_STATION_NAME, i));
         fm::run_wheel_probe(pi, &logf);
+        if (g_text_state == 2 && fm::text_hook_ready()) {
+            fm::text_hook_trace_start();
+            g_trace_until = GetTickCount64() + 4000;
+            logf("custom-radio: recording the text the game looks up for 4 seconds (keep the radio wheel open)");
+        }
+    }
+    if (g_trace_until && GetTickCount64() >= g_trace_until) {
+        g_trace_until = 0;
+        fm::text_hook_trace_stop(&logf);
     }
     if (k_up) { g_engine.change_volume(5); logf("custom-radio: volume %d", g_engine.volume()); }
     if (k_down) { g_engine.change_volume(-5); logf("custom-radio: volume %d", g_engine.volume()); }
