@@ -17,10 +17,13 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace fm {
 namespace {
@@ -33,17 +36,34 @@ DictLookupFn g_orig = nullptr;
 std::atomic<void*> g_template{nullptr};   // a real text object (for the template label)
 std::atomic<void*> g_fake{nullptr};       // our object for kCustomLabel
 uint32_t g_template_label = 0;
-uint8_t* g_mem = nullptr;                 // fake object at +0, name buffers at +0x400 / +0x800
+// g_mem layout: +0x000 Custom's name object, +0x020 song title object, +0x030 artist object,
+// +0x400 / +0x800 name buffers, +0x1000 trampoline, +0x2000 / +0x2400 title buffers,
+// +0x2800 / +0x2C00 artist buffers. Each text object is {vtable, text pointer}; the pointer is
+// switched between its two buffers so a reader on another thread never sees half-written text.
+uint8_t* g_mem = nullptr;
 bool g_installed = false;
 int g_kind = 0;                           // 1 = UTF-8, 2 = UTF-16 (as the template uses)
 int g_active = 0;                         // which name buffer the fake object points at
 
+constexpr size_t kMemSize = 0x4000;
 constexpr size_t kNameBuf[2] = {0x400, 0x800};   // two 0x400-byte buffers (trampoline is at +0x1000)
 
-// Writes text into name buffer i in the template's encoding. Returns false if it can't be encoded.
-bool write_name(int i, const std::string& text)
+// The wheel's song lines: labels joaat("<id>S") / joaat("<id>A") for a made-up text id that changes
+// with every song (so the wheel never keeps stale text). 0 = no label.
+constexpr uint32_t kSongTextIdBase = 9900000;
+struct SongText {
+    size_t obj;
+    size_t buf[2];
+    int active;
+    std::atomic<uint32_t> label;
+};
+SongText g_song[2] = {{0x20, {0x2000, 0x2400}, 0, {0}}, {0x30, {0x2800, 0x2C00}, 0, {0}}};   // title, artist
+std::atomic<bool> g_song_ready{false};
+uint32_t g_song_n = 0;
+
+// Writes text into a 0x400-byte buffer in the template's encoding. Returns false if it can't be encoded.
+bool write_text(uint8_t* str, const std::string& text)
 {
-    uint8_t* str = g_mem + kNameBuf[i];
     memset(str, 0, 0x400);
     if (g_kind == 1) {
         size_t n = text.size() < 0x3FF ? text.size() : 0x3FF;
@@ -64,35 +84,93 @@ bool write_name(int i, const std::string& text)
     return true;
 }
 
-// Diagnostics: while tracing, remember every label the game finds (game threads only write here).
+// Diagnostics: while tracing, remember every label the game finds (game threads only write here),
+// with a few return addresses so the code that asked can be located.
 constexpr uint32_t kTraceSlots = 4096;
+constexpr int kStackDepth = 6;
 struct TraceSlot {
     std::atomic<uint32_t> hash{0};
     std::atomic<uint32_t> dict{0};
     std::atomic<void*> obj{nullptr};
+    void* stack[kStackDepth];
 };
 TraceSlot g_trace[kTraceSlots];
 std::atomic<bool> g_tracing{false};
 std::atomic<uint32_t> g_trace_n{0};
 
+void trace_record(uint32_t dict, uint32_t hash, void* obj)
+{
+    const uint32_t i = g_trace_n.fetch_add(1);
+    if (i >= kTraceSlots) return;
+    // Skip this function and the detour; no allocation (the stack walk only reads unwind data).
+    RtlCaptureStackBackTrace(2, kStackDepth, g_trace[i].stack, nullptr);
+    g_trace[i].dict = dict;
+    g_trace[i].obj = obj;
+    g_trace[i].hash = hash;
+}
+
 void* __fastcall detour(uint32_t dict, uint32_t hash)
 {
     if (hash == kCustomLabel) {
         if (void* f = g_fake.load()) {
-            if (g_tracing.load(std::memory_order_relaxed)) {
-                const uint32_t i = g_trace_n.fetch_add(1);
-                if (i < kTraceSlots) { g_trace[i].dict = dict; g_trace[i].obj = f; g_trace[i].hash = hash; }
-            }
+            if (g_tracing.load(std::memory_order_relaxed)) trace_record(dict, hash, f);
             return f;
+        }
+    }
+    if (g_song_ready.load(std::memory_order_acquire)) {
+        for (const SongText& s : g_song) {
+            if (hash && hash == s.label.load(std::memory_order_acquire)) {
+                void* o = g_mem + s.obj;
+                if (g_tracing.load(std::memory_order_relaxed)) trace_record(dict, hash, o);
+                return o;
+            }
         }
     }
     void* r = g_orig(dict, hash);
     if (r && hash == g_template_label && !g_template.load()) g_template = r;
-    if (r && g_tracing.load(std::memory_order_relaxed)) {
-        const uint32_t i = g_trace_n.fetch_add(1);
-        if (i < kTraceSlots) { g_trace[i].dict = dict; g_trace[i].obj = r; g_trace[i].hash = hash; }
-    }
+    if (r && g_tracing.load(std::memory_order_relaxed)) trace_record(dict, hash, r);
     return r;
+}
+
+uint32_t joaat(const char* s)
+{
+    uint32_t h = 0;
+    for (; *s; ++s) {
+        char c = *s;
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        h += (uint8_t)c;
+        h += h << 10;
+        h ^= h >> 6;
+    }
+    h += h << 3;
+    h ^= h >> 11;
+    h += h << 15;
+    return h;
+}
+
+// Radio track labels are joaat("<text id>S") for the song and joaat("<text id>A") for the artist
+// (as in GTA V). Reverse table for text ids below kMaxTextId: {hash, id * 2 + (artist ? 1 : 0)}.
+constexpr uint32_t kMaxTextId = 200000;
+std::vector<std::pair<uint32_t, uint32_t>> g_track_labels;
+
+bool track_label(uint32_t hash, uint32_t* id, bool* artist)
+{
+    if (g_track_labels.empty()) {
+        g_track_labels.reserve(kMaxTextId * 2);
+        char b[16];
+        for (uint32_t n = 0; n < kMaxTextId; ++n) {
+            snprintf(b, sizeof b, "%uS", n);
+            g_track_labels.push_back({joaat(b), n * 2});
+            snprintf(b, sizeof b, "%uA", n);
+            g_track_labels.push_back({joaat(b), n * 2 + 1});
+        }
+        std::sort(g_track_labels.begin(), g_track_labels.end());
+    }
+    const auto it = std::lower_bound(g_track_labels.begin(), g_track_labels.end(), std::make_pair(hash, 0u));
+    if (it == g_track_labels.end() || it->first != hash) return false;
+    *id = it->second / 2;
+    *artist = it->second & 1;
+    return true;
 }
 
 bool rd(uintptr_t a, void* out, size_t n)
@@ -138,7 +216,7 @@ bool text_hook_install(LogFn L, uint32_t template_label)
         return false;
     }
     g_template_label = template_label;
-    g_mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    g_mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, kMemSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
     if (!g_mem) { L("text: alloc failed"); return false; }
 
     // Trampoline: the 14 original bytes, then jmp [rip] back to target+14.
@@ -168,7 +246,11 @@ bool text_hook_install(LogFn L, uint32_t template_label)
 
 bool text_hook_have_template() { return g_template.load() != nullptr; }
 bool text_hook_ready() { return g_fake.load() != nullptr; }
-void text_hook_disable() { g_fake = nullptr; }
+void text_hook_disable()
+{
+    g_song_ready = false;
+    g_fake = nullptr;
+}
 
 bool text_hook_build(LogFn L, const std::string& name)
 {
@@ -199,9 +281,19 @@ bool text_hook_build(LogFn L, const std::string& name)
     memcpy(fake, obj, 0x10);   // vtable + text pointer only
     g_kind = kind;
     g_active = 0;
-    if (!write_name(0, name)) return false;
+    if (!write_text(g_mem + kNameBuf[0], name)) return false;
     const uint64_t sp = (uint64_t)(uintptr_t)(g_mem + kNameBuf[0]);
     memcpy(fake + field, &sp, 8);
+    // The song title / artist objects: same model, each pointing at its first (empty) buffer.
+    for (SongText& s : g_song) {
+        memcpy(g_mem + s.obj, obj, 0x10);
+        memset(g_mem + s.buf[0], 0, 0x400);
+        const uint64_t bp = (uint64_t)(uintptr_t)(g_mem + s.buf[0]);
+        memcpy(g_mem + s.obj + field, &bp, 8);
+        s.active = 0;
+        s.label = 0;
+    }
+    g_song_ready.store(true, std::memory_order_release);
     g_fake = fake;
     L("text: Custom label %08X now reads \"%s\"", kCustomLabel, name.c_str());
     return true;
@@ -210,12 +302,17 @@ bool text_hook_build(LogFn L, const std::string& name)
 void text_hook_trace_start()
 {
     if (!g_installed) return;
-    for (auto& s : g_trace) { s.hash = 0; s.obj = nullptr; s.dict = 0; }
+    for (auto& s : g_trace) {
+        s.hash = 0;
+        s.obj = nullptr;
+        s.dict = 0;
+        memset(s.stack, 0, sizeof s.stack);
+    }
     g_trace_n = 0;
     g_tracing = true;
 }
 
-void text_hook_trace_stop(LogFn L)
+void text_hook_trace_stop(LogFn L, uint32_t track_sound)
 {
     if (!g_tracing.exchange(false)) return;
     Sleep(5);   // let a lookup that is mid-write finish
@@ -224,6 +321,7 @@ void text_hook_trace_stop(LogFn L)
       g_trace_n.load() > kTraceSlots ? ", list cut short" : "");
     uint32_t seen[kTraceSlots];
     uint32_t nseen = 0;
+    std::vector<uint32_t> ids;   // track text ids seen in song title / artist labels
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t h = g_trace[i].hash.load();
         void* o = g_trace[i].obj.load();
@@ -237,6 +335,34 @@ void text_hook_trace_stop(LogFn L)
         const int kind = rd((uintptr_t)o + 8, &p, 8) ? text_kind((uintptr_t)p, preview, sizeof preview) : 0;
         L("trace: label %08X dict %08X -> %s\"%s\"", h, g_trace[i].dict.load(), kind == 2 ? "(UTF-16) " : "",
           kind ? preview : "<not text>");
+
+        uint32_t id = 0;
+        bool artist = false;
+        if (h != kCustomLabel && track_label(h, &id, &artist)) {
+            L("trace:   = joaat(\"%u%c\"): track text id %u, %s", id, artist ? 'A' : 'S', id, artist ? "artist" : "song title");
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+            std::string st;
+            const uintptr_t img = (uintptr_t)find_game_base();
+            for (void* f : g_trace[i].stack) {
+                if (!f) break;
+                char b[32];
+                const uintptr_t a = (uintptr_t)f;
+                if (img && a >= img && a < img + 0x10000000ull) snprintf(b, sizeof b, " game+%llX", (unsigned long long)(a - img));
+                else snprintf(b, sizeof b, " %llx", (unsigned long long)a);
+                st += b;
+            }
+            L("trace:   asked from:%s", st.empty() ? " (no stack)" : st.c_str());
+        }
+    }
+
+    // Where does the station keep the text id (and the track's sound hash)?
+    if (!ids.empty()) {
+        std::vector<uint32_t> values = ids;
+        if (track_sound) values.push_back(track_sound);
+        if (track_sound) L("trace: current track sound hash %08X (GET_CURRENT_TRACK_SOUND_NAME)", track_sound);
+        probe_search_values(values, L);
+    } else {
+        L("trace: no song title / artist labels seen; probe again on a real station with a song playing");
     }
 }
 
@@ -246,10 +372,36 @@ bool text_hook_set(const std::string& text)
     // Fill the buffer the game is NOT reading, then switch the text pointer in one aligned
     // 8-byte store, so a lookup on another thread sees either the old or the new name.
     const int next = g_active ^ 1;
-    if (!write_name(next, text)) return false;
+    if (!write_text(g_mem + kNameBuf[next], text)) return false;
     InterlockedExchange64(reinterpret_cast<volatile LONG64*>(g_mem + 8), (LONG64)(uintptr_t)(g_mem + kNameBuf[next]));
     g_active = next;
     return true;
+}
+
+bool text_hook_set_song(const std::string& title, const std::string& artist)
+{
+    if (!g_fake.load() || !g_kind || !g_song_ready.load()) return false;
+    const uint32_t id = kSongTextIdBase + (g_song_n++ % 10000);
+    const std::string* text[2] = {&title, &artist};
+    for (int i = 0; i < 2; ++i) {
+        SongText& s = g_song[i];
+        if (text[i]->empty()) { s.label.store(0, std::memory_order_release); continue; }
+        // Fill the buffer the game is not reading, switch the pointer, then publish the new label.
+        const int next = s.active ^ 1;
+        if (!write_text(g_mem + s.buf[next], *text[i])) { s.label.store(0, std::memory_order_release); continue; }
+        InterlockedExchange64(reinterpret_cast<volatile LONG64*>(g_mem + s.obj + 8), (LONG64)(uintptr_t)(g_mem + s.buf[next]));
+        s.active = next;
+        char b[16];
+        snprintf(b, sizeof b, "%u%c", id, i == 0 ? 'S' : 'A');
+        s.label.store(joaat(b), std::memory_order_release);
+    }
+    return true;
+}
+
+uint32_t text_hook_song_label(bool artist)
+{
+    if (!g_fake.load(std::memory_order_relaxed)) return 0;
+    return g_song[artist ? 1 : 0].label.load(std::memory_order_acquire);
 }
 
 } // namespace fm
