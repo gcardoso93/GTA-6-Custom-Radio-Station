@@ -81,8 +81,8 @@ Sub-folders are scanned too. Restart the game after adding music, because the fo
 
 Song names come from the files' own tags (ID3 in MP3, Vorbis comments in FLAC and OGG, INFO or ID3
 in WAV) and show as "Artist - Title". A file without tags shows its file name instead. The song
-playing on Custom is shown on the radio wheel next to the station name (see show_song) and written
-to radio.log.
+playing on Custom is shown on the radio wheel under the station name, on the wheel's own title and
+artist lines like the game's stations (see song_lines), and written to radio.log.
 
 SETTINGS (PLUGINS\GTA6-CUSTOM-RADIO\RADIO.INI)
 ------------------------------------
@@ -124,13 +124,18 @@ General
   silence_clone   (default: 1)
       1 = Custom has no game songs of its own, so only your music plays. Leave on.
 
-  show_song   (default: 1)
-      1 = show the song playing on Custom on the radio wheel. Needs custom_text=1.
+  song_lines   (default: 1)
+      1 = show the song title and artist on the radio wheel's own song lines (the smaller
+      text under the station name), like the game's stations. Needs custom_text=1.
 
-  wheel_text   (default: "{station} | {song}")
-      What Custom's wheel label says while a song plays. {station} = station_name, {title} and
-      {artist} come from the file's tags, {song} = Artist - Title. ~n~ starts a new line if the
-      game supports it, e.g. "{station}~n~{title}~n~{artist}".
+  show_song   (default: 1)
+      1 = also put the song in Custom's name on the wheel, as wheel_text says.
+      Needs custom_text=1.
+
+  wheel_text   (default: "{station}")
+      Custom's name on the wheel while a song plays. {station} = station_name, {title} and
+      {artist} come from the file's tags, {song} = Artist - Title, ~n~ starts a new line.
+      With song_lines=0, try "{station} | {song}" or "{station}~n~{title}~n~{artist}".
 
   song_max_chars   (default: 40)
       Longest title, artist or song on the wheel, in characters; longer names end in "...".
@@ -196,8 +201,9 @@ TECHNICAL NOTES
 ---------------
 
 - No game files are modified. The mod runs entirely in memory through VISE.
-- It hooks two game functions, the text lookup and the audio data lookup. Both hooks only answer for Custom's
-  own name and hand every other lookup straight back to the game.
+- It hooks four game functions: the text lookup, the audio data lookup, and the two functions the radio wheel
+  asks for a station's song and artist text. They only answer for Custom and hand every other request straight
+  back to the game.
 - Custom is a copy of a station in the mod's own memory, with its songs removed. The game's real stations
   aren't modified.
 - Built for GTA VI 1.0.2.1 only. If the game functions aren't where the mod expects, it turns those

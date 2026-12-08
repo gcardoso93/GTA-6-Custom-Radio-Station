@@ -90,7 +90,7 @@ struct Config {
     bool pause_unfocused = true;
     bool show_song = true;               // put the song playing on Custom in its wheel label
     bool song_lines = true;              // the wheel's own song title / artist lines for Custom
-    std::string wheel_text = "{station} | {song}";   // Custom's wheel label while a song plays
+    std::string wheel_text = "{station}";   // Custom's wheel label while a song plays
     int  song_max_chars = 40;            // longest title / artist / song text on the wheel (0 = no limit)
     int  key_toggle = VK_F8, key_pause = VK_PAUSE, key_next = 0, key_prev = 0;
     int  key_next_track = VK_END, key_prev_track = VK_HOME, key_probe = VK_F7;
@@ -127,15 +127,16 @@ const char kDefaultIni[] =
     "shuffle=1\n"
     "volume=35\n"
     "pause_when_unfocused=1\n"
-    "; wheel mode: 1 = show the song playing on Custom on the radio wheel. Needs custom_text=1.\n"
-    "show_song=1\n"
-    "; wheel mode: 1 = show the song title and artist on the radio wheel's own song lines,\n"
-    "; like the game's stations do. Needs custom_text=1.\n"
+    "; wheel mode: 1 = show the song title and artist on the radio wheel's own song lines\n"
+    "; (the smaller text under the station name), like the game's stations. Needs custom_text=1.\n"
     "song_lines=1\n"
-    "; what Custom's wheel label says while a song plays. {station} = station_name,\n"
-    "; {title} / {artist} = from the file's tags, {song} = Artist - Title. ~n~ = new line\n"
-    "; (if the game supports it), e.g. wheel_text=\"{station}~n~{title}~n~{artist}\"\n"
-    "wheel_text=\"{station} | {song}\"\n"
+    "; wheel mode: 1 = also put the song in Custom's name on the wheel (see wheel_text).\n"
+    "; Needs custom_text=1.\n"
+    "show_song=1\n"
+    "; Custom's name on the wheel while a song plays. {station} = station_name,\n"
+    "; {title} / {artist} = from the file's tags, {song} = Artist - Title. ~n~ = new line.\n"
+    "; With song_lines=0, try wheel_text=\"{station} | {song}\" or \"{station}~n~{title}~n~{artist}\"\n"
+    "wheel_text=\"{station}\"\n"
     "; longest title / artist / song on the wheel, in characters (0 = no limit)\n"
     "song_max_chars=40\n"
     ";\n"
@@ -493,8 +494,6 @@ double g_timer_still = 0.0;            // real seconds the game timer has not mo
 int g_wheel_fails = 0;
 int g_text_state = 0;                  // 0 = hook not installed, 1 = waiting for template, 2 = done
 int g_text_tries = 0;
-unsigned long long g_trace_until = 0;  // F7 text trace running until this tick count (0 = off)
-uint32_t g_trace_sound = 0;            // current track's sound hash when F7 was pressed (0 = unknown)
 unsigned g_song_seq = 0;               // engine now-playing version last put on the wheel
 bool g_song_logged = false;
 
@@ -640,20 +639,6 @@ void VISE_CALL on_tick(void*, double dt)
         for (int32_t i = 0; i < pi.unlocked && i < 128; ++i)
             pi.hashes.push_back(inv.call<uint32_t>(N::AUDIO::GET_RADIO_STATION_NAME, i));
         fm::run_wheel_probe(pi, &logf);
-        // The current track's sound hash, as a second thing to look for (real stations only:
-        // Custom has no game tracks).
-        g_trace_sound = 0;
-        if (pi.cur_hash && pi.cur_hash != fm::kCustomHash)
-            g_trace_sound = inv.call<uint32_t>(N::AUDIO::GET_CURRENT_TRACK_SOUND_NAME, pi.cur_hash);
-        if (g_text_state == 2 && fm::text_hook_ready()) {
-            fm::text_hook_trace_start();
-            g_trace_until = GetTickCount64() + 4000;
-            logf("custom-radio: recording the text the game looks up for 4 seconds (keep the radio wheel open)");
-        }
-    }
-    if (g_trace_until && GetTickCount64() >= g_trace_until) {
-        g_trace_until = 0;
-        fm::text_hook_trace_stop(&logf, g_trace_sound);
     }
     if (k_up) { g_engine.change_volume(5); logf("custom-radio: volume %d", g_engine.volume()); }
     if (k_down) { g_engine.change_volume(-5); logf("custom-radio: volume %d", g_engine.volume()); }

@@ -21,7 +21,6 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace fm {
@@ -269,81 +268,6 @@ void run_wheel_probe(const ProbeInput& in, LogFn L)
         }
     }
     L("probe: ===== end of probe =====");
-}
-
-void probe_search_values(const std::vector<uint32_t>& values, LogFn L)
-{
-    if (values.empty()) return;
-    uint8_t* base = find_game_base();
-    if (!base) return;
-    const uintptr_t radio = (uintptr_t)rq((uintptr_t)base + kRadioPtrRva);
-    const uintptr_t cur = radio ? (uintptr_t)rq(radio + 0xF60) : 0;
-    if (!cur) { L("search: no current station"); return; }
-    const uint64_t asset = rq(cur + 0x360);
-    L("search: current station %llx (hash %08X); looking for %zu value(s), 3 pointer levels deep",
-      (unsigned long long)cur, asset ? rd32(asset + 8) : 0, values.size());
-
-    // Breadth-first over every pointer-looking qword; each node is read in 0x100 chunks (SEH-guarded).
-    struct Node { uintptr_t a; uint32_t size; int depth; int parent; uint32_t off; };
-    struct Hit { int node; uint32_t off; uint32_t value; };
-    constexpr size_t kMaxNodes = 6000;
-    std::vector<Node> nodes;
-    std::vector<Hit> hits;
-    std::unordered_set<uintptr_t> seen;
-    std::vector<uint8_t> buf;
-    nodes.push_back({cur, 0x700, 0, -1, 0});
-    seen.insert(cur);
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        const Node n = nodes[i];
-        buf.assign(n.size, 0);
-        uint32_t got = 0;
-        while (got < n.size && rd(n.a + got, buf.data() + got, 0x100)) got += 0x100;
-        for (uint32_t o = 0; o + 4 <= got; o += 4) {
-            uint32_t v;
-            memcpy(&v, buf.data() + o, 4);
-            for (uint32_t want : values)
-                if (v == want) hits.push_back({(int)i, o, v});
-        }
-        if (n.depth >= 3) continue;
-        for (uint32_t o = 0; o + 8 <= got && nodes.size() < kMaxNodes; o += 8) {
-            uint64_t q;
-            memcpy(&q, buf.data() + o, 8);
-            if (q < 0x10000 || q > 0x7FFFFFFFFFFFull || (q & 7)) continue;
-            if (!seen.insert((uintptr_t)q).second) continue;
-            nodes.push_back({(uintptr_t)q, n.depth == 0 ? 0x800u : 0x400u, n.depth + 1, (int)i, o});
-        }
-    }
-    L("search: %zu memory blocks read, %zu match(es)%s", nodes.size(), hits.size(),
-      nodes.size() >= kMaxNodes ? " (block limit reached)" : "");
-
-    const uintptr_t img = (uintptr_t)base;
-    size_t logged = 0;
-    for (int depth = 0; depth <= 3; ++depth) {
-        for (const Hit& h : hits) {
-            if (nodes[h.node].depth != depth) continue;
-            if (++logged > 80) { L("search: (more matches not shown)"); return; }
-            // Path from the station: station+0xA->+0xB->+0xC means [[station+0xA]+0xB]+0xC.
-            int chain[8];
-            int nc = 0;
-            for (int k = h.node; k > 0 && nc < 8; k = nodes[k].parent) chain[nc++] = k;
-            std::string path = "station";
-            char b[48];
-            for (int k = nc - 1; k >= 0; --k) {
-                snprintf(b, sizeof b, "+0x%X->", nodes[chain[k]].off);
-                path += b;
-            }
-            snprintf(b, sizeof b, "+0x%X", h.off);
-            path += b;
-            const uintptr_t at = nodes[h.node].a + h.off;
-            uint32_t ctx[8] = {};
-            rd(at - 16, ctx, sizeof ctx);
-            char where[40] = "";
-            if (nodes[h.node].a >= img && nodes[h.node].a < img + 0x10000000ull)
-                snprintf(where, sizeof where, " (block in game image +%llX)", (unsigned long long)(nodes[h.node].a - img));
-            L("search: %08X (%u) at %s  [%llx]%s  around: %08X %08X %08X %08X | %08X %08X %08X %08X", h.value, h.value,
-              path.c_str(), (unsigned long long)at, where, ctx[0], ctx[1], ctx[2], ctx[3], ctx[4], ctx[5], ctx[6], ctx[7]);
-        }
-    }
 }
 
 } // namespace fm

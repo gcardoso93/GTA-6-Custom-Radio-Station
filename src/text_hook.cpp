@@ -17,13 +17,10 @@
 
 #include <windows.h>
 
-#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include <utility>
-#include <vector>
 
 namespace fm {
 namespace {
@@ -84,51 +81,18 @@ bool write_text(uint8_t* str, const std::string& text)
     return true;
 }
 
-// Diagnostics: while tracing, remember every label the game finds (game threads only write here),
-// with a few return addresses so the code that asked can be located.
-constexpr uint32_t kTraceSlots = 4096;
-constexpr int kStackDepth = 6;
-struct TraceSlot {
-    std::atomic<uint32_t> hash{0};
-    std::atomic<uint32_t> dict{0};
-    std::atomic<void*> obj{nullptr};
-    void* stack[kStackDepth];
-};
-TraceSlot g_trace[kTraceSlots];
-std::atomic<bool> g_tracing{false};
-std::atomic<uint32_t> g_trace_n{0};
-
-void trace_record(uint32_t dict, uint32_t hash, void* obj)
-{
-    const uint32_t i = g_trace_n.fetch_add(1);
-    if (i >= kTraceSlots) return;
-    // Skip this function and the detour; no allocation (the stack walk only reads unwind data).
-    RtlCaptureStackBackTrace(2, kStackDepth, g_trace[i].stack, nullptr);
-    g_trace[i].dict = dict;
-    g_trace[i].obj = obj;
-    g_trace[i].hash = hash;
-}
-
 void* __fastcall detour(uint32_t dict, uint32_t hash)
 {
     if (hash == kCustomLabel) {
-        if (void* f = g_fake.load()) {
-            if (g_tracing.load(std::memory_order_relaxed)) trace_record(dict, hash, f);
-            return f;
-        }
+        if (void* f = g_fake.load()) return f;
     }
     if (g_song_ready.load(std::memory_order_acquire)) {
         for (const SongText& s : g_song) {
-            if (hash && hash == s.label.load(std::memory_order_acquire)) {
-                void* o = g_mem + s.obj;
-                if (g_tracing.load(std::memory_order_relaxed)) trace_record(dict, hash, o);
-                return o;
-            }
+            if (hash && hash == s.label.load(std::memory_order_acquire)) return g_mem + s.obj;
         }
     }
     void* r = g_orig(dict, hash);
     if (r && hash == g_template_label && !g_template.load()) g_template = r;
-    if (r && g_tracing.load(std::memory_order_relaxed)) trace_record(dict, hash, r);
     return r;
 }
 
@@ -146,31 +110,6 @@ uint32_t joaat(const char* s)
     h ^= h >> 11;
     h += h << 15;
     return h;
-}
-
-// Radio track labels are joaat("<text id>S") for the song and joaat("<text id>A") for the artist
-// (as in GTA V). Reverse table for text ids below kMaxTextId: {hash, id * 2 + (artist ? 1 : 0)}.
-constexpr uint32_t kMaxTextId = 200000;
-std::vector<std::pair<uint32_t, uint32_t>> g_track_labels;
-
-bool track_label(uint32_t hash, uint32_t* id, bool* artist)
-{
-    if (g_track_labels.empty()) {
-        g_track_labels.reserve(kMaxTextId * 2);
-        char b[16];
-        for (uint32_t n = 0; n < kMaxTextId; ++n) {
-            snprintf(b, sizeof b, "%uS", n);
-            g_track_labels.push_back({joaat(b), n * 2});
-            snprintf(b, sizeof b, "%uA", n);
-            g_track_labels.push_back({joaat(b), n * 2 + 1});
-        }
-        std::sort(g_track_labels.begin(), g_track_labels.end());
-    }
-    const auto it = std::lower_bound(g_track_labels.begin(), g_track_labels.end(), std::make_pair(hash, 0u));
-    if (it == g_track_labels.end() || it->first != hash) return false;
-    *id = it->second / 2;
-    *artist = it->second & 1;
-    return true;
 }
 
 bool rd(uintptr_t a, void* out, size_t n)
@@ -297,73 +236,6 @@ bool text_hook_build(LogFn L, const std::string& name)
     g_fake = fake;
     L("text: Custom label %08X now reads \"%s\"", kCustomLabel, name.c_str());
     return true;
-}
-
-void text_hook_trace_start()
-{
-    if (!g_installed) return;
-    for (auto& s : g_trace) {
-        s.hash = 0;
-        s.obj = nullptr;
-        s.dict = 0;
-        memset(s.stack, 0, sizeof s.stack);
-    }
-    g_trace_n = 0;
-    g_tracing = true;
-}
-
-void text_hook_trace_stop(LogFn L, uint32_t track_sound)
-{
-    if (!g_tracing.exchange(false)) return;
-    Sleep(5);   // let a lookup that is mid-write finish
-    const uint32_t n = g_trace_n.load() < kTraceSlots ? g_trace_n.load() : kTraceSlots;
-    L("trace: %u text lookups while tracing%s (each label once; text shown as the game stores it):", g_trace_n.load(),
-      g_trace_n.load() > kTraceSlots ? ", list cut short" : "");
-    uint32_t seen[kTraceSlots];
-    uint32_t nseen = 0;
-    std::vector<uint32_t> ids;   // track text ids seen in song title / artist labels
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t h = g_trace[i].hash.load();
-        void* o = g_trace[i].obj.load();
-        if (!h || !o) continue;
-        bool dup = false;
-        for (uint32_t k = 0; k < nseen && !dup; ++k) dup = seen[k] == h;
-        if (dup) continue;
-        seen[nseen++] = h;
-        uint64_t p = 0;
-        char preview[96] = {};
-        const int kind = rd((uintptr_t)o + 8, &p, 8) ? text_kind((uintptr_t)p, preview, sizeof preview) : 0;
-        L("trace: label %08X dict %08X -> %s\"%s\"", h, g_trace[i].dict.load(), kind == 2 ? "(UTF-16) " : "",
-          kind ? preview : "<not text>");
-
-        uint32_t id = 0;
-        bool artist = false;
-        if (h != kCustomLabel && track_label(h, &id, &artist)) {
-            L("trace:   = joaat(\"%u%c\"): track text id %u, %s", id, artist ? 'A' : 'S', id, artist ? "artist" : "song title");
-            if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
-            std::string st;
-            const uintptr_t img = (uintptr_t)find_game_base();
-            for (void* f : g_trace[i].stack) {
-                if (!f) break;
-                char b[32];
-                const uintptr_t a = (uintptr_t)f;
-                if (img && a >= img && a < img + 0x10000000ull) snprintf(b, sizeof b, " game+%llX", (unsigned long long)(a - img));
-                else snprintf(b, sizeof b, " %llx", (unsigned long long)a);
-                st += b;
-            }
-            L("trace:   asked from:%s", st.empty() ? " (no stack)" : st.c_str());
-        }
-    }
-
-    // Where does the station keep the text id (and the track's sound hash)?
-    if (!ids.empty()) {
-        std::vector<uint32_t> values = ids;
-        if (track_sound) values.push_back(track_sound);
-        if (track_sound) L("trace: current track sound hash %08X (GET_CURRENT_TRACK_SOUND_NAME)", track_sound);
-        probe_search_values(values, L);
-    } else {
-        L("trace: no song title / artist labels seen; probe again on a real station with a song playing");
-    }
 }
 
 bool text_hook_set(const std::string& text)

@@ -21,8 +21,4 @@ uint8_t* find_game_base();
 // Read-only: logs where the PS5 radio-wheel fields live in the PC build.
 void run_wheel_probe(const ProbeInput& in, LogFn log);
 
-// Read-only: searches the current station object, and the memory it points to (3 levels deep),
-// for each u32 value, and logs every place one is found as a path of offsets from the station.
-void probe_search_values(const std::vector<uint32_t>& values, LogFn log);
-
 } // namespace fm
