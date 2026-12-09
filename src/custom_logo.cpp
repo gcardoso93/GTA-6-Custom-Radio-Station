@@ -236,6 +236,26 @@ std::atomic<int> g_logged{0};
 std::atomic<int> g_swapped{0};
 std::atomic<bool> g_seen_read{false};
 
+// Diagnostics (multi-station logos): when the game reads any 256x256 UI texture of the logo format.
+#include "logo_watch.inc"
+std::atomic<int> g_watch_logged{0};
+const unsigned long long g_watch_t0 = GetTickCount64();
+
+void watch_request(const DsRequest& r)
+{
+    if (r.destination_size != kTexBytes) return;
+    size_t lo = 0, hi = sizeof(kLogoWatch) / sizeof(kLogoWatch[0]);
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (kLogoWatch[mid].pos < r.offset) lo = mid + 1; else hi = mid;
+    }
+    if (lo >= sizeof(kLogoWatch) / sizeof(kLogoWatch[0]) || kLogoWatch[lo].pos != r.offset) return;
+    if (g_watch_logged.fetch_add(1) >= 3000) return;
+    const unsigned long long s = (GetTickCount64() - g_watch_t0) / 1000;
+    g_log("logo-watch: read %016llX (%u bytes packed) at %llu:%02llu", (unsigned long long)kLogoWatch[lo].code, r.source_size,
+          s / 60, s % 60);
+}
+
 bool ends_with_ui_pool(const wchar_t* path)
 {
     static constexpr wchar_t kName[] = L"ttdb_ui.ttpf";
@@ -275,7 +295,8 @@ void hooked_enqueue(void* queue, const DsRequest* request)
 {
     const EnqueueFn next = g_enqueue.load();
     if (!g_seen_read.exchange(true)) g_log("logo: the game's DirectStorage reads now pass through the plugin");
-    if (request && request->offset == kLogoOffset) {
+    if (request) watch_request(*request);
+    if (request && request->offset == kLogoOffset && !g_picture.empty()) {
         if (const int how = logo_request(*request)) {
             DsRequest mine = *request;
             mine.options = (request->options & ~kZlib) | kMemorySource;
@@ -398,6 +419,15 @@ void sleep_for(double seconds)
 void worker(std::wstring path)
 {
     std::string error;
+    if (path.empty()) {   // diagnostics only: watch the reads, change nothing
+        for (int tries = 0; !g_stop.load() && tries <= 60; ++tries) {
+            error = install_hooks();
+            if (error.empty()) { g_log("logo-watch: watching the game's logo-sized texture reads (nothing is changed)"); return; }
+            sleep_for(1.0);
+        }
+        g_log("logo-watch: %s", error.c_str());
+        return;
+    }
     g_picture = custom_logo_encode(path, error);
     if (g_picture.empty()) {
         g_log("logo: %s; Custom shows the Thrillbilly logo instead", error.c_str());
@@ -441,6 +471,15 @@ bool custom_logo_start(LogFn log, const std::wstring& image_path)
     g_log = log;
     g_stop = false;
     g_thread = std::thread(worker, image_path);
+    return true;
+}
+
+bool custom_logo_watch(LogFn log)
+{
+    if (g_thread.joinable()) return false;
+    g_log = log;
+    g_stop = false;
+    g_thread = std::thread(worker, std::wstring());
     return true;
 }
 
