@@ -157,13 +157,34 @@ On the wheel they come in this order: folder stations (A to Z), Spotify, then th
 the order of `youtube.txt`. There's room for **5 stations after Custom**; `radio.log` says which ones
 are left out if you have more.
 
-**Spotify on or off:** open `radio.ini`, set `spotify=1` (Spotify station on the wheel) or `spotify=0`
-(no Spotify station), save and restart the game. See [Spotify](#spotify).
+#### Show or hide stations
 
-**YouTube stations:** put one link per line in `youtube.txt`, with the station's name in front:
-`Chill Mix=https://music.youtube.com/playlist?list=...` (without a name it's called YouTube 1, 2, ...).
-To remove one, delete its line or put `#` in front. Restart the game after editing. See
-[YouTube and YouTube Music](#youtube-and-youtube-music).
+Both files are in `plugins\gta6-custom-radio\`. Save the file and **restart the game** after a change.
+
+| Station | To show it | To hide it |
+| :--- | :--- | :--- |
+| **Custom** | always shown | can't be hidden (it's the main station) |
+| **Spotify** | `spotify=1` in `radio.ini` (the default) | `spotify=0` in `radio.ini` |
+| **A YouTube station** | a line in `youtube.txt` with its name and link, e.g. `Chill Mix=https://music.youtube.com/playlist?list=...` | put `#` at the start of its line (the link stays saved), or delete the line |
+| **A folder station** | a folder with songs in `stations\`, e.g. `stations\Metal\` (see below) | delete the folder or move it out of `stations\` |
+
+A YouTube link without a name in front is called YouTube 1, YouTube 2, ... See
+[YouTube and YouTube Music](#youtube-and-youtube-music) and [Spotify](#spotify) for more.
+
+#### Separate stations (new) or one Custom station (as before)
+
+`separate_stations` in `radio.ini` picks how your music sources appear:
+
+- **`separate_stations=1` (the default, new):** every source is its own station on the wheel (Custom,
+  Spotify, each YouTube link, each folder in `stations\`). Pick them like the game's stations; there's
+  no source button.
+- **`separate_stations=0` (as in 1.3.1 and earlier):** only **Custom** is on the wheel. Local Music,
+  the folders in `stations\`, Spotify and the YouTube links are music sources inside Custom, and you
+  switch between them with the source button: **X** (Square) with the radio wheel open, or
+  **Page Down / Page Up**.
+
+Showing and hiding works the same in both: `spotify=0` removes Spotify, and a `#` in `youtube.txt`
+removes that link.
 
 **Optional: more stations of your own (Metal, Chill, ...):**
 
@@ -189,8 +210,6 @@ How the stations behave:
 - **Speakers** can be tuned to any of them and play that station's music.
 - **Logo:** each station can have a picture of its own; see [Logos for your stations](#logos-for-your-stations).
   Without one it shows Custom's logo.
-- **Back to one station:** `separate_stations=0` puts everything back on Custom, switched with the source
-  button (X on the open wheel, or Page Down / Page Up), as in earlier versions.
 
 ### On the radio wheel
 
