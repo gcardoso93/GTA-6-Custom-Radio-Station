@@ -15,6 +15,8 @@ namespace fm {
 // it does not come, the wheel shows the Thrillbilly logo.
 bool custom_logo_start(LogFn log, const std::wstring& image_path);
 void custom_logo_stop();
+// Diagnostics: hooks the reads only to log the 256x256 textures the game loads (no picture swapped).
+bool custom_logo_watch(LogFn log);
 
 // The picture (any format Windows decodes: PNG, JPG, BMP, GIF, TIFF, ...) scaled to 256x256 and
 // encoded as the game stores the texture: BC7, tiled. 65536 bytes; empty on failure (`error` says why).

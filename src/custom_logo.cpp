@@ -236,6 +236,40 @@ std::atomic<int> g_logged{0};
 std::atomic<int> g_swapped{0};
 std::atomic<bool> g_seen_read{false};
 
+// Diagnostics (multi-station logos): every 256x256 texture read, logged once per position.
+constexpr int kDiagMax = 400;
+std::atomic<uint64_t> g_diag_seen[kDiagMax]{};
+std::atomic<int> g_diag_n{0};
+
+void diag_name(const char* p, char* out, size_t n)
+{
+    out[0] = 0;
+    if (!p) return;
+    __try {
+        size_t i = 0;
+        for (; i + 1 < n && p[i]; ++i) out[i] = (p[i] >= 32 && p[i] < 127) ? p[i] : '?';
+        out[i] = 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) { strcpy_s(out, n, "<unreadable>"); }
+}
+
+void diag_request(const DsRequest& r)
+{
+    if (r.destination_size != kTexBytes) return;
+    const int n = g_diag_n.load();
+    if (n >= kDiagMax) return;
+    for (int i = 0; i < n; ++i)
+        if (g_diag_seen[i].load() == r.offset) return;
+    const int slot = g_diag_n.fetch_add(1);
+    if (slot >= kDiagMax) return;
+    g_diag_seen[slot] = r.offset;
+    int ui = 0;
+    for (auto& f : g_ui_files) { void* v = f.load(); if (!v) break; if (v == r.source) { ui = 1; break; } }
+    char name[96];
+    diag_name(r.name, name, sizeof name);
+    g_log("logo-diag: 256x256 read #%d offset %llX packed %u options %llX ui-pool %d name \"%s\"", slot,
+          (unsigned long long)r.offset, r.source_size, (unsigned long long)r.options, ui, name);
+}
+
 bool ends_with_ui_pool(const wchar_t* path)
 {
     static constexpr wchar_t kName[] = L"ttdb_ui.ttpf";
@@ -275,7 +309,8 @@ void hooked_enqueue(void* queue, const DsRequest* request)
 {
     const EnqueueFn next = g_enqueue.load();
     if (!g_seen_read.exchange(true)) g_log("logo: the game's DirectStorage reads now pass through the plugin");
-    if (request && request->offset == kLogoOffset) {
+    if (request) diag_request(*request);
+    if (request && request->offset == kLogoOffset && !g_picture.empty()) {
         if (const int how = logo_request(*request)) {
             DsRequest mine = *request;
             mine.options = (request->options & ~kZlib) | kMemorySource;
@@ -398,6 +433,15 @@ void sleep_for(double seconds)
 void worker(std::wstring path)
 {
     std::string error;
+    if (path.empty()) {   // diagnostics only: watch the reads, change nothing
+        for (int tries = 0; !g_stop.load() && tries <= 60; ++tries) {
+            error = install_hooks();
+            if (error.empty()) { g_log("logo-diag: watching the game's logo reads (nothing is changed)"); return; }
+            sleep_for(1.0);
+        }
+        g_log("logo-diag: %s", error.c_str());
+        return;
+    }
     g_picture = custom_logo_encode(path, error);
     if (g_picture.empty()) {
         g_log("logo: %s; Custom shows the Thrillbilly logo instead", error.c_str());
@@ -441,6 +485,15 @@ bool custom_logo_start(LogFn log, const std::wstring& image_path)
     g_log = log;
     g_stop = false;
     g_thread = std::thread(worker, image_path);
+    return true;
+}
+
+bool custom_logo_watch(LogFn log)
+{
+    if (g_thread.joinable()) return false;
+    g_log = log;
+    g_stop = false;
+    g_thread = std::thread(worker, std::wstring());
     return true;
 }
 
