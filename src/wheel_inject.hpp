@@ -8,6 +8,10 @@ namespace fm {
 
 inline constexpr uint32_t kCustomHash = 0xF60CF1EAu;   // joaat("VIP_RADIO_CUSTOM"), same as PS5
 
+// Extra Custom stations: joaat("VIP_RADIO_CUSTOM2") .. joaat("VIP_RADIO_CUSTOM5").
+inline constexpr int kMaxExtraStations = 4;
+inline constexpr uint32_t kExtraStationHash[kMaxExtraStations] = {0x8422CC64u, 0x33E8ABF1u, 0x689D1559u, 0x965EF0DCu};
+
 // Adds the Custom station to the radio wheel (no-op if it is already there). Logs every step.
 bool wheel_inject(LogFn log);
 bool wheel_custom_on_wheel();
@@ -21,5 +25,14 @@ bool wheel_custom_is_current();
 uintptr_t wheel_clone();
 // Custom's RadioStationSettings copy (what the game resolves the Custom hash to), or null.
 void* wheel_custom_settings();
+
+// Extra Custom stations (0..kMaxExtraStations), added after Custom on the next inject.
+void wheel_set_extra_count(int n);
+int wheel_extra_count();
+// Custom and every wanted extra station are on the wheel.
+bool wheel_all_on_wheel();
+// Extra station i's RadioStationSettings copy, or null; index for a hash (-1 = not an extra station).
+void* wheel_extra_settings(int i);
+int wheel_extra_index(uint32_t hash);
 
 } // namespace fm

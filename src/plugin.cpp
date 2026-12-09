@@ -98,6 +98,7 @@ struct Config {
     bool wheel_mode = true;          // mode=wheel: Custom station on the radio wheel
     std::string station_name = "Custom";
     bool silence_clone = true;
+    int extra_stations = 0;      // more Custom stations on the wheel (0-4), silent for now
     bool custom_text = true;
     int  station_icon = 0;
     std::string custom_logo = "logo.png";   // picture in the data folder; shown as Custom's logo if it exists
@@ -174,6 +175,8 @@ const char kDefaultIni[] =
     "; [own player] 1 = remove the copied station's songs so only your music plays on Custom\n"
     "; (with game_sound=1 the songs stay: the game plays them and your music replaces them)\n"
     "silence_clone=1\n"
+    "; Extra Custom stations on the wheel, right after Custom (0-4). Test feature: they play nothing yet.\n"
+    "extra_stations=0\n"
     "; 1 = give Custom its own name via a text hook (0 = safe mode, borrows a hidden station's name)\n"
     "custom_text=1\n"
     "; wheel mode: logo. 0 = default, or 1-22 = use the logo of that station on the wheel\n"
@@ -464,6 +467,7 @@ Config load_config(const std::wstring& path)
         else if (k == "STATION_NAME") c.station_name = v;
         else if (k == "CUSTOM_TEXT") c.custom_text = atoi(v.c_str()) != 0;
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
+        else if (k == "EXTRA_STATIONS") c.extra_stations = std::clamp(atoi(v.c_str()), 0, 4);
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
         else if (k == "CUSTOM_LOGO") c.custom_logo = v;
         else if (k == "MUTE_GAME_RADIO") c.mute_game_radio = atoi(v.c_str()) != 0;
@@ -1103,10 +1107,13 @@ void VISE_CALL on_tick(void*, double dt)
         g_wheel_retry -= dt;
         if (g_wheel_retry <= 0.0) {
             g_wheel_retry = 2.0;
-            if (!fm::wheel_custom_on_wheel()) {
+            fm::wheel_set_extra_count(g_cfg.extra_stations);
+            if (!fm::wheel_all_on_wheel()) {
                 if (fm::wheel_inject(&logf)) {
                     g_wheel_fails = 0;
                     fm::meta_hook_set_custom_settings(fm::wheel_custom_settings());
+                    for (int i = 0; i < fm::kMaxExtraStations; ++i)
+                        fm::meta_hook_set_extra_settings(i, fm::wheel_extra_settings(i));
                 }
                 else if (in_vehicle && ++g_wheel_fails == 5)
                     logf("custom-radio: wheel injection gave up; the toggle key still works");
@@ -1120,8 +1127,11 @@ void VISE_CALL on_tick(void*, double dt)
         if (in_vehicle) {
             const uint32_t h = inv.call<uint32_t>(N::AUDIO::_GET_PLAYER_RADIO_STATION_HASH);
             if (h != g_last_station_hash) {
-                logf("custom-radio: game radio station %08X%s (wheel current=clone: %d)", h,
-                     h == fm::kCustomHash ? " = Custom" : "", fm::wheel_custom_is_current() ? 1 : 0);
+                const int xi = fm::wheel_extra_index(h);
+                logf("custom-radio: game radio station %08X%s%s (wheel current=clone: %d)", h,
+                     h == fm::kCustomHash ? " = Custom" : "", xi >= 0 ? " = extra Custom station" : "",
+                     fm::wheel_custom_is_current() ? 1 : 0);
+                if (xi >= 0) logf("custom-radio: that is Custom %d", xi + 2);
                 g_last_station_hash = h;
             }
             // The car radio can be switched off with Custom still the tuned station: don't play then.
