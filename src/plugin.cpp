@@ -98,7 +98,7 @@ struct Config {
     bool wheel_mode = true;          // mode=wheel: Custom station on the radio wheel
     std::string station_name = "Custom";
     bool silence_clone = true;
-    int extra_stations = 0;      // more Custom stations on the wheel (0-4), silent for now
+    bool separate_stations = true;   // wheel: each music source is its own station (no source button)
     bool custom_text = true;
     int  station_icon = 0;
     std::string custom_logo = "logo.png";   // picture in the data folder; shown as Custom's logo if it exists
@@ -175,8 +175,11 @@ const char kDefaultIni[] =
     "; [own player] 1 = remove the copied station's songs so only your music plays on Custom\n"
     "; (with game_sound=1 the songs stay: the game plays them and your music replaces them)\n"
     "silence_clone=1\n"
-    "; Extra Custom stations on the wheel, right after Custom (0-4). Test feature: they play nothing yet.\n"
-    "extra_stations=0\n"
+    "; Separate stations (wheel mode): each folder inside the stations folder (e.g. stations/Metal),\n"
+    "; Spotify, Apple Music and each YouTube playlist get their own station on the wheel, after Custom\n"
+    "; (up to 8). Your music folder stays Custom. No source button then. 0 = one Custom station with a\n"
+    "; source button, as before.\n"
+    "separate_stations=1\n"
     "; 1 = give Custom its own name via a text hook (0 = safe mode, borrows a hidden station's name)\n"
     "custom_text=1\n"
     "; wheel mode: logo. 0 = default, or 1-22 = use the logo of that station on the wheel\n"
@@ -467,7 +470,7 @@ Config load_config(const std::wstring& path)
         else if (k == "STATION_NAME") c.station_name = v;
         else if (k == "CUSTOM_TEXT") c.custom_text = atoi(v.c_str()) != 0;
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
-        else if (k == "EXTRA_STATIONS") c.extra_stations = std::clamp(atoi(v.c_str()), 0, 4);
+        else if (k == "SEPARATE_STATIONS") c.separate_stations = atoi(v.c_str()) != 0;
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
         else if (k == "CUSTOM_LOGO") c.custom_logo = v;
         else if (k == "MUTE_GAME_RADIO") c.mute_game_radio = atoi(v.c_str()) != 0;
@@ -658,6 +661,26 @@ bool g_last_custom = false;            // the player's last radio choice was Cus
 std::string g_saved_source;            // its name (preferred over the index)
 int g_saved_station = -1;              // Custom's source (Local Music / stream index)
 bool g_restore_pending = true;         // tune back to Custom after a load
+
+// Separate stations: wheel station -> engine station. [0] = Custom, then the extra stations.
+struct WheelStation {
+    uint32_t hash;
+    int engine;
+    std::string name;
+};
+std::vector<WheelStation> g_wstations;
+bool g_multi = false;                  // more than one Custom station on the wheel (no source button)
+uint32_t g_play_hash = 0xF60CF1EAu;    // the Custom station whose music plays now (fm::kCustomHash)
+uint32_t g_outside_hash = 0;           // the station of the car heard from outside
+
+int wheel_station_of(uint32_t h)
+{
+    for (size_t i = 0; i < g_wstations.size(); ++i)
+        if (g_wstations[i].hash == h) return (int)i;
+    return -1;
+}
+// One of our stations: Custom, or (separate stations) an extra one.
+bool ours(uint32_t h) { return h == 0xF60CF1EAu || (g_multi && wheel_station_of(h) > 0); }
 double g_restore_wait = 0.0;
 
 void save_state()
@@ -836,6 +859,7 @@ std::vector<std::pair<std::string, std::string>> controls_list(bool custom, bool
         }
     }
     if (speaker) {
+        if (g_multi) return c;
         if (g_cfg.pad_wheel_source && g_engine.station_count() > 1)
             c.push_back({"Next music source", pad_name(g_cfg.pad_wheel_source)});
         if (g_cfg.pad_next && g_engine.station_count() > 1) c.push_back({"Next music source", pad_name(g_cfg.pad_next)});
@@ -845,6 +869,7 @@ std::vector<std::pair<std::string, std::string>> controls_list(bool custom, bool
         if (g_cfg.pad_wheel_vol_up) c.push_back({"Volume up", wheel + pad_name(g_cfg.pad_wheel_vol_up)});
         if (g_cfg.pad_wheel_vol_down) c.push_back({"Volume down", wheel + pad_name(g_cfg.pad_wheel_vol_down)});
     }
+    if (g_multi) return c;
     if (custom && g_cfg.pad_wheel_source && g_engine.station_count() > 1)
         c.push_back({"Next music source", wheel + pad_name(g_cfg.pad_wheel_source)});
     if (custom && g_cfg.pad_next && g_engine.station_count() > 1) c.push_back({"Next music source", pad_name(g_cfg.pad_next)});
@@ -996,7 +1021,7 @@ void VISE_CALL on_tick(void*, double dt)
         logf("custom-radio: Custom radio %s", g_custom_on ? "ON" : "OFF");
         if (g_custom_on) announce();
     }
-    if ((k_next || k_prev) && (g_custom_live || g_custom_here) && g_engine.station_count() > 1) {
+    if ((k_next || k_prev) && !g_multi && (g_custom_live || g_custom_here) && g_engine.station_count() > 1) {
         if (k_next) g_engine.next_station(); else g_engine.prev_station();
         announce();
         g_saved_station = g_engine.station_index();
@@ -1060,6 +1085,12 @@ void VISE_CALL on_tick(void*, double dt)
                 logf("custom-radio: Custom text label check: %s", ok ? "exists" : "MISSING, hook turned off");
                 if (ok) fm::wheel_set_label(fm::kCustomLabel);
                 else fm::text_hook_disable();
+                for (size_t i = 1; ok && i < g_wstations.size(); ++i) {
+                    const bool named = fm::text_hook_set_extra_name((int)i - 1, g_wstations[i].name);
+                    if (named) fm::wheel_set_extra_label((int)i - 1, g_wstations[i].hash);
+                    logf("custom-radio: station %s on the wheel as %08X%s", g_wstations[i].name.c_str(),
+                         g_wstations[i].hash, named ? "" : " (name could not be set, shown as Custom)");
+                }
             }
             g_text_state = 2;
         } else if (++g_text_tries > 600) {
@@ -1075,7 +1106,7 @@ void VISE_CALL on_tick(void*, double dt)
             g_song_seq = seq;
             const fm::NowPlaying np = g_engine.now_playing();
             if (g_cfg.show_song) {
-                const std::string label = wheel_label(np);
+                const std::string label = wheel_label(g_play_hash == fm::kCustomHash ? np : fm::NowPlaying{});
                 const bool ok = fm::text_hook_set(label);
                 if (!g_song_logged || !ok) {
                     logf("custom-radio: wheel label %s \"%s\"", ok ? "now shows songs, e.g." : "could not be set to", label.c_str());
@@ -1107,7 +1138,7 @@ void VISE_CALL on_tick(void*, double dt)
         g_wheel_retry -= dt;
         if (g_wheel_retry <= 0.0) {
             g_wheel_retry = 2.0;
-            fm::wheel_set_extra_count(g_cfg.extra_stations);
+            fm::wheel_set_extra_count(g_multi ? (int)g_wstations.size() - 1 : 0);
             if (!fm::wheel_all_on_wheel()) {
                 if (fm::wheel_inject(&logf)) {
                     g_wheel_fails = 0;
@@ -1123,15 +1154,16 @@ void VISE_CALL on_tick(void*, double dt)
 
     // Is Custom selected?
     bool selected = false;
+    uint32_t tuned_ours = 0;   // the Custom station tuned in this car (radio on), or 0
     if (g_cfg.wheel_mode) {
         if (in_vehicle) {
             const uint32_t h = inv.call<uint32_t>(N::AUDIO::_GET_PLAYER_RADIO_STATION_HASH);
             if (h != g_last_station_hash) {
-                const int xi = fm::wheel_extra_index(h);
+                const int wi = g_multi ? wheel_station_of(h) : -1;
                 logf("custom-radio: game radio station %08X%s%s (wheel current=clone: %d)", h,
-                     h == fm::kCustomHash ? " = Custom" : "", xi >= 0 ? " = extra Custom station" : "",
+                     h == fm::kCustomHash ? " = Custom" : "", wi > 0 ? " = Custom station " : "",
                      fm::wheel_custom_is_current() ? 1 : 0);
-                if (xi >= 0) logf("custom-radio: that is Custom %d", xi + 2);
+                if (wi > 0) logf("custom-radio: that is the %s station", g_wstations[wi].name.c_str());
                 g_last_station_hash = h;
             }
             // The car radio can be switched off with Custom still the tuned station: don't play then.
@@ -1141,14 +1173,15 @@ void VISE_CALL on_tick(void*, double dt)
                 g_radio_on_last = on;
             }
             const bool radio_off = !on;
-            selected = (h == fm::kCustomHash && !radio_off) || g_custom_on;
+            selected = (ours(h) && !radio_off) || g_custom_on;
+            if (ours(h) && !radio_off) tuned_ours = h;
             // The wheel's song lines: only this vehicle, and only while its radio plays Custom.
             fm::song_hook_set_player_vehicle(veh.lo, veh.hi);
-            if (h == fm::kCustomHash && !radio_off) fm::song_hook_set_vehicle(veh.lo, veh.hi);
+            if (ours(h) && !radio_off) fm::song_hook_set_vehicle(veh.lo, veh.hi);
             else fm::song_hook_set_vehicle(0, 0);
             // Remember the player's choice (0 = radio still starting / off: ignored).
-            if (h != 0 && !g_restore_pending && (h == fm::kCustomHash) != g_last_custom) {
-                g_last_custom = h == fm::kCustomHash;
+            if (h != 0 && !g_restore_pending && ours(h) != g_last_custom) {
+                g_last_custom = ours(h);
                 save_state();
             }
             // After a load: if Custom was the last choice, note whether the game brought it back.
@@ -1157,7 +1190,7 @@ void VISE_CALL on_tick(void*, double dt)
                     g_restore_pending = false;
                 } else if (fm::wheel_custom_on_wheel()) {
                     g_restore_wait += dt;
-                    if (h == fm::kCustomHash) {
+                    if (ours(h)) {
                         g_restore_pending = false;
                         logf("custom-radio: the game restored Custom by itself");
                     } else if (g_restore_wait > 1.5) {
@@ -1196,7 +1229,7 @@ void VISE_CALL on_tick(void*, double dt)
         // Remember the car while Custom plays in it. The game can switch the radio's on-flag off
         // while the player is still climbing out, so only forget it for another station / car.
         if (g_custom_live) { g_custom_veh = veh; g_outside_grace = 1.0; }
-        else if (!same(g_custom_veh, veh) || (g_last_station_hash != 0 && g_last_station_hash != fm::kCustomHash))
+        else if (!same(g_custom_veh, veh) || (g_last_station_hash != 0 && !ours(g_last_station_hash)))
             g_custom_veh = {};
     } else if (!g_game_sound && g_cfg.wheel_mode && g_cfg.play_outside && g_custom_veh.valid() && ped.valid()) {
         const bool exists = inv.call<bool>(N::ENTITY::DOES_ENTITY_EXIST, g_custom_veh);
@@ -1214,8 +1247,9 @@ void VISE_CALL on_tick(void*, double dt)
         // The game's own "radio on" flag follows the car radio (it goes off with the engine);
         // GET_IS_VEHICLE_ENGINE_RUNNING reads 0 for a parked car with the engine left on.
         (void)engine;
-        const bool radio = on && (st == fm::kCustomHash || tuned == fm::kCustomHash);
-        if (radio) g_outside_grace = 1.0; else g_outside_grace -= dt;   // ride out a brief flicker
+        const bool radio = on && (ours(st) || ours(tuned));
+        if (radio) { g_outside_grace = 1.0; g_outside_hash = ours(st) ? st : tuned; }
+        else g_outside_grace -= dt;   // ride out a brief flicker
         if (g_outside_grace > 0.0) {
             src_pos = inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, g_custom_veh, true);
             src_kind = 1;
@@ -1375,7 +1409,7 @@ void VISE_CALL on_tick(void*, double dt)
         const bool down = g_cfg.wheel_volume && wheel_open && held(g_cfg.pad_wheel_vol_down);
         if (!wheel_open) g_vol_ms = 0;   // the volume bar goes with the wheel
         // X on the open wheel: next music source on Custom (not with a bumper: RB+X is pause).
-        if (((wheel_open && g_custom_live) || speaker) && g_engine.station_count() > 1 && pad_combo(g_cfg.pad_wheel_source) &&
+        if (((wheel_open && g_custom_live) || speaker) && !g_multi && g_engine.station_count() > 1 && pad_combo(g_cfg.pad_wheel_source) &&
             (g_pad_now & shoulders) == 0) {
             g_engine.next_station();
             announce();
@@ -1439,7 +1473,8 @@ void VISE_CALL on_tick(void*, double dt)
         const size_t n = std::min<size_t>(fm::game_audio_station_count(), 32);
         for (size_t i = 0; i < n; ++i) lens[i] = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::game_audio_station_hash(i));
         fm::game_audio_set_lengths(inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash), lens, n);
-        g_engine.set_game_feed(true);
+        // An extra station is not carried by the game: the plugin plays it itself (in the car).
+        g_engine.set_game_feed(!g_multi || g_play_hash == fm::kCustomHash);
         // Custom: songs only, no DJ or ads (the copied station has its own). Repeated in case the game resets it.
         if ((g_music_only_timer -= dt) <= 0.0) {
             g_music_only_timer = 5.0;
@@ -1449,6 +1484,23 @@ void VISE_CALL on_tick(void*, double dt)
         }
     }
     const bool heard = g_game_sound && (fm::game_audio_custom_heard(1500) || (g_custom_speaker_near && !in_vehicle));
+    // Separate stations: play the station tuned in your car, or the car heard from outside; speakers
+    // (and game sound heard around you) play the main Custom.
+    if (g_multi) {
+        uint32_t want = 0;
+        if (tuned_ours) want = tuned_ours;
+        else if (src_kind == 1 && g_outside_hash) want = g_outside_hash;
+        else if (src_kind == 2 || (heard && !(selected && in_vehicle))) want = fm::kCustomHash;
+        const int wi = want ? wheel_station_of(want) : -1;
+        if (wi >= 0 && want != g_play_hash) {
+            g_play_hash = want;
+            g_engine.select_station(g_wstations[wi].engine);
+            fm::song_hook_set_station(want);
+            g_song_seq = ~0u;   // refresh the wheel's song text for the new station
+            logf("custom-radio: playing the %s station (%s)", g_wstations[wi].name.c_str(),
+                 narrow(g_engine.station_name(g_wstations[wi].engine)).c_str());
+        }
+    }
     const bool active = ((selected && in_vehicle) || outside || heard) && !g_user_paused && !g_game_paused &&
                         (focused || !g_cfg.pause_unfocused);
     // Custom tuned near you (your car, or a speaker), whether playing or paused.
@@ -1552,6 +1604,29 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     scan_music(dir + L"\\music", files);
     std::vector<fm::Station> stations;
     if (!files.empty()) stations.push_back({L"Local Music", ""});
+    // Folder stations: each folder inside stations\ is a station of its own (named after the folder).
+    {
+        const std::wstring sdir = dir + L"\\stations";
+        CreateDirectoryW(sdir.c_str(), nullptr);
+        std::vector<std::wstring> names;
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((sdir + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                const std::wstring n = fd.cFileName;
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && n != L"." && n != L"..") names.push_back(n);
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+        std::sort(names.begin(), names.end());
+        for (const std::wstring& n : names) {
+            fm::Station fs;
+            fs.name = n;
+            scan_music(sdir + L"\\" + n, fs.files);
+            logf("custom-radio: station folder %s: %zu songs", narrow(n).c_str(), fs.files.size());
+            if (!fs.files.empty()) stations.push_back(std::move(fs));
+        }
+    }
     if (g_cfg.spotify) {
         fm::Station sp;
         sp.name = L"Spotify";
@@ -1602,6 +1677,23 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     int start = g_saved_station >= 0 && g_saved_station < (int)stations.size() ? g_saved_station : 0;
     for (size_t i = 0; i < stations.size(); ++i)
         if (!g_saved_source.empty() && narrow(stations[i].name) == g_saved_source) start = (int)i;
+    // Separate stations: Custom plays the first source (your music folder), each other source is a
+    // station of its own on the wheel.
+    if (g_cfg.wheel_mode && g_cfg.separate_stations && stations.size() > 1) {
+        const std::string name = g_cfg.station_name.empty() ? std::string("Custom") : g_cfg.station_name;
+        g_wstations.push_back({fm::kCustomHash, 0, name});
+        for (size_t i = 1; i < stations.size(); ++i) {
+            if ((int)g_wstations.size() > fm::kMaxExtraStations) {
+                logf("custom-radio: more than %d extra stations; %s left out", fm::kMaxExtraStations,
+                     narrow(stations[i].name).c_str());
+                continue;
+            }
+            g_wstations.push_back({fm::kExtraStationHash[g_wstations.size() - 1], (int)i, narrow(stations[i].name)});
+        }
+        g_multi = true;
+        start = 0;
+        logf("custom-radio: separate stations: Custom + %zu more on the wheel", g_wstations.size() - 1);
+    }
     logf("custom-radio: Custom starts on its last source: %s", narrow(stations[start].name).c_str());
     g_engine.start(&logf, std::move(stations), std::move(files), g_cfg.shuffle, g_cfg.volume, start);
     if (g_cfg.spotify || g_cfg.apple_music) {

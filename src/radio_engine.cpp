@@ -574,6 +574,8 @@ void RadioEngine::start(LogFn log, std::vector<Station> stations, std::vector<st
     log_ = log;
     stations_ = std::move(stations);
     files_ = std::move(local_files);
+    for (Station& s : stations_)   // local stations without their own folder play the main music folder
+        if (s.url.empty() && !s.youtube && s.media == 0 && s.files.empty()) s.files = files_;
     shuffle_ = shuffle;
     volume_ = std::clamp(volume, 0, 100);
     if (start_station < 0 || start_station >= (int)stations_.size()) start_station = 0;
@@ -600,6 +602,13 @@ void RadioEngine::next_station()
 {
     if (stations_.empty()) return;
     station_ = (station_.load() + 1) % (int)stations_.size();
+    station_gen_++;
+}
+
+void RadioEngine::select_station(int i)
+{
+    if (i < 0 || i >= (int)stations_.size() || i == station_.load()) return;
+    station_ = i;
     station_gen_++;
 }
 
@@ -702,7 +711,7 @@ void RadioEngine::worker()
     int order_station = -1;
     auto track_count = [&](int st) -> size_t {
         if (st < 0 || st >= (int)stations_.size()) return 0;
-        if (!stations_[st].youtube) return files_.size();
+        if (!stations_[st].youtube) return stations_[st].files.size();
         std::lock_guard<std::mutex> lk(yt_mu_);
         return yt_[st].size();
     };
@@ -834,10 +843,12 @@ void RadioEngine::worker()
                     order_pos = restart ? cur_pos : (cur_pos > 0 ? cur_pos - 1 : 0);
                 }
                 // Local music: next file in the play order; skip unreadable files.
-                for (size_t tries = 0; tries < files_.size() && !src; ++tries) {
+                const std::vector<std::wstring>& lf = s.files;
+                for (size_t tries = 0; tries < lf.size() && !src; ++tries) {
                     if (order_pos >= order.size()) reshuffle();
+                    if (order_pos >= order.size() || order[order_pos] >= lf.size()) break;
                     cur_pos = order_pos;
-                    const std::wstring& f = files_[order[order_pos++]];
+                    const std::wstring& f = lf[order[order_pos++]];
                     src = open_file(f);
                     if (!src) { log_("custom-radio: skipped unreadable file %s", narrow(f).c_str()); continue; }
                     np_len_ = src->length();

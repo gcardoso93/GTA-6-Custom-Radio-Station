@@ -53,6 +53,7 @@ uintptr_t g_tpl = 0;          // the game station the clones are copied from
 // hash, on the wheel right after Custom. Silenced: the game plays nothing on them (yet).
 uint8_t* g_extra[kMaxExtraStations] = {};
 bool g_extra_built[kMaxExtraStations] = {};
+uint32_t g_extra_label[kMaxExtraStations] = {};
 int g_extra_want = 0;
 
 bool rd(uintptr_t a, void* out, size_t n)
@@ -305,7 +306,8 @@ void inject_extras(LogFn L)
         }
         char what[32];
         snprintf(what, sizeof what, "Custom %d", i + 2);
-        if (!insert_on_wheel(L, (uintptr_t)g_extra[i], kExtraStationHash[i], g_label, what)) return;
+        const uint32_t label = g_extra_label[i] ? g_extra_label[i] : g_label;
+        if (!insert_on_wheel(L, (uintptr_t)g_extra[i], kExtraStationHash[i], label, what)) return;
     }
 }
 
@@ -389,6 +391,7 @@ bool wheel_inject(LogFn L)
 
 void wheel_set_extra_count(int n) { g_extra_want = n < 0 ? 0 : (n > kMaxExtraStations ? kMaxExtraStations : n); }
 int wheel_extra_count() { return g_extra_want; }
+void wheel_set_extra_label(int i, uint32_t label) { if (i >= 0 && i < kMaxExtraStations) g_extra_label[i] = label; }
 
 bool wheel_all_on_wheel()
 {

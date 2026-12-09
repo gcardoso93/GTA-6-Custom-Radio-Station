@@ -13,6 +13,7 @@
 // function, so no station's text is modified.
 
 #include "text_hook.hpp"
+#include "wheel_inject.hpp"
 #include "wheel_probe.hpp"
 
 #include <windows.h>
@@ -56,6 +57,10 @@ struct SongText {
 };
 SongText g_song[2] = {{0x20, {0x2000, 0x2400}, 0, {0}}, {0x30, {0x2800, 0x2C00}, 0, {0}}};   // title, artist
 std::atomic<bool> g_song_ready{false};
+
+// Extra stations' names: {vtable, text} objects at +0x10*i, 0x400-byte text buffers from +0x100.
+uint8_t* g_extra_mem = nullptr;
+std::atomic<void*> g_extra_obj[kMaxExtraStations] = {};
 uint32_t g_song_n = 0;
 
 // Writes text into a 0x400-byte buffer in the template's encoding. Returns false if it can't be encoded.
@@ -91,6 +96,11 @@ void* __fastcall detour(uint32_t dict, uint32_t hash)
     if (hash == kCustomLabel) {
         if (void* f = g_fake.load()) return f;
     }
+    for (int i = 0; i < kMaxExtraStations; ++i)
+        if (hash == kExtraStationHash[i]) {
+            if (void* o = g_extra_obj[i].load()) return o;
+            break;
+        }
     if (g_song_ready.load(std::memory_order_acquire)) {
         for (const SongText& s : g_song) {
             if (hash && hash == s.label.load(std::memory_order_acquire)) return g_mem + s.obj;
@@ -194,6 +204,7 @@ void text_hook_disable()
 {
     g_song_ready = false;
     g_fake = nullptr;
+    for (auto& o : g_extra_obj) o = nullptr;
 }
 
 bool text_hook_build(LogFn L, const std::string& name)
@@ -240,6 +251,26 @@ bool text_hook_build(LogFn L, const std::string& name)
     g_song_ready.store(true, std::memory_order_release);
     g_fake = fake;
     L("text: Custom label %08X now reads \"%s\"", kCustomLabel, name.c_str());
+    return true;
+}
+
+bool text_hook_set_extra_name(int i, const std::string& name)
+{
+    if (i < 0 || i >= kMaxExtraStations || name.empty()) return false;
+    if (!g_fake.load() || !g_kind) return false;
+    if (g_extra_obj[i].load()) return true;
+    if (!g_extra_mem) {
+        g_extra_mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x100 + 0x400 * kMaxExtraStations,
+                                                         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!g_extra_mem) return false;
+    }
+    uint8_t* obj = g_extra_mem + 0x10 * i;
+    uint8_t* buf = g_extra_mem + 0x100 + 0x400 * i;
+    if (!write_text(buf, name)) return false;
+    memcpy(obj, g_mem, 8);   // the same vtable as Custom's name object
+    const uint64_t bp = (uint64_t)(uintptr_t)buf;
+    memcpy(obj + 8, &bp, 8);
+    g_extra_obj[i] = obj;
     return true;
 }
 
