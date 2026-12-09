@@ -100,7 +100,8 @@ std::atomic<float> g_custom_len{0.0f};
 std::atomic<float> g_station_len[kStations];
 
 std::atomic<unsigned long long> g_custom_song_ms{0};   // when Custom's current song started (tick time)
-std::atomic<bool> g_custom_playing{false};              // Custom is heard (your car or a speaker near you)
+std::atomic<bool> g_custom_playing{false};
+std::atomic<int> g_our_cat{-1};   // catalog station of the songs ours play (diagnostics)              // Custom is heard (your car or a speaker near you)
 std::atomic<long long> g_dj_muted{0};
 
 // 0: not Custom's song. 1: Custom's song. 2: Custom's song, but a real station plays the very same song
@@ -234,20 +235,21 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 s.item = item;
                 s.ever_item = true;
                 ++s.matched;
-                // Diagnostics: a Back Country song plays while Custom is near you but isn't taken as Custom's
-                // (then the real song is heard). Logged once per song, with what the match compared.
-                if (!custom && g_custom_playing.load() && s.reject_logged != item && g_log) {
+                // Diagnostics: a song of the station ours are copied from plays near you, but isn't taken as
+                // Custom's (then the real song is heard). Logged once per song, with what the match compared.
+                if (custom) g_our_cat = kCatalog[item - 1].station;
+                else if (g_custom_playing.load() && kCatalog[item - 1].station == g_our_cat.load() &&
+                         s.reject_logged != item && g_log) {
                     s.reject_logged = item;
                     const float c = g_custom_len.load(), len = kCatalog[item - 1].seconds;
-                    int near_station = -1;
-                    for (size_t i = 0; i < kStations; ++i) {
-                        const float v = g_station_len[i].load();
-                        if (v > 0 && std::fabs(v - len) <= std::fabs(c - len)) { near_station = (int)i; break; }
+                    float near = 0;
+                    for (size_t k = 0; k < kStations; ++k) {
+                        const float v = g_station_len[k].load();
+                        if (v > 0 && std::fabs(v - len) <= std::fabs(c - len) + 0.001f) { near = v; break; }
                     }
-                    g_log("game-sound: a stream plays %s (%.1f s) near you, not taken as Custom's: the game says "
-                          "Custom's song is %.1f s%s%s (match %d)",
-                          kCatalog[item - 1].title, len, c, near_station >= 0 ? ", and a real station plays a song of " : "",
-                          near_station >= 0 ? "about that length" : "", m);
+                    g_log("game-sound: %s (%.1f s) plays near you but isn't taken as Custom's: the game says the song "
+                          "of the station you hear is %.1f s; a real station's song %.1f s (match %d)",
+                          kCatalog[item - 1].title, len, c, near, m);
                 }
             }
         }
