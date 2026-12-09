@@ -1247,14 +1247,14 @@ void VISE_CALL on_tick(void*, double dt)
         const bool exists = inv.call<bool>(N::ENTITY::DOES_ENTITY_EXIST, g_custom_veh);
         const bool on = exists && inv.call<bool>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, g_custom_veh);
         const uint32_t st = on ? inv.call<uint32_t>(N::AUDIO::_GET_ENTITY_RADIO_STATION, g_custom_veh) : 0;
-        const bool near = on && ped.valid() &&
+        const bool in_earshot = on && ped.valid() &&
                           [&] {
                               const vise::Vec3 a = inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, ped, true);
                               const vise::Vec3 b = inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, g_custom_veh, true);
                               const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
                               return dx * dx + dy * dy + dz * dz <= kSpeakerHearing * kSpeakerHearing;
                           }();
-        g_outside_hash = near && ours(st) ? st : 0;
+        g_outside_hash = in_earshot && ours(st) ? st : 0;
         if (!exists) g_custom_veh = {};
     } else if (!g_game_sound && g_cfg.wheel_mode && g_cfg.play_outside && g_custom_veh.valid() && ped.valid()) {
         const bool exists = inv.call<bool>(N::ENTITY::DOES_ENTITY_EXIST, g_custom_veh);
