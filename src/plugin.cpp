@@ -668,6 +668,7 @@ struct WheelStation {
     uint32_t hash;
     int engine;
     std::string name;
+    std::wstring logo;   // its own picture (stations\<name>\logo.png or logos\<name>.png), or empty
 };
 std::vector<WheelStation> g_wstations;
 bool g_multi = false;                  // more than one Custom station on the wheel (no source button)
@@ -1719,14 +1720,28 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     // station of its own on the wheel.
     if (g_cfg.wheel_mode && g_cfg.separate_stations && stations.size() > 1) {
         const std::string name = g_cfg.station_name.empty() ? std::string("Custom") : g_cfg.station_name;
-        g_wstations.push_back({fm::kCustomHash, 0, name});
+        g_wstations.push_back({fm::kCustomHash, 0, name, {}});
+        // A station's own picture: logo.png (or .jpg / .jpeg / .bmp) in its folder, else logos\<name>.png.
+        CreateDirectoryW((dir + L"\\logos").c_str(), nullptr);
+        auto find_logo = [&](const fm::Station& s) -> std::wstring {
+            std::vector<std::wstring> tries;
+            for (const wchar_t* ext : {L".png", L".jpg", L".jpeg", L".bmp"}) {
+                if (s.url.empty() && !s.youtube && s.media == 0 && !s.files.empty())
+                    tries.push_back(dir + L"\\stations\\" + s.name + L"\\logo" + ext);
+                tries.push_back(dir + L"\\logos\\" + s.name + ext);
+            }
+            for (const std::wstring& p : tries)
+                if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) return p;
+            return {};
+        };
         for (size_t i = 1; i < stations.size(); ++i) {
             if ((int)g_wstations.size() > fm::kMaxExtraStations) {
                 logf("custom-radio: more than %d extra stations; %s left out", fm::kMaxExtraStations,
                      narrow(stations[i].name).c_str());
                 continue;
             }
-            g_wstations.push_back({fm::kExtraStationHash[g_wstations.size() - 1], (int)i, narrow(stations[i].name)});
+            g_wstations.push_back({fm::kExtraStationHash[g_wstations.size() - 1], (int)i, narrow(stations[i].name),
+                                   find_logo(stations[i])});
         }
         g_multi = true;
         start = 0;
@@ -1761,14 +1776,34 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     logf("custom-radio: remembered: last choice %s", g_last_custom ? "Custom" : "another station");
     g_engine_started = true;
 
-    // Custom's own logo: drawn into the hidden Thrillbilly station's logo slot (station_icon -1).
-    if (g_cfg.wheel_mode && !g_cfg.custom_logo.empty()) {
-        const std::wstring logo = dir + L"\\" + widen(g_cfg.custom_logo);
-        if (GetFileAttributesW(logo.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            fm::wheel_set_icon_slot(-1);
-            fm::custom_logo_start(&logf, logo);
-            logf("logo: using %s as Custom's logo", g_cfg.custom_logo.c_str());
+    // Logos of your own: Custom's logo.png goes into the hidden Thrillbilly station's logo (station_icon
+    // -1, slot 0); the stations' own pictures into the logos of five more hidden stations (slots 1-5).
+    if (g_cfg.wheel_mode) {
+        std::vector<std::wstring> pics(fm::kLogoSlots);
+        if (!g_cfg.custom_logo.empty()) {
+            const std::wstring logo = dir + L"\\" + widen(g_cfg.custom_logo);
+            if (GetFileAttributesW(logo.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                fm::wheel_set_icon_slot(-1);
+                pics[0] = logo;
+                logf("logo: using %s as Custom's logo", g_cfg.custom_logo.c_str());
+            }
         }
+        int slot = 1;
+        for (size_t i = 1; g_multi && i < g_wstations.size(); ++i) {
+            if (g_wstations[i].logo.empty()) continue;
+            if (slot >= fm::kLogoSlots) {
+                logf("logo: no logo slot left for the %s station's picture (%d stations can have one)",
+                     g_wstations[i].name.c_str(), fm::kLogoSlots - 1);
+                continue;
+            }
+            pics[slot] = g_wstations[i].logo;
+            fm::wheel_set_extra_logo((int)i - 1, fm::custom_logo_slot_code(slot));
+            logf("logo: the %s station uses %s", g_wstations[i].name.c_str(), narrow(g_wstations[i].logo).c_str());
+            ++slot;
+        }
+        bool any = false;
+        for (const auto& p : pics) any = any || !p.empty();
+        if (any) fm::custom_logo_start_slots(&logf, pics);
     }
 
     if (api.register_tick(&on_tick, nullptr, &g_tick) == VISE_OK) {

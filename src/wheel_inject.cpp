@@ -54,6 +54,7 @@ uintptr_t g_tpl = 0;          // the game station the clones are copied from
 uint8_t* g_extra[kMaxExtraStations] = {};
 bool g_extra_built[kMaxExtraStations] = {};
 uint32_t g_extra_label[kMaxExtraStations] = {};
+uint64_t g_extra_logo[kMaxExtraStations] = {};
 int g_extra_want = 0;
 
 bool rd(uintptr_t a, void* out, size_t n)
@@ -102,7 +103,7 @@ bool find_object(LogFn L)
 // Custom's own name/logo record in the wheel's UI table ({station hash, text label, logo, 0}).
 // The PS5 mod re-labelled the fd094486 (Thrillbilly) record instead; this appends a new one so
 // every existing record stays exactly as the game made it.
-void ui_record(LogFn L, uint32_t wheel, uint32_t hash, uint32_t label)
+void ui_record(LogFn L, uint32_t wheel, uint32_t hash, uint32_t label, uint64_t logo_code = 0)
 {
     const uintptr_t tab = (uintptr_t)rq(g_obj + O_TAB);
     uint16_t cnt = 0, cap = 0;
@@ -123,7 +124,7 @@ void ui_record(LogFn L, uint32_t wheel, uint32_t hash, uint32_t label)
             if (rd32(tab + i * 0x18u) == hash) return rq(tab + i * 0x18u + 8);
         return 0;
     };
-    uint64_t logo = find_logo(want);
+    uint64_t logo = logo_code ? logo_code : find_logo(want);
     if (!logo && want != ICON_DONOR) {
         L("wheel: no logo for station %08X (station_icon=%d), using the default", want, g_icon_slot);
         logo = find_logo(ICON_DONOR);
@@ -244,7 +245,7 @@ bool station_on_wheel(uintptr_t st)
 
 // Inserts `st` at the end of the wheel part of the station list (the off-wheel stations move up by one,
 // their order kept) and gives it a ui record.
-bool insert_on_wheel(LogFn L, uintptr_t st, uint32_t hash, uint32_t label, const char* what)
+bool insert_on_wheel(LogFn L, uintptr_t st, uint32_t hash, uint32_t label, const char* what, uint64_t logo_code = 0)
 {
     const uint32_t count = rd32(g_obj + O_COUNT), wheel = rd32(g_obj + O_WHEEL);
     if (count < 100 || count > 250 || wheel < 10 || wheel > 40) {
@@ -268,7 +269,7 @@ bool insert_on_wheel(LogFn L, uintptr_t st, uint32_t hash, uint32_t label, const
     ok = ok && wr(g_obj + O_CHANGE, &one, 1);
     if (!ok) { L("wheel: list write failed"); return false; }
     L("wheel: %s added to the wheel at slot %u (wheel now %u, total %u)", what, wheel, w1, c1);
-    ui_record(L, w1, hash, label);
+    ui_record(L, w1, hash, label, logo_code);
     return true;
 }
 
@@ -309,7 +310,7 @@ void inject_extras(LogFn L)
         char what[32];
         snprintf(what, sizeof what, "Custom %d", i + 2);
         const uint32_t label = g_extra_label[i] ? g_extra_label[i] : g_label;
-        if (!insert_on_wheel(L, (uintptr_t)g_extra[i], kExtraStationHash[i], label, what)) return;
+        if (!insert_on_wheel(L, (uintptr_t)g_extra[i], kExtraStationHash[i], label, what, g_extra_logo[i])) return;
     }
 }
 
@@ -394,6 +395,7 @@ bool wheel_inject(LogFn L)
 void wheel_set_extra_count(int n) { g_extra_want = n < 0 ? 0 : (n > kMaxExtraStations ? kMaxExtraStations : n); }
 int wheel_extra_count() { return g_extra_want; }
 void wheel_set_extra_label(int i, uint32_t label) { if (i >= 0 && i < kMaxExtraStations) g_extra_label[i] = label; }
+void wheel_set_extra_logo(int i, uint64_t code) { if (i >= 0 && i < kMaxExtraStations) g_extra_logo[i] = code; }
 
 bool wheel_all_on_wheel()
 {

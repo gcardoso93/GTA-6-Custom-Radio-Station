@@ -31,6 +31,8 @@ void* wheel_custom_settings();
 void wheel_set_extra_count(int n);
 // Extra station i's name label on the wheel (0 = the same label as Custom). Set before it is added.
 void wheel_set_extra_label(int i, uint32_t label);
+// Extra station i's logo on the wheel: a texture code (0 = the same logo as Custom). Set before it is added.
+void wheel_set_extra_logo(int i, uint64_t code);
 int wheel_extra_count();
 // Custom and every wanted extra station are on the wheel.
 bool wheel_all_on_wheel();
