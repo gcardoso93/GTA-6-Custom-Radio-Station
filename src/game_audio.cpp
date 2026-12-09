@@ -100,8 +100,8 @@ std::atomic<float> g_custom_len{0.0f};
 std::atomic<float> g_station_len[kStations];
 
 std::atomic<unsigned long long> g_custom_song_ms{0};   // when Custom's current song started (tick time)
-std::atomic<bool> g_custom_playing{false};
-std::atomic<int> g_our_cat{-1};   // catalog station of the songs ours play (diagnostics)              // Custom is heard (your car or a speaker near you)
+std::atomic<bool> g_custom_playing{false};              // Custom is heard (your car or a speaker near you)
+std::atomic<int> g_our_cat{-1};                         // catalog station of the songs ours play (diagnostics)
 std::atomic<long long> g_dj_muted{0};
 
 // 0: not Custom's song. 1: Custom's song. 2: Custom's song, but a real station plays the very same song
@@ -242,14 +242,14 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                          s.reject_logged != item && g_log) {
                     s.reject_logged = item;
                     const float c = g_custom_len.load(), len = kCatalog[item - 1].seconds;
-                    float near = 0;
+                    float other_len = 0;
                     for (size_t k = 0; k < kStations; ++k) {
                         const float v = g_station_len[k].load();
-                        if (v > 0 && std::fabs(v - len) <= std::fabs(c - len) + 0.001f) { near = v; break; }
+                        if (v > 0 && std::fabs(v - len) <= std::fabs(c - len) + 0.001f) { other_len = v; break; }
                     }
                     g_log("game-sound: %s (%.1f s) plays near you but isn't taken as Custom's: the game says the song "
                           "of the station you hear is %.1f s; a real station's song %.1f s (match %d)",
-                          kCatalog[item - 1].title, len, c, near, m);
+                          kCatalog[item - 1].title, len, c, other_len, m);
                 }
             }
         }
