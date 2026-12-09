@@ -28,6 +28,8 @@ bool text_hook_set_song(const std::string& title, const std::string& artist);
 uint32_t text_hook_song_label(bool artist);
 // GetTickCount64() of the last frame the radio wheel was on screen (0 = never).
 unsigned long long text_hook_wheel_open_ms();
+// Extra Custom station i's wheel name (label kExtraStationHash[i]); after text_hook_build. Fixed once set.
+bool text_hook_set_extra_name(int i, const std::string& name);
 // Stop answering Custom's label (falls back to the game's normal lookup).
 void text_hook_disable();
 
