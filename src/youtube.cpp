@@ -640,6 +640,30 @@ bool PcmProcess::ready()
     return false;
 }
 
+bool PcmProcess::discard(uint64_t& frames)
+{
+    if (!pipe_) { frames = 0; return false; }
+    char buf[65536];
+    while (frames) {
+        DWORD avail = 0;
+        if (!PeekNamedPipe((HANDLE)pipe_, nullptr, 0, nullptr, &avail, nullptr)) { frames = 0; return false; }
+        if (avail < 4) return true;   // nothing more yet
+        DWORD want = (DWORD)std::min<uint64_t>(std::min<uint64_t>(avail, sizeof buf), frames * 4);
+        want -= want % 4;
+        DWORD n = 0;
+        if (!ReadFile((HANDLE)pipe_, buf, want, &n, nullptr) || !n) { frames = 0; return false; }
+        // Keep whole frames: finish a partly read one.
+        while (n % 4) {
+            DWORD got = 0;
+            if (!ReadFile((HANDLE)pipe_, buf + n, 4 - n % 4, &got, nullptr) || !got) { frames = 0; return false; }
+            n += got;
+        }
+        has_sound_ = true;
+        frames -= std::min<uint64_t>(frames, n / 4);
+    }
+    return true;
+}
+
 size_t PcmProcess::read(int16_t* out, size_t frames)
 {
     if (!pipe_) return 0;

@@ -49,6 +49,9 @@ public:
     bool start(const std::string& input, double start_seconds, bool is_page);
     // False while a download is starting and there is no sound yet (read() would wait for it).
     bool ready();
+    // Throws away up to `frames` frames that have already arrived, without waiting (counts them off).
+    // False when the sound has ended.
+    bool discard(uint64_t& frames);
     size_t read(int16_t* out, size_t frames);   // 0 = ended / failed
     void stop();
 

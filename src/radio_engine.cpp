@@ -168,20 +168,55 @@ struct OggFile : Source {
 // A YouTube song: ffmpeg decodes the cached file, or what yt-dlp downloads, to 48 kHz stereo.
 struct YtSource : Source {
     PcmProcess proc;
-    std::string input;
+    std::string id, input;
     bool is_page = false;
     double duration = 0;
     bool ok = false;
-    YtSource(std::string in, bool page, double dur) : input(std::move(in)), is_page(page), duration(dur)
+    uint64_t pos = 0;    // frames given out (or skipped) so far
+    uint64_t skip = 0;   // frames still to skip (a jump ahead while the song downloads)
+    YtSource(std::string vid, std::string in, bool page, double dur)
+        : id(std::move(vid)), input(std::move(in)), is_page(page), duration(dur)
     {
         channels = 2;
         rate = 48000;
         ok = proc.start(input, 0, is_page);
     }
-    size_t read(int16_t* o, size_t f) override { return ok ? proc.read(o, f) : 0; }
-    bool seek(uint64_t f) override { ok = proc.start(input, (double)f / rate, is_page); return ok; }
+    size_t read(int16_t* o, size_t f) override
+    {
+        const size_t n = ok ? proc.read(o, f) : 0;
+        pos += n;
+        return n;
+    }
+    bool seek(uint64_t f) override
+    {
+        // Downloaded meanwhile: jump inside the file (at once).
+        std::wstring cached;
+        if (is_page && yt_cached(id, cached)) {
+            input = narrow(cached);
+            is_page = false;
+        }
+        // Still downloading: a jump ahead skips the sound as it arrives (much faster than starting
+        // the download again). A jump back starts it again from there.
+        if (is_page && f >= pos) {
+            skip = f - pos;
+            pos = f;
+            return true;
+        }
+        skip = 0;
+        ok = proc.start(input, (double)f / rate, is_page);
+        pos = f;
+        return ok;
+    }
     uint64_t length() override { return (uint64_t)(duration * rate); }
-    bool waiting() override { return ok && !proc.ready(); }
+    bool waiting() override
+    {
+        if (!ok) return false;
+        if (skip) {
+            if (!proc.discard(skip)) skip = 0;   // ended: read() says so
+            return skip > 0;
+        }
+        return !proc.ready();
+    }
 };
 
 std::unique_ptr<Source> open_youtube(const YtTrack& t)
@@ -189,9 +224,9 @@ std::unique_ptr<Source> open_youtube(const YtTrack& t)
     std::wstring cached;
     std::unique_ptr<YtSource> s;
     if (yt_cached(t.id, cached))
-        s = std::make_unique<YtSource>(narrow(cached), false, t.duration);
+        s = std::make_unique<YtSource>(t.id, narrow(cached), false, t.duration);
     else   // not cached yet: yt-dlp downloads it while it plays (a few seconds before it starts)
-        s = std::make_unique<YtSource>("https://www.youtube.com/watch?v=" + t.id, true, t.duration);
+        s = std::make_unique<YtSource>(t.id, "https://www.youtube.com/watch?v=" + t.id, true, t.duration);
     if (!s->ok) return nullptr;
     s->song = t.title;
     s->artist = t.artist;
