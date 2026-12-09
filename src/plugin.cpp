@@ -682,10 +682,11 @@ int wheel_station_of(uint32_t h)
 // One of our stations: Custom, or (separate stations) an extra one.
 bool ours(uint32_t h) { return h == 0xF60CF1EAu || (g_multi && wheel_station_of(h) > 0); }
 bool g_game_sound_flag = false;        // mirrors g_game_sound (declared later)
-// Heard from outside / from speakers through the plugin's own 3D sound: every station of ours without
-// game sound; with game sound only the extra stations (the game carries Custom itself).
-bool plugin_3d(uint32_t h) { return ours(h) && (!g_game_sound_flag || h != 0xF60CF1EAu); }
+// Heard from outside / from speakers through the plugin's own 3D sound: only without game sound
+// (with game sound the game plays every station of ours itself, in its own 3D).
+bool plugin_3d(uint32_t h) { return ours(h) && !g_game_sound_flag; }
 uint32_t g_radio_hash = 0;             // the station of the nearest speaker the plugin plays
+uint32_t g_speaker_hash = 0;           // game sound: the station of the nearest speaker of ours in earshot
 double g_restore_wait = 0.0;
 
 void save_state()
@@ -976,6 +977,7 @@ void VISE_CALL on_tick(void*, double dt)
     flush_log_to_host();
     if (!g_engine_started) return;
     g_engine.heartbeat();
+    g_game_sound_flag = g_game_sound;
 
     const vise::game::NativeInvoker inv(g_host);
 
@@ -1235,10 +1237,26 @@ void VISE_CALL on_tick(void*, double dt)
     if (g_cfg.wheel_mode && in_vehicle) {
         // Remember the car while Custom plays in it. The game can switch the radio's on-flag off
         // while the player is still climbing out, so only forget it for another station / car.
+        g_outside_hash = 0;
         if (g_custom_live) { g_custom_veh = veh; g_outside_grace = 1.0; }
         else if (!same(g_custom_veh, veh) || (g_last_station_hash != 0 && !ours(g_last_station_hash)))
             g_custom_veh = {};
-    } else if ((!g_game_sound || g_multi) && g_cfg.wheel_mode && g_cfg.play_outside && g_custom_veh.valid() && ped.valid()) {
+    } else if (g_game_sound && g_multi && g_cfg.wheel_mode && g_custom_veh.valid() && ped.valid()) {
+        // Game sound: the game plays the car from outside itself; only note which station of ours it
+        // is on, while it is in earshot, so that station's music is the one played.
+        const bool exists = inv.call<bool>(N::ENTITY::DOES_ENTITY_EXIST, g_custom_veh);
+        const bool on = exists && inv.call<bool>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, g_custom_veh);
+        const uint32_t st = on ? inv.call<uint32_t>(N::AUDIO::_GET_ENTITY_RADIO_STATION, g_custom_veh) : 0;
+        const bool near = on && ped.valid() &&
+                          [&] {
+                              const vise::Vec3 a = inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, ped, true);
+                              const vise::Vec3 b = inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, g_custom_veh, true);
+                              const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+                              return dx * dx + dy * dy + dz * dz <= kSpeakerHearing * kSpeakerHearing;
+                          }();
+        g_outside_hash = near && ours(st) ? st : 0;
+        if (!exists) g_custom_veh = {};
+    } else if (!g_game_sound && g_cfg.wheel_mode && g_cfg.play_outside && g_custom_veh.valid() && ped.valid()) {
         const bool exists = inv.call<bool>(N::ENTITY::DOES_ENTITY_EXIST, g_custom_veh);
         const bool engine = exists && inv.call<bool>(N::VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING, g_custom_veh);
         const bool on = exists && inv.call<bool>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, g_custom_veh);
@@ -1275,7 +1293,6 @@ void VISE_CALL on_tick(void*, double dt)
     };
     // With game sound the game plays them itself; the scan then only tells the song-name hook which
     // radios are on Custom.
-    g_game_sound_flag = g_game_sound;
     if (g_cfg.wheel_mode && (g_game_sound || (g_cfg.play_from_radios && !g_custom_live)) && ped.valid()) {
         g_radio_scan -= dt;
         if (g_radio_scan <= 0.0) {
@@ -1283,6 +1300,8 @@ void VISE_CALL on_tick(void*, double dt)
             g_radio_found = false;
             std::vector<std::pair<uint64_t, uint64_t>> on_custom;
             bool custom_in_range = false;   // a speaker on Custom close enough to hear (game sound)
+            float speaker_best = kSpeakerHearing;
+            uint32_t speaker_hash = 0;
             static std::vector<std::pair<fm::RadioObject, long long>> s_seen;   // last state per object, for the log
             for (const fm::RadioObject& o : fm::radio_objects_list()) {
                 const vise::NativeHandle h{o.lo, o.hi};
@@ -1295,12 +1314,14 @@ void VISE_CALL on_tick(void*, double dt)
                     const bool on = inv.call<bool>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, h);
                     st = inv.call<uint32_t>(N::AUDIO::_GET_ENTITY_RADIO_STATION, h);
                     key = 1 | (on ? 2 : 0) | (ours(st) ? 4 : 0) | (long long)st << 8;
-                    if (on && st == fm::kCustomHash) {
+                    if (on && ours(st)) {
                         on_custom.push_back({o.lo, o.hi});
                         // Far-away speakers on Custom don't keep your music running.
-                        if (g_game_sound && !custom_in_range &&
-                            dist(me, inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, h, false)) <= kSpeakerHearing)
-                            custom_in_range = true;
+                        if (g_game_sound) {
+                            const float d = dist(me, inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, h, false));
+                            if (d <= kSpeakerHearing) custom_in_range = true;
+                            if (d <= speaker_best) { speaker_best = d; speaker_hash = st; }
+                        }
                     }
                     if (on && plugin_3d(st) && g_cfg.play_from_radios && !g_custom_live) {
                         p = inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, h, false);
@@ -1322,6 +1343,7 @@ void VISE_CALL on_tick(void*, double dt)
             if (s_seen.size() > 64) s_seen.erase(s_seen.begin(), s_seen.begin() + 32);
             fm::song_hook_set_radios(on_custom);
             g_custom_speaker_near = custom_in_range;
+            g_speaker_hash = speaker_hash;
         }
         if (g_radio_found) {
             const float range = std::max(5.0f, g_cfg.radio_range);
@@ -1482,13 +1504,16 @@ void VISE_CALL on_tick(void*, double dt)
         float lens[32] = {};
         const size_t n = std::min<size_t>(fm::game_audio_station_count(), 32);
         for (size_t i = 0; i < n; ++i) lens[i] = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::game_audio_station_hash(i));
-        fm::game_audio_set_lengths(inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash), lens, n);
-        // An extra station is not carried by the game: the plugin plays it itself (in the car).
-        g_engine.set_game_feed(!g_multi || g_play_hash == fm::kCustomHash);
+        // The song length tells the station's stream apart: the station of ours whose music plays now.
+        fm::game_audio_set_lengths(inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, g_multi ? g_play_hash : fm::kCustomHash),
+                                   lens, n);
+        g_engine.set_game_feed(true);
         // Custom: songs only, no DJ or ads (the copied station has its own). Repeated in case the game resets it.
         if ((g_music_only_timer -= dt) <= 0.0) {
             g_music_only_timer = 5.0;
             inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, fm::kCustomHash, true);
+            for (size_t i = 1; g_multi && i < g_wstations.size(); ++i)
+                inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, g_wstations[i].hash, true);
             static bool s_logged = false;
             if (!s_logged) { s_logged = true; logf("game-sound: Custom set to songs only (no ads or talk segments)"); }
         }
@@ -1499,8 +1524,9 @@ void VISE_CALL on_tick(void*, double dt)
     if (g_multi) {
         uint32_t want = 0;
         if (tuned_ours) want = tuned_ours;
-        else if (src_kind == 1 && g_outside_hash) want = g_outside_hash;
+        else if (g_outside_hash && (src_kind == 1 || (g_game_sound && !in_vehicle))) want = g_outside_hash;
         else if (src_kind == 2 && g_radio_hash) want = g_radio_hash;
+        else if (g_game_sound && g_custom_speaker_near && g_speaker_hash) want = g_speaker_hash;
         else if (heard && !(selected && in_vehicle)) want = fm::kCustomHash;
         const int wi = want ? wheel_station_of(want) : -1;
         if (wi >= 0 && want != g_play_hash) {

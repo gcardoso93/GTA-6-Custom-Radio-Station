@@ -301,7 +301,9 @@ void inject_extras(LogFn L)
         if (!g_extra_built[i]) {
             if (!g_tpl) g_tpl = find_template(L);
             if (!g_tpl) return;
-            if (!build_station(L, g_tpl, g_extra[i], kExtraStationHash[i], true)) return;
+            // Like Custom: with game sound the copy keeps its songs (the game plays them and the plugin
+            // replaces their sound), else it is silent.
+            if (!build_station(L, g_tpl, g_extra[i], kExtraStationHash[i], g_silence)) return;
             g_extra_built[i] = true;
         }
         char what[32];
