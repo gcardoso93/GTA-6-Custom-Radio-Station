@@ -227,7 +227,8 @@ YouTube changes often.
 Everything works as with your own files: song title and artist on the wheel, the progress bar,
 scrubbing, next / previous and shuffle. A song that hasn't played before takes a few seconds to
 start; after it plays it's kept in plugins\gta6-custom-radio\cache (up to 2 GB, see
-youtube_cache_mb), so it starts instantly next time. The mod also saves the next song ahead. Your
+youtube_cache_mb), so it starts instantly next time. The mod also saves the next song ahead,
+and with shuffle on a link starts on a song that's already saved, so it usually plays at once. Your
 music folder is never touched.
 
 Playing YouTube this way uses yt-dlp, which YouTube's terms of service don't allow. Use it at
