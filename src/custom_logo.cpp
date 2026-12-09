@@ -249,38 +249,6 @@ std::atomic<int> g_logged{0};
 std::atomic<int> g_swapped{0};
 std::atomic<bool> g_seen_read{false};
 
-// Diagnostics (temporary): the reads around the radio's logo batch. A ring of the last reads is dumped when
-// Thrillbilly's logo is read, and the reads of the next 3 seconds are logged as they come.
-struct DiagRead { uint64_t offset; uint32_t packed, dest; unsigned long long ms; };
-constexpr int kDiagRing = 256;
-DiagRead g_diag_ring[kDiagRing];
-std::atomic<unsigned> g_diag_n{0};
-std::atomic<unsigned long long> g_diag_until{0};
-std::atomic<int> g_diag_live{0};
-
-void diag_read(const DsRequest& r)
-{
-    const unsigned long long now = GetTickCount64();
-    const unsigned long long until = g_diag_until.load();
-    if (until && now <= until) {
-        if (g_diag_live.fetch_add(1) < 1500)
-            g_log("batch-diag: +read offset %llX packed %u dest %u", (unsigned long long)r.offset, r.source_size, r.destination_size);
-        return;
-    }
-    const unsigned i = g_diag_n.fetch_add(1);
-    g_diag_ring[i % kDiagRing] = {r.offset, r.source_size, r.destination_size, now};
-    if (r.offset == kSlots[0].offset && r.destination_size == kTexBytes && !until) {
-        g_diag_until = now + 3000;
-        const unsigned n = i + 1, from = n > kDiagRing ? n - kDiagRing : 0;
-        g_log("batch-diag: Thrillbilly's logo read; the %u reads before it:", n - from);
-        for (unsigned k = from; k < n; ++k) {
-            const DiagRead& d = g_diag_ring[k % kDiagRing];
-            g_log("batch-diag: -read offset %llX packed %u dest %u (%lld ms before)", (unsigned long long)d.offset, d.packed, d.dest,
-                  (long long)(now - d.ms));
-        }
-    }
-}
-
 bool ends_with_ui_pool(const wchar_t* path)
 {
     static constexpr wchar_t kName[] = L"ttdb_ui.ttpf";
@@ -331,7 +299,6 @@ void hooked_enqueue(void* queue, const DsRequest* request)
 {
     const EnqueueFn next = g_enqueue.load();
     if (!g_seen_read.exchange(true)) g_log("logo: the game's DirectStorage reads now pass through the plugin");
-    if (request) diag_read(*request);
     int how = 0;
     if (const int s = request ? logo_slot(*request, &how) : -1; s >= 0) {
         {
