@@ -168,20 +168,55 @@ struct OggFile : Source {
 // A YouTube song: ffmpeg decodes the cached file, or what yt-dlp downloads, to 48 kHz stereo.
 struct YtSource : Source {
     PcmProcess proc;
-    std::string input;
+    std::string id, input;
     bool is_page = false;
     double duration = 0;
     bool ok = false;
-    YtSource(std::string in, bool page, double dur) : input(std::move(in)), is_page(page), duration(dur)
+    uint64_t pos = 0;    // frames given out (or skipped) so far
+    uint64_t skip = 0;   // frames still to skip (a jump ahead while the song downloads)
+    YtSource(std::string vid, std::string in, bool page, double dur)
+        : id(std::move(vid)), input(std::move(in)), is_page(page), duration(dur)
     {
         channels = 2;
         rate = 48000;
         ok = proc.start(input, 0, is_page);
     }
-    size_t read(int16_t* o, size_t f) override { return ok ? proc.read(o, f) : 0; }
-    bool seek(uint64_t f) override { ok = proc.start(input, (double)f / rate, is_page); return ok; }
+    size_t read(int16_t* o, size_t f) override
+    {
+        const size_t n = ok ? proc.read(o, f) : 0;
+        pos += n;
+        return n;
+    }
+    bool seek(uint64_t f) override
+    {
+        // Downloaded meanwhile: jump inside the file (at once).
+        std::wstring cached;
+        if (is_page && yt_cached(id, cached)) {
+            input = narrow(cached);
+            is_page = false;
+        }
+        // Still downloading: a jump ahead skips the sound as it arrives (much faster than starting
+        // the download again). A jump back starts it again from there.
+        if (is_page && f >= pos) {
+            skip = f - pos;
+            pos = f;
+            return true;
+        }
+        skip = 0;
+        ok = proc.start(input, (double)f / rate, is_page);
+        pos = f;
+        return ok;
+    }
     uint64_t length() override { return (uint64_t)(duration * rate); }
-    bool waiting() override { return ok && !proc.ready(); }
+    bool waiting() override
+    {
+        if (!ok) return false;
+        if (skip) {
+            if (!proc.discard(skip)) skip = 0;   // ended: read() says so
+            return skip > 0;
+        }
+        return !proc.ready();
+    }
 };
 
 std::unique_ptr<Source> open_youtube(const YtTrack& t)
@@ -189,9 +224,9 @@ std::unique_ptr<Source> open_youtube(const YtTrack& t)
     std::wstring cached;
     std::unique_ptr<YtSource> s;
     if (yt_cached(t.id, cached))
-        s = std::make_unique<YtSource>(narrow(cached), false, t.duration);
+        s = std::make_unique<YtSource>(t.id, narrow(cached), false, t.duration);
     else   // not cached yet: yt-dlp downloads it while it plays (a few seconds before it starts)
-        s = std::make_unique<YtSource>("https://www.youtube.com/watch?v=" + t.id, true, t.duration);
+        s = std::make_unique<YtSource>(t.id, "https://www.youtube.com/watch?v=" + t.id, true, t.duration);
     if (!s->ok) return nullptr;
     s->song = t.title;
     s->artist = t.artist;
@@ -574,8 +609,6 @@ void RadioEngine::start(LogFn log, std::vector<Station> stations, std::vector<st
     log_ = log;
     stations_ = std::move(stations);
     files_ = std::move(local_files);
-    for (Station& s : stations_)   // local stations without their own folder play the main music folder
-        if (s.url.empty() && !s.youtube && s.media == 0 && s.files.empty()) s.files = files_;
     shuffle_ = shuffle;
     volume_ = std::clamp(volume, 0, 100);
     if (start_station < 0 || start_station >= (int)stations_.size()) start_station = 0;
@@ -602,13 +635,6 @@ void RadioEngine::next_station()
 {
     if (stations_.empty()) return;
     station_ = (station_.load() + 1) % (int)stations_.size();
-    station_gen_++;
-}
-
-void RadioEngine::select_station(int i)
-{
-    if (i < 0 || i >= (int)stations_.size() || i == station_.load()) return;
-    station_ = i;
     station_gen_++;
 }
 
@@ -713,7 +739,7 @@ void RadioEngine::worker()
     int order_station = -1;
     auto track_count = [&](int st) -> size_t {
         if (st < 0 || st >= (int)stations_.size()) return 0;
-        if (!stations_[st].youtube) return stations_[st].files.size();
+        if (!stations_[st].youtube) return files_.size();
         std::lock_guard<std::mutex> lk(yt_mu_);
         return yt_[st].size();
     };
@@ -737,18 +763,6 @@ void RadioEngine::worker()
         }
     };
     reshuffle();
-    // Each station keeps its play order and the song it was on, so switching stations and back
-    // carries on where it left off (no new shuffle).
-    struct Saved { std::vector<size_t> order; size_t cur_pos = 0; uint64_t played = 0; bool valid = false; };
-    std::vector<Saved> saved(stations_.size());
-    auto remember = [&] {   // the station being left: its order and the song now playing
-        if (order_station < 0 || order_station >= (int)saved.size()) return;
-        Saved& sv = saved[order_station];
-        sv.valid = src && src_station == order_station && !order.empty();
-        sv.order = order;
-        sv.cur_pos = cur_pos;
-        sv.played = sv.valid ? played : 0;
-    };
 
     auto paused_since = std::chrono::steady_clock::now();
     bool was_playing = false;
@@ -768,11 +782,7 @@ void RadioEngine::worker()
         if (media != spot_media) { spot_media = media; spot_song = 0; }   // coming back shows its song again
         if (!spot) spotcap_set(false, 0.0f);
         if (spot) {
-            if (src) {
-                remember();
-                order_station = cur_st;
-                src.reset(); out.flush(); src_gen = -1; src_station = -1;
-            }
+            if (src) { src.reset(); out.flush(); src_gen = -1; src_station = -1; }
             if (was_playing) { out.pause(); was_playing = false; }
             spotify_set_playing(playing_ && GetTickCount64() - hb_ms_.load() <= 300);
             const float v = volume_.load() / 100.0f;
@@ -826,23 +836,7 @@ void RadioEngine::worker()
 
         const int gen = station_gen_.load();
         const int st = station_.load();
-        uint64_t resume_at = 0;
-        const bool reshuffle_now = reshuffle_req_.exchange(false);
-        if (st != order_station) {
-            remember();
-            Saved& nv = saved[st];
-            if (!reshuffle_now && nv.valid && nv.order.size() == track_count(st) && nv.cur_pos < nv.order.size()) {
-                order = nv.order;
-                order_station = st;
-                cur_pos = order_pos = nv.cur_pos;
-                resume_at = nv.played;
-                nv.valid = false;
-            } else {
-                reshuffle();
-            }
-        } else if (reshuffle_now) {
-            reshuffle();
-        }
+        if (reshuffle_req_.exchange(false) || st != order_station) reshuffle();
         if (!src || gen != src_gen || st != src_station) {
             const bool user_change = src && (gen != src_gen || st != src_station);
             src.reset();
@@ -895,12 +889,10 @@ void RadioEngine::worker()
                     order_pos = restart ? cur_pos : (cur_pos > 0 ? cur_pos - 1 : 0);
                 }
                 // Local music: next file in the play order; skip unreadable files.
-                const std::vector<std::wstring>& lf = s.files;
-                for (size_t tries = 0; tries < lf.size() && !src; ++tries) {
+                for (size_t tries = 0; tries < files_.size() && !src; ++tries) {
                     if (order_pos >= order.size()) reshuffle();
-                    if (order_pos >= order.size() || order[order_pos] >= lf.size()) break;
                     cur_pos = order_pos;
-                    const std::wstring& f = lf[order[order_pos++]];
+                    const std::wstring& f = files_[order[order_pos++]];
                     src = open_file(f);
                     if (!src) { log_("custom-radio: skipped unreadable file %s", narrow(f).c_str()); continue; }
                     np_len_ = src->length();
@@ -923,14 +915,6 @@ void RadioEngine::worker()
             fail_streak = 0;
             played = 0;
             cur_rate_ = src->rate;
-            // Back on a local or YouTube station: the same song, from where it was left.
-            // YouTube songs too: by then the song is usually cached, so the jump is instant.
-            if (resume_at && (s.youtube || (s.url.empty() && s.media == 0)) && src->seek(resume_at)) {
-                played = resume_at;
-                np_pos_ = resume_at;
-                const unsigned p = src->rate ? (unsigned)(resume_at / src->rate) : 0;
-                log_("custom-radio: [%s] resumed at %u:%02u", narrow(s.name).c_str(), p / 60, p % 60);
-            }
             log_("custom-radio: [%s] %s", narrow(s.name).c_str(), src->title.c_str());
             src->title_changed = false;
             publish_title(src->title, src->song, src->artist);
