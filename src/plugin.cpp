@@ -1129,13 +1129,6 @@ void VISE_CALL on_tick(void*, double dt)
         }
     }
     fm::song_hook_report(&logf);
-    // Diagnostics (per-station logos): when the radio wheel opens and closes.
-    {
-        static bool s_open = false;
-        const unsigned long long o = fm::text_hook_wheel_open_ms();
-        const bool open = o && GetTickCount64() - o < 400;
-        if (open != s_open) { s_open = open; logf("wheel-watch: radio wheel %s", open ? "opened" : "closed"); }
-    }
 
     // Game sound not hooked at startup (the game may not be fully loaded yet): try again once a second.
     if (g_game_sound_tries > 0 && (g_game_sound_retry -= dt) <= 0.0) {
@@ -1775,8 +1768,6 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
             fm::wheel_set_icon_slot(-1);
             fm::custom_logo_start(&logf, logo);
             logf("logo: using %s as Custom's logo", g_cfg.custom_logo.c_str());
-        } else {
-            fm::custom_logo_watch(&logf);   // diagnostics for per-station logos (changes nothing)
         }
     }
 
