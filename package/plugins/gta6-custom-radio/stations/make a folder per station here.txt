@@ -1,0 +1,4 @@
+Each folder you make here is its own station on the radio wheel, named after the folder.
+For example: stations\Metal, stations\Chill. Put songs in it (mp3, flac, wav, ogg; sub-folders are fine)
+and restart the game. Up to 5 stations after Custom (Spotify and YouTube links count too).
+A logo.png (or .jpg) in a station's folder becomes its logo on the radio wheel (square, ideally 256x256).
