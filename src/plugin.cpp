@@ -681,6 +681,11 @@ int wheel_station_of(uint32_t h)
 }
 // One of our stations: Custom, or (separate stations) an extra one.
 bool ours(uint32_t h) { return h == 0xF60CF1EAu || (g_multi && wheel_station_of(h) > 0); }
+bool g_game_sound_flag = false;        // mirrors g_game_sound (declared later)
+// Heard from outside / from speakers through the plugin's own 3D sound: every station of ours without
+// game sound; with game sound only the extra stations (the game carries Custom itself).
+bool plugin_3d(uint32_t h) { return ours(h) && (!g_game_sound_flag || h != 0xF60CF1EAu); }
+uint32_t g_radio_hash = 0;             // the station of the nearest speaker the plugin plays
 double g_restore_wait = 0.0;
 
 void save_state()
@@ -1189,10 +1194,12 @@ void VISE_CALL on_tick(void*, double dt)
                 if (!g_last_custom) {
                     g_restore_pending = false;
                 } else if (fm::wheel_custom_on_wheel()) {
-                    g_restore_wait += dt;
+                    // 0 = the radio is still starting after the load: give it up to 15 s to report a station.
+                    g_restore_wait += h != 0 ? dt : dt * 0.1;
                     if (ours(h)) {
                         g_restore_pending = false;
-                        logf("custom-radio: the game restored Custom by itself");
+                        const int wi = g_multi ? wheel_station_of(h) : 0;
+                        logf("custom-radio: the game restored %s by itself", wi > 0 ? g_wstations[wi].name.c_str() : "Custom");
                     } else if (g_restore_wait > 1.5) {
                         // Don't force it with _CHANGE_ENTITY_RADIO_STATION: on 1.0.2.1 that call
                         // can fail and then crash the game a moment later (null write in a game
@@ -1231,7 +1238,7 @@ void VISE_CALL on_tick(void*, double dt)
         if (g_custom_live) { g_custom_veh = veh; g_outside_grace = 1.0; }
         else if (!same(g_custom_veh, veh) || (g_last_station_hash != 0 && !ours(g_last_station_hash)))
             g_custom_veh = {};
-    } else if (!g_game_sound && g_cfg.wheel_mode && g_cfg.play_outside && g_custom_veh.valid() && ped.valid()) {
+    } else if ((!g_game_sound || g_multi) && g_cfg.wheel_mode && g_cfg.play_outside && g_custom_veh.valid() && ped.valid()) {
         const bool exists = inv.call<bool>(N::ENTITY::DOES_ENTITY_EXIST, g_custom_veh);
         const bool engine = exists && inv.call<bool>(N::VEHICLE::GET_IS_VEHICLE_ENGINE_RUNNING, g_custom_veh);
         const bool on = exists && inv.call<bool>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, g_custom_veh);
@@ -1247,8 +1254,8 @@ void VISE_CALL on_tick(void*, double dt)
         // The game's own "radio on" flag follows the car radio (it goes off with the engine);
         // GET_IS_VEHICLE_ENGINE_RUNNING reads 0 for a parked car with the engine left on.
         (void)engine;
-        const bool radio = on && (ours(st) || ours(tuned));
-        if (radio) { g_outside_grace = 1.0; g_outside_hash = ours(st) ? st : tuned; }
+        const bool radio = on && (plugin_3d(st) || plugin_3d(tuned));
+        if (radio) { g_outside_grace = 1.0; g_outside_hash = plugin_3d(st) ? st : tuned; }
         else g_outside_grace -= dt;   // ride out a brief flicker
         if (g_outside_grace > 0.0) {
             src_pos = inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, g_custom_veh, true);
@@ -1268,6 +1275,7 @@ void VISE_CALL on_tick(void*, double dt)
     };
     // With game sound the game plays them itself; the scan then only tells the song-name hook which
     // radios are on Custom.
+    g_game_sound_flag = g_game_sound;
     if (g_cfg.wheel_mode && (g_game_sound || (g_cfg.play_from_radios && !g_custom_live)) && ped.valid()) {
         g_radio_scan -= dt;
         if (g_radio_scan <= 0.0) {
@@ -1286,7 +1294,7 @@ void VISE_CALL on_tick(void*, double dt)
                 } else {
                     const bool on = inv.call<bool>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, h);
                     st = inv.call<uint32_t>(N::AUDIO::_GET_ENTITY_RADIO_STATION, h);
-                    key = 1 | (on ? 2 : 0) | (st == fm::kCustomHash ? 4 : 0) | (long long)st << 8;
+                    key = 1 | (on ? 2 : 0) | (ours(st) ? 4 : 0) | (long long)st << 8;
                     if (on && st == fm::kCustomHash) {
                         on_custom.push_back({o.lo, o.hi});
                         // Far-away speakers on Custom don't keep your music running.
@@ -1294,10 +1302,12 @@ void VISE_CALL on_tick(void*, double dt)
                             dist(me, inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, h, false)) <= kSpeakerHearing)
                             custom_in_range = true;
                     }
-                    if (on && st == fm::kCustomHash && !g_game_sound) {
+                    if (on && plugin_3d(st) && g_cfg.play_from_radios && !g_custom_live) {
                         p = inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, h, false);
                         const float d = dist(me, p);
-                        if (!g_radio_found || d < g_radio_dist) { g_radio_found = true; g_radio_dist = d; g_radio_pos = p; }
+                        if (!g_radio_found || d < g_radio_dist) {
+                            g_radio_found = true; g_radio_dist = d; g_radio_pos = p; g_radio_hash = st;
+                        }
                     }
                 }
                 auto it = std::find_if(s_seen.begin(), s_seen.end(), [&](const auto& e) { return e.first.lo == o.lo && e.first.hi == o.hi; });
@@ -1490,7 +1500,8 @@ void VISE_CALL on_tick(void*, double dt)
         uint32_t want = 0;
         if (tuned_ours) want = tuned_ours;
         else if (src_kind == 1 && g_outside_hash) want = g_outside_hash;
-        else if (src_kind == 2 || (heard && !(selected && in_vehicle))) want = fm::kCustomHash;
+        else if (src_kind == 2 && g_radio_hash) want = g_radio_hash;
+        else if (heard && !(selected && in_vehicle)) want = fm::kCustomHash;
         const int wi = want ? wheel_station_of(want) : -1;
         if (wi >= 0 && want != g_play_hash) {
             g_play_hash = want;
