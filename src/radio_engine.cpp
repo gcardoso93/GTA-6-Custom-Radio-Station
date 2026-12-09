@@ -904,8 +904,9 @@ void RadioEngine::worker()
             fail_streak = 0;
             played = 0;
             cur_rate_ = src->rate;
-            // Back on a local station: the same song, from where it was left.
-            if (resume_at && s.url.empty() && !s.youtube && s.media == 0 && src->seek(resume_at)) {
+            // Back on a local or YouTube station: the same song, from where it was left.
+            // YouTube songs too: by then the song is usually cached, so the jump is instant.
+            if (resume_at && (s.youtube || (s.url.empty() && s.media == 0)) && src->seek(resume_at)) {
                 played = resume_at;
                 np_pos_ = resume_at;
                 const unsigned p = src->rate ? (unsigned)(resume_at / src->rate) : 0;
