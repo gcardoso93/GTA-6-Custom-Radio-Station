@@ -1730,8 +1730,6 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
             fm::wheel_set_icon_slot(-1);
             fm::custom_logo_start(&logf, logo);
             logf("logo: using %s as Custom's logo", g_cfg.custom_logo.c_str());
-        } else if (g_multi) {
-            fm::custom_logo_watch(&logf);   // diagnostics for per-station logos (changes nothing)
         }
     }
 

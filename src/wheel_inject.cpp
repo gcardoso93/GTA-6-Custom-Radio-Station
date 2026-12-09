@@ -124,18 +124,6 @@ void ui_record(LogFn L, uint32_t wheel, uint32_t hash, uint32_t label)
         return 0;
     };
     uint64_t logo = find_logo(want);
-    static bool s_dumped = false;   // diagnostics (multi-station logos): the whole ui table, once
-    if (!s_dumped) {
-        s_dumped = true;
-        for (uint16_t i = 0; i < cnt; ++i)
-            L("wheel-diag: ui[%u] station %08X label %08X logo %016llX", i, rd32(tab + i * 0x18u), rd32(tab + i * 0x18u + 4),
-              (unsigned long long)rq(tab + i * 0x18u + 8));
-        const uint32_t count = rd32(g_obj + O_COUNT);
-        for (uint32_t i = 0; i < count && i < 256; ++i) {
-            const uintptr_t s = (uintptr_t)rq(g_obj + O_LIST + 8ull * i);
-            L("wheel-diag: list[%u]%s station %08X", i, i < wheel ? " (wheel)" : "", s ? station_hash(s) : 0);
-        }
-    }
     if (!logo && want != ICON_DONOR) {
         L("wheel: no logo for station %08X (station_icon=%d), using the default", want, g_icon_slot);
         logo = find_logo(ICON_DONOR);
