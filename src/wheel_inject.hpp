@@ -8,10 +8,11 @@ namespace fm {
 
 inline constexpr uint32_t kCustomHash = 0xF60CF1EAu;   // joaat("VIP_RADIO_CUSTOM"), same as PS5
 
-// Extra Custom stations: joaat("VIP_RADIO_CUSTOM2") .. joaat("VIP_RADIO_CUSTOM9").
-inline constexpr int kMaxExtraStations = 8;
+// Extra Custom stations: joaat("VIP_RADIO_CUSTOM2") .. joaat("VIP_RADIO_CUSTOM6"). Five, so each one can have a
+// picture of its own (custom_logo.hpp has five logo slots for them).
+inline constexpr int kMaxExtraStations = 5;
 inline constexpr uint32_t kExtraStationHash[kMaxExtraStations] = {0x8422CC64u, 0x33E8ABF1u, 0x689D1559u, 0x965EF0DCu,
-                                                                  0xCB0A5A32u, 0x7AB43987u, 0xAF92A343u, 0xDD59FED1u};
+                                                                  0xCB0A5A32u};
 
 // Adds the Custom station to the radio wheel (no-op if it is already there). Logs every step.
 bool wheel_inject(LogFn log);

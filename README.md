@@ -138,7 +138,7 @@ stations. To change what plays, pick another station on the wheel; there's no so
 | **One per YouTube link** | that playlist, album or video | add the link to `youtube.txt` |
 
 On the wheel they come in this order: folder stations (A to Z), Spotify, then the YouTube links in
-the order of `youtube.txt`. There's room for **8 stations after Custom**; `radio.log` says which ones
+the order of `youtube.txt`. There's room for **5 stations after Custom**; `radio.log` says which ones
 are left out if you have more.
 
 **Add a station of your own (Metal, Chill, ...):**
@@ -146,7 +146,9 @@ are left out if you have more.
 1. Open `plugins\gta6-custom-radio\stations\` (the mod makes it the first time the game starts).
 2. Make a folder and name it what the station should be called on the wheel, for example `Metal`.
 3. Put songs in it (MP3, FLAC, WAV, OGG; sub-folders are fine).
-4. Restart the game. **Metal** is on the wheel after Custom.
+4. Optional: put a picture named `logo.png` in the folder; it becomes the station's logo on the wheel
+   (see [Logos for your stations](#logos-for-your-stations)).
+5. Restart the game. **Metal** is on the wheel after Custom.
 
 To remove the station, delete the folder (or move its songs out) and restart. An empty folder doesn't
 become a station.
@@ -169,7 +171,8 @@ How the stations behave:
 - **They all sound like real radio:** with `game_sound=1` every station is played through the game's own
   sound, so it's heard from the car when you get out and from speakers, like Custom.
 - **Speakers** can be tuned to any of them and play that station's music.
-- **Logo:** the extra stations show Custom's logo (your `logo.png` too, if you use one).
+- **Logo:** each station can have a picture of its own; see [Logos for your stations](#logos-for-your-stations).
+  Without one it shows Custom's logo.
 - **Back to one station:** `separate_stations=0` puts everything back on Custom, switched with the source
   button (X on the open wheel, or Page Down / Page Up), as in earlier versions.
 
@@ -284,7 +287,24 @@ Custom can show your own picture on the radio wheel instead of a borrowed logo:
 
 4. **Restart the game.** The logo is read once when the game starts, so changing it needs a restart too.
 
-Your other stations (see [Your stations](#your-stations)) show the same logo as Custom.
+### Logos for your stations
+
+Every station of yours (see [Your stations](#your-stations)) can have its own picture on the wheel, the
+same way as Custom's `logo.png`:
+
+- **A folder station:** put `logo.png` (or `logo.jpg`, `logo.jpeg`, `logo.bmp`) in its folder, e.g.
+  `stations\Metal\logo.png`.
+- **Any station, Spotify and YouTube ones too:** put a picture named like the station in the `logos`
+  folder (the mod makes it the first time the game starts), e.g. `logos\Spotify.png` or
+  `logos\Chill Mix.png`. The name must match the station's name on the wheel.
+
+Square pictures work best (ideally 256x256), and **restart the game** after adding or changing one: the
+game loads the radio logos when a save loads. A station without a picture shows Custom's logo.
+
+Each picture takes the logo of a hidden station that the game loads with the radio but never shows on
+the wheel, so no other station changes. There are five of those, one for each station after Custom.
+The logo can't change while you play (for example to Spotify's album cover), because the game reads
+the logos only when a save loads. `radio.log` lines starting with `logo:` show which picture went where.
 
 To go back to the normal logo, delete `logo.png` (or set `custom_logo=` to empty). Nothing in the
 game's files is changed: the logo takes the slot of Thrillbilly Mud Club Radio, a hidden station, so no
@@ -446,7 +466,8 @@ radio songs and of the DJ's recordings, no audio.
 - At speakers, Custom follows the game's own radio volume (low / medium / high); Custom's volume applies
   on top.
 - `custom-index.lsix` and `dj-index.lsix` are made for GTA VI 1.0.2.1 (see `tools/` to make them again).
-- At most 8 stations after Custom. They all show Custom's logo; a logo per station isn't possible yet.
+- At most 5 stations after Custom (each one can have its own logo). Their logos can't change while you
+  play, e.g. to the song's album cover: the game loads the radio logos only when a save loads.
 
 ## Troubleshooting
 
@@ -456,7 +477,9 @@ radio songs and of the DJ's recordings, no audio.
   so the game gets both at once. Updating VISE may put the file back; rename it again if so.
 - **Custom isn't on the wheel:** get out of the car and back in. Check `radio.log` for lines starting with `wheel:`.
 - **A station of yours is missing:** a folder station needs songs in its folder; check the lines
-  starting with `custom-radio: station folder` and `separate stations` in `radio.log`. Only 8 fit after Custom.
+  starting with `custom-radio: station folder` and `separate stations` in `radio.log`. Only 5 fit after Custom.
+- **A station's picture doesn't show:** check that the file is named like the station on the wheel (for
+  `logos\`) or `logo.png` (in a station folder), restart the game, and read the `logo:` lines in `radio.log`.
 - **The game stays on a black screen while loading:** set `custom_text=0` in `radio.ini`.
 - **No music:** make sure `music\` has supported files (the first line of `radio.log` says how many were found).
 - **A song plays under your music:** with `game_sound=1`, check that the indexes match your game
