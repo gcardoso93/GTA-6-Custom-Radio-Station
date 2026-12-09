@@ -143,6 +143,7 @@ struct Stream {
     bool dj_noted = false;           // "left alone" logged once
     unsigned long long last_ms = 0;  // last packet
     bool ever_item = false;
+    uint32_t reject_logged = 0;      // the item whose "not Custom's" reason was logged
 };
 std::mutex g_st_mu;
 std::unordered_map<uint64_t, Stream> g_streams;   // key: connection handle ^ stream id
@@ -233,6 +234,21 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 s.item = item;
                 s.ever_item = true;
                 ++s.matched;
+                // Diagnostics: a Back Country song plays while Custom is near you but isn't taken as Custom's
+                // (then the real song is heard). Logged once per song, with what the match compared.
+                if (!custom && g_custom_playing.load() && s.reject_logged != item && g_log) {
+                    s.reject_logged = item;
+                    const float c = g_custom_len.load(), len = kCatalog[item - 1].seconds;
+                    int near_station = -1;
+                    for (size_t i = 0; i < kStations; ++i) {
+                        const float v = g_station_len[i].load();
+                        if (v > 0 && std::fabs(v - len) <= std::fabs(c - len)) { near_station = (int)i; break; }
+                    }
+                    g_log("game-sound: a stream plays %s (%.1f s) near you, not taken as Custom's: the game says "
+                          "Custom's song is %.1f s%s%s (match %d)",
+                          kCatalog[item - 1].title, len, c, near_station >= 0 ? ", and a real station plays a song of " : "",
+                          near_station >= 0 ? "about that length" : "", m);
+                }
             }
         }
         // Custom's DJ: one of the DJ's own recordings while Custom is near you. Nothing else can match:
