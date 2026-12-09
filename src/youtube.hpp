@@ -38,22 +38,26 @@ void yt_stop();
 bool yt_tools_ready();
 // A finished cached copy of the song, if there is one.
 bool yt_cached(const std::string& id, std::wstring& path);
-// The song's direct audio URL (runs yt-dlp; takes a few seconds). Empty on failure.
-std::string yt_resolve(const std::string& id);
 // Queue songs for the disk cache (the current one first). Ignored when caching is off.
 void yt_prefetch(const std::vector<std::string>& ids);
 
-// ffmpeg decoding a file or URL to 48 kHz stereo s16 PCM on a pipe.
+// ffmpeg decoding a cached file, or a YouTube page (yt-dlp downloads it into ffmpeg), to 48 kHz
+// stereo s16 PCM on a pipe. YouTube refuses ffmpeg fetching the audio URL by itself (403).
 class PcmProcess {
 public:
     ~PcmProcess() { stop(); }
-    bool start(const std::string& input, double start_seconds, bool is_url);
+    bool start(const std::string& input, double start_seconds, bool is_page);
+    // False while a download is starting and there is no sound yet (read() would wait for it).
+    bool ready();
     size_t read(int16_t* out, size_t frames);   // 0 = ended / failed
     void stop();
 
 private:
-    void* proc_ = nullptr;
+    void* job_ = nullptr;    // yt-dlp and ffmpeg (and their children): ended together
+    void* proc_ = nullptr;   // ffmpeg
     void* pipe_ = nullptr;
+    unsigned long long started_ms_ = 0;
+    bool has_sound_ = false;
 };
 
 } // namespace fm

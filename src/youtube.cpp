@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace fm {
 namespace {
@@ -27,7 +28,6 @@ std::thread g_setup, g_cacher;
 std::mutex g_mu;
 std::condition_variable g_cv;
 std::deque<std::string> g_queue;              // songs waiting to be cached
-std::map<std::string, std::pair<std::string, ULONGLONG>> g_urls;   // id -> (audio URL, when)
 
 #define L(...) do { if (g_log) g_log(__VA_ARGS__); } while (0)
 
@@ -53,6 +53,50 @@ bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INV
 std::wstring q(const std::wstring& s) { return L"\"" + s + L"\""; }
 
 // ---- processes ------------------------------------------------------------------------------
+HANDLE open_nul()
+{
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    const HANDLE h = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                 OPEN_EXISTING, 0, nullptr);
+    return h == INVALID_HANDLE_VALUE ? nullptr : h;
+}
+
+// Starts cmd hidden with the given standard handles (inheritable ones). Only these handles are
+// passed on, so two tools started at the same time never hold each other's pipes open. With a job,
+// the process (and what it starts) joins it before it runs.
+HANDLE start_hidden(const std::wstring& cmd, HANDLE in, HANDLE out, HANDLE err, HANDLE job = nullptr)
+{
+    HANDLE list[3];
+    DWORD n = 0;
+    for (HANDLE h : {in, out, err})
+        if (h && std::find(list, list + n, h) == list + n) list[n++] = h;
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    std::vector<char> mem(size);
+    auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(mem.data());
+    if (!InitializeProcThreadAttributeList(attrs, 1, 0, &size)) return nullptr;
+    if (n) UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, list, n * sizeof(HANDLE), nullptr, nullptr);
+    STARTUPINFOEXW si{};
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = in;
+    si.StartupInfo.hStdOutput = out;
+    si.StartupInfo.hStdError = err;
+    si.lpAttributeList = attrs;
+    PROCESS_INFORMATION pi{};
+    std::wstring c = cmd;
+    const BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, n ? TRUE : FALSE,
+                                   CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED |
+                                       EXTENDED_STARTUPINFO_PRESENT,
+                                   nullptr, g_tools.c_str(), &si.StartupInfo, &pi);
+    DeleteProcThreadAttributeList(attrs);
+    if (!ok) return nullptr;
+    if (job) AssignProcessToJobObject(job, pi.hProcess);
+    ResumeThread(pi.hThread);
+    CloseHandle(pi.hThread);
+    return pi.hProcess;
+}
+
 // Starts cmd hidden with stdout on a pipe; returns the process and the pipe's read end.
 bool spawn(const std::wstring& cmd, HANDLE& proc, HANDLE& out_read)
 {
@@ -60,22 +104,12 @@ bool spawn(const std::wstring& cmd, HANDLE& proc, HANDLE& out_read)
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 1 << 20)) return false;
     SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = nullptr;
-    si.hStdOutput = wr;
-    si.hStdError = nul;
-    PROCESS_INFORMATION pi{};
-    std::wstring c = cmd;
-    const BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
-                                   nullptr, g_tools.c_str(), &si, &pi);
+    HANDLE nul = open_nul();
+    const HANDLE p = start_hidden(cmd, nullptr, wr, nul);
     CloseHandle(wr);
-    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
-    if (!ok) { CloseHandle(rd); return false; }
-    CloseHandle(pi.hThread);
-    proc = pi.hProcess;
+    if (nul) CloseHandle(nul);
+    if (!p) { CloseHandle(rd); return false; }
+    proc = p;
     out_read = rd;
     return true;
 }
@@ -524,29 +558,6 @@ bool yt_cached(const std::string& id, std::wstring& path)
     return ok;
 }
 
-std::string yt_resolve(const std::string& id)
-{
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        auto it = g_urls.find(id);
-        if (it != g_urls.end() && GetTickCount64() - it->second.second < 60ull * 60 * 1000) return it->second.first;
-    }
-    if (!g_ready) return {};
-    std::string out;
-    DWORD code = 1;
-    run(ytdlp_cmd(L"-f bestaudio/best -g --no-playlist " + q(L"https://www.youtube.com/watch?v=" + widen(id))), out, 60000,
-        &code);
-    const size_t nl = out.find_first_of("\r\n");
-    std::string url = out.substr(0, nl);
-    if (url.rfind("http", 0) != 0) {
-        L("youtube: could not get the audio for %s", id.c_str());
-        return {};
-    }
-    std::lock_guard<std::mutex> lk(g_mu);
-    g_urls[id] = {url, GetTickCount64()};
-    return url;
-}
-
 void yt_prefetch(const std::vector<std::string>& ids)
 {
     if (g_cfg.cache_mb <= 0 || !g_ready) return;
@@ -557,22 +568,76 @@ void yt_prefetch(const std::vector<std::string>& ids)
     g_cv.notify_all();
 }
 
-bool PcmProcess::start(const std::string& input, double start_seconds, bool is_url)
+bool PcmProcess::start(const std::string& input, double start_seconds, bool is_page)
 {
     stop();
+    // A job ends yt-dlp, ffmpeg and anything they started together when the song stops.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li);
+    }
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE out_rd = nullptr, out_wr = nullptr, in_rd = nullptr, in_wr = nullptr;
+    HANDLE nul = open_nul();
+    auto cleanup = [&] {
+        for (HANDLE h : {out_wr, in_rd, in_wr, nul})
+            if (h) CloseHandle(h);
+    };
+    if (!CreatePipe(&out_rd, &out_wr, &sa, 1 << 20)) { cleanup(); if (job) CloseHandle(job); return false; }
+    SetHandleInformation(out_rd, HANDLE_FLAG_INHERIT, 0);
+
     std::wstring cmd = q(g_tools + L"\\ffmpeg.exe") + L" -hide_banner -loglevel error -nostdin";
-    if (is_url) cmd += L" -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5";
     if (start_seconds > 0.05) {
         wchar_t ss[32];
         swprintf(ss, 32, L" -ss %.3f", start_seconds);
         cmd += ss;
     }
-    cmd += L" -i " + q(widen(input)) + L" -vn -f s16le -ac 2 -ar 48000 pipe:1";
-    HANDLE proc, rd;
-    if (!spawn(cmd, proc, rd)) return false;
-    proc_ = proc;
-    pipe_ = rd;
+    if (is_page) {
+        // yt-dlp downloads the song (the way YouTube accepts) and writes it into ffmpeg.
+        if (!CreatePipe(&in_rd, &in_wr, &sa, 1 << 20) ||
+            !start_hidden(ytdlp_cmd(L"-q -f bestaudio/best --no-playlist -o - " + q(widen(input))), nul, in_wr, nul, job)) {
+            cleanup();
+            CloseHandle(out_rd);
+            if (job) CloseHandle(job);
+            return false;
+        }
+        cmd += L" -i pipe:0";
+    } else {
+        cmd += L" -i " + q(widen(input));
+    }
+    cmd += L" -vn -f s16le -ac 2 -ar 48000 pipe:1";
+    const HANDLE ff = start_hidden(cmd, is_page ? in_rd : nul, out_wr, nul, job);
+    cleanup();
+    if (!ff) {
+        if (job) { TerminateJobObject(job, 1); CloseHandle(job); }
+        CloseHandle(out_rd);
+        return false;
+    }
+    job_ = job;
+    proc_ = ff;
+    pipe_ = out_rd;
+    started_ms_ = GetTickCount64();
+    has_sound_ = false;
     return true;
+}
+
+bool PcmProcess::ready()
+{
+    if (!pipe_ || has_sound_) return true;
+    DWORD avail = 0;
+    if (!PeekNamedPipe((HANDLE)pipe_, nullptr, 0, nullptr, &avail, nullptr) || avail ||
+        WaitForSingleObject((HANDLE)proc_, 0) == WAIT_OBJECT_0) {
+        has_sound_ = true;   // sound, or it ended (read() says so)
+        return true;
+    }
+    if (GetTickCount64() - started_ms_ > 60000) {
+        L("youtube: no sound after a minute, giving up on this song");
+        stop();
+        return true;
+    }
+    return false;
 }
 
 size_t PcmProcess::read(int16_t* out, size_t frames)
@@ -590,12 +655,14 @@ size_t PcmProcess::read(int16_t* out, size_t frames)
 
 void PcmProcess::stop()
 {
+    if (job_) TerminateJobObject((HANDLE)job_, 0);
     if (proc_) {
         TerminateProcess((HANDLE)proc_, 0);
         WaitForSingleObject((HANDLE)proc_, 2000);
         CloseHandle((HANDLE)proc_);
         proc_ = nullptr;
     }
+    if (job_) { CloseHandle((HANDLE)job_); job_ = nullptr; }
     if (pipe_) { CloseHandle((HANDLE)pipe_); pipe_ = nullptr; }
 }
 

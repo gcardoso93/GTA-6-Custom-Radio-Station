@@ -78,6 +78,8 @@ struct Source {
     // Jump to a PCM frame (local files only). Length in frames, 0 = unknown.
     virtual bool seek(uint64_t) { return false; }
     virtual uint64_t length() { return 0; }
+    // True while the sound hasn't started yet (a YouTube song downloading): don't wait in read().
+    virtual bool waiting() { return false; }
 };
 
 struct Mp3File : Source {
@@ -163,35 +165,33 @@ struct OggFile : Source {
     }
 };
 
-// A YouTube song: ffmpeg decodes the cached file, or the audio URL, to 48 kHz stereo.
+// A YouTube song: ffmpeg decodes the cached file, or what yt-dlp downloads, to 48 kHz stereo.
 struct YtSource : Source {
     PcmProcess proc;
     std::string input;
-    bool is_url = false;
+    bool is_page = false;
     double duration = 0;
     bool ok = false;
-    YtSource(std::string in, bool url, double dur) : input(std::move(in)), is_url(url), duration(dur)
+    YtSource(std::string in, bool page, double dur) : input(std::move(in)), is_page(page), duration(dur)
     {
         channels = 2;
         rate = 48000;
-        ok = proc.start(input, 0, is_url);
+        ok = proc.start(input, 0, is_page);
     }
     size_t read(int16_t* o, size_t f) override { return ok ? proc.read(o, f) : 0; }
-    bool seek(uint64_t f) override { ok = proc.start(input, (double)f / rate, is_url); return ok; }
+    bool seek(uint64_t f) override { ok = proc.start(input, (double)f / rate, is_page); return ok; }
     uint64_t length() override { return (uint64_t)(duration * rate); }
+    bool waiting() override { return ok && !proc.ready(); }
 };
 
 std::unique_ptr<Source> open_youtube(const YtTrack& t)
 {
     std::wstring cached;
     std::unique_ptr<YtSource> s;
-    if (yt_cached(t.id, cached)) {
+    if (yt_cached(t.id, cached))
         s = std::make_unique<YtSource>(narrow(cached), false, t.duration);
-    } else {
-        const std::string url = yt_resolve(t.id);
-        if (url.empty()) return nullptr;
-        s = std::make_unique<YtSource>(url, true, t.duration);
-    }
+    else   // not cached yet: yt-dlp downloads it while it plays (a few seconds before it starts)
+        s = std::make_unique<YtSource>("https://www.youtube.com/watch?v=" + t.id, true, t.duration);
     if (!s->ok) return nullptr;
     s->song = t.title;
     s->artist = t.artist;
@@ -739,6 +739,7 @@ void RadioEngine::worker()
     auto paused_since = std::chrono::steady_clock::now();
     bool was_playing = false;
     int fail_streak = 0;
+    int yt_fails = 0;   // YouTube songs in a row that gave no sound
 
     unsigned spot_song = 0;
     int spot_media = 0;
@@ -921,6 +922,12 @@ void RadioEngine::worker()
             }
         }
 
+        // A YouTube song still starting: check again shortly, so switching station still works at once.
+        if (src->waiting()) {
+            Sleep(20);
+            continue;
+        }
+
         if (!was_playing) { out.resume(); was_playing = true; }
 
         // Scrubbing: move through the current song (local files).
@@ -972,6 +979,18 @@ void RadioEngine::worker()
             np_pos_ = played;
         }
         if (got < frames && station_gen_.load() == src_gen) {
+            // A YouTube song that gave no sound at all: say so, and don't race through the playlist.
+            if (stations_[src_station].youtube && played == 0) {
+                log_("custom-radio: [%s] %s didn't play (YouTube refused it, or it's unavailable)",
+                     narrow(stations_[src_station].name).c_str(), src->title.c_str());
+                if (++yt_fails % 5 == 0) {
+                    log_("custom-radio: %d YouTube songs in a row didn't play; waiting 10 s", yt_fails);
+                    for (int i = 0; i < 200 && !quit_ && station_gen_.load() == src_gen && station_.load() == src_station; ++i)
+                        Sleep(50);
+                }
+            } else if (played > 0) {
+                yt_fails = 0;
+            }
             // Track finished (local) or stream dropped: open the next one.
             if (is_stream(src_station)) {
                 log_("custom-radio: stream ended, reconnecting");
