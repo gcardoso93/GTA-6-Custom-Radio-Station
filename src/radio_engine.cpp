@@ -650,6 +650,8 @@ void RadioEngine::set_tracks(int station, std::vector<YtTrack> tracks)
     std::lock_guard<std::mutex> lk(yt_mu_);
     if (station < 0 || station >= (int)yt_.size()) return;
     yt_state_[station] = tracks.empty() ? 2 : 1;
+    // Download one song now, so the station has one ready to start at once the first time too.
+    if (!tracks.empty()) yt_prefetch({tracks[shuffle_ ? (size_t)(GetTickCount64() % tracks.size()) : 0].id});
     yt_[station] = std::move(tracks);
     reshuffle_req_ = true;
 }
@@ -721,6 +723,18 @@ void RadioEngine::worker()
         for (size_t i = 0; i < order.size(); ++i) order[i] = i;
         if (shuffle_) std::shuffle(order.begin(), order.end(), rng);
         order_pos = 0;
+        // A YouTube station starts on a song that is already downloaded, if there is one, so it
+        // plays at once (the rest download while it plays).
+        if (shuffle_ && order_station >= 0 && order_station < (int)stations_.size() && stations_[order_station].youtube) {
+            std::lock_guard<std::mutex> lk(yt_mu_);
+            const std::vector<YtTrack>& tr = yt_[order_station];
+            std::wstring path;
+            for (size_t k = 0; k < order.size() && k < 2000; ++k)
+                if (order[k] < tr.size() && yt_cached(tr[order[k]].id, path)) {
+                    std::swap(order[0], order[k]);
+                    break;
+                }
+        }
     };
     reshuffle();
     // Each station keeps its play order and the song it was on, so switching stations and back
@@ -854,13 +868,18 @@ void RadioEngine::worker()
                     if (order.empty()) break;
                     cur_pos = order_pos;
                     YtTrack t, next;
+                    bool stale = false;   // the list changed under the play order
                     {
                         std::lock_guard<std::mutex> lk(yt_mu_);
-                        if (order[order_pos] >= yt_[st].size()) { reshuffle(); continue; }
-                        t = yt_[st][order[order_pos]];
-                        if (order_pos + 1 < order.size() && order[order_pos + 1] < yt_[st].size())
-                            next = yt_[st][order[order_pos + 1]];
+                        if (order[order_pos] >= yt_[st].size()) {
+                            stale = true;
+                        } else {
+                            t = yt_[st][order[order_pos]];
+                            if (order_pos + 1 < order.size() && order[order_pos + 1] < yt_[st].size())
+                                next = yt_[st][order[order_pos + 1]];
+                        }
                     }
+                    if (stale) { reshuffle(); continue; }   // reshuffle() takes yt_mu_ itself
                     ++order_pos;
                     yt_prefetch({t.id, next.id});
                     src = open_youtube(t);
