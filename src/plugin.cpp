@@ -752,6 +752,7 @@ void poll_pad()
     uint8_t lt = 0, rt = 0;
     g_pad_sony = fm::ds_pad_state(&b, &lt, &rt);
     g_pad_xinput = false;
+    g_lt = g_rt = 0;
     for (DWORD i = 0; g_xinput && i < 4; ++i) {
         XINPUT_STATE st{};
         if (g_xinput(i, &st) == ERROR_SUCCESS) {
@@ -759,14 +760,16 @@ void poll_pad()
             g_pad_now = st.Gamepad.wButtons;
             g_lt = st.Gamepad.bLeftTrigger;
             g_rt = st.Gamepad.bRightTrigger;
-            return;
+            break;
         }
     }
-    // No Xbox-style controller (no DSX / DS4Windows): the PlayStation controller read directly.
+    // The PlayStation controller read directly, combined with any Xbox-style one: an XInput pad can
+    // be a virtual one (e.g. VISE's vise-mnk mouse-and-keyboard pad) that never presses anything,
+    // and stopping at it hid the real DualSense. With DSX / DS4Windows both report the same buttons.
     if (g_pad_sony) {
-        g_pad_now = b;
-        g_lt = lt;
-        g_rt = rt;
+        g_pad_now |= b;
+        g_lt = std::max(g_lt, lt);
+        g_rt = std::max(g_rt, rt);
     }
 }
 
