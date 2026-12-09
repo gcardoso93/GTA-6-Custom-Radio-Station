@@ -2,9 +2,11 @@
 
 Your own radio station on GTA VI's radio wheel (PC, game version 1.0.2.1, VISE).
 
-GTA6 Custom Radio adds a **Custom** station to the radio wheel. On it you can play your own music
-(MP3, FLAC, WAV, OGG), **YouTube / YouTube Music** playlists, or **Spotify** (desktop app or web
-player) while you drive. Custom has its own name on the wheel. By default it uses the game's own sound engine,
+GTA6 Custom Radio adds a **Custom** station to the radio wheel that plays your own music (MP3, FLAC,
+WAV, OGG) while you drive: put your favourite songs in the `music` folder and pick Custom.
+**Spotify** (desktop app or web player) and **YouTube / YouTube Music** playlists get stations of
+their own next to it, and if you like, you can add more stations from folders of songs. Custom has its
+own name on the wheel. By default it uses the game's own sound engine,
 so it sounds like a car radio, and speakers in the world can play it too.
 
 **[Download the latest release](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/releases/latest)**
@@ -76,8 +78,8 @@ The mod doesn't change any game files or saves; everything happens in memory whi
 ## How to use
 
 - **Pick Custom on the radio wheel** in any car to hear your music. Pick another station to switch back.
-- **More stations:** each folder in `stations\`, Spotify and each YouTube playlist get their own
-  station on the wheel, right after Custom; see [Your stations](#your-stations).
+- **Spotify and YouTube** each get their own station next to Custom, and you can add more stations
+  from folders if you like; see [Your stations](#your-stations).
 - Custom **pauses** when you pause the game or switch away from the game window, and resumes where
   it left off.
 - **Getting out of the car:** the music stays on while the car's radio does, like the game's radio
@@ -125,23 +127,45 @@ turns it down, 5 at a time (hold to keep going). It works on every station:
 Volume uses Y / B because **A** on the radio wheel is the game's own "Turn Off" button. Both volumes go
 back to their starting values (`volume` and `game_radio_volume`) when the game restarts.
 
+### Your music
+
+Custom plays the music files in `plugins\gta6-custom-radio\music\` (MP3, FLAC, WAV, OGG).
+Sub-folders are scanned too. Restart the game after adding music, because the folder is read at startup.
+For more stations of your own, use the `stations\` folder instead; see [Your stations](#your-stations).
+
+Song names come from the files' own tags (ID3 in MP3, Vorbis comments in FLAC and OGG, INFO or ID3
+in WAV) and show as **Artist - Title**. A file without tags shows its file name instead. The song
+playing on Custom is shown on the radio wheel under the station name, on the wheel's own title and
+artist lines like the game's stations (see `song_lines`), and written to `radio.log`.
+
 ### Your stations
 
-Every music source is its own station on the radio wheel, right after Custom, like the game's own
-stations. To change what plays, pick another station on the wheel; there's no source button.
+Most people only need **Custom**: put your favourite songs in `music\` (see [Your music](#your-music)).
+Spotify and YouTube each get a station of their own next to it, and if you want more, for example a
+Metal station, you can make extra stations from folders. Each one is on the radio wheel right after
+Custom, like the game's own stations; to change what plays, pick another station (there's no source
+button).
 
 | Station | Its music | How to get it |
 | :--- | :--- | :--- |
 | **Custom** | your `music\` folder | always there |
-| **One per folder** in `stations\` (e.g. **Metal**) | the songs in that folder | make the folder, see below |
 | **Spotify** | the Spotify app or web player | on by default (`spotify=1`) |
 | **One per YouTube link** | that playlist, album or video | add the link to `youtube.txt` |
+| Optional: **one per folder** in `stations\` (e.g. **Metal**) | the songs in that folder | make the folder, see below |
 
 On the wheel they come in this order: folder stations (A to Z), Spotify, then the YouTube links in
 the order of `youtube.txt`. There's room for **5 stations after Custom**; `radio.log` says which ones
 are left out if you have more.
 
-**Add a station of your own (Metal, Chill, ...):**
+**Spotify on or off:** open `radio.ini`, set `spotify=1` (Spotify station on the wheel) or `spotify=0`
+(no Spotify station), save and restart the game. See [Spotify](#spotify).
+
+**YouTube stations:** put one link per line in `youtube.txt`, with the station's name in front:
+`Chill Mix=https://music.youtube.com/playlist?list=...` (without a name it's called YouTube 1, 2, ...).
+To remove one, delete its line or put `#` in front. Restart the game after editing. See
+[YouTube and YouTube Music](#youtube-and-youtube-music).
+
+**Optional: more stations of your own (Metal, Chill, ...):**
 
 1. Open `plugins\gta6-custom-radio\stations\` (the mod makes it the first time the game starts).
 2. Make a folder and name it what the station should be called on the wheel, for example `Metal`.
@@ -152,14 +176,6 @@ are left out if you have more.
 
 To remove the station, delete the folder (or move its songs out) and restart. An empty folder doesn't
 become a station.
-
-**Spotify on or off:** open `radio.ini`, set `spotify=1` (Spotify station on the wheel) or `spotify=0`
-(no Spotify station), save and restart the game. See [Spotify](#spotify).
-
-**YouTube stations:** put one link per line in `youtube.txt`, with the station's name in front:
-`Chill Mix=https://music.youtube.com/playlist?list=...` (without a name it's called YouTube 1, 2, ...).
-To remove one, delete its line or put `#` in front. Restart the game after editing. See
-[YouTube and YouTube Music](#youtube-and-youtube-music).
 
 **Rename:** Custom's name is `station_name` in `radio.ini`; a folder station is called like its
 folder; a YouTube station like the name in front of its link.
@@ -210,17 +226,6 @@ before.
 - **No DJ, ads or talk:** Custom plays songs only, and the DJ's lines over song intros and endings are
   silenced by matching the DJ's recordings (`dj-index.lsix`). The silencer doesn't target dialogue or
   phone calls; see [Known limitations](#known-limitations) for the shared Back Country recordings.
-
-### Your music
-
-Custom plays the music files in `plugins\gta6-custom-radio\music\` (MP3, FLAC, WAV, OGG).
-Sub-folders are scanned too. Restart the game after adding music, because the folder is read at startup.
-For more stations of your own, use the `stations\` folder instead; see [Your stations](#your-stations).
-
-Song names come from the files' own tags (ID3 in MP3, Vorbis comments in FLAC and OGG, INFO or ID3
-in WAV) and show as **Artist - Title**. A file without tags shows its file name instead. The song
-playing on Custom is shown on the radio wheel under the station name, on the wheel's own title and
-artist lines like the game's stations (see `song_lines`), and written to `radio.log`.
 
 ### YouTube and YouTube Music
 
@@ -288,6 +293,11 @@ Custom can show your own picture on the radio wheel instead of a borrowed logo:
 
 4. **Restart the game.** The logo is read once when the game starts, so changing it needs a restart too.
 
+To go back to the normal logo, delete `logo.png` (or set `custom_logo=` to empty). Nothing in the
+game's files is changed: the logo takes the slot of Thrillbilly Mud Club Radio, a hidden station, so no
+other station changes. It's made for GTA VI 1.0.2.1; if it can't be applied, `radio.log` says why
+(lines starting with `logo:`) and Custom shows the Thrillbilly logo.
+
 ### Logos for your stations
 
 Every station of yours (see [Your stations](#your-stations)) can have its own picture on the wheel, the
@@ -306,11 +316,6 @@ Each picture takes the logo of a hidden station that the game loads with the rad
 the wheel, so no other station changes. There are five of those, one for each station after Custom.
 The logo can't change while you play (for example to Spotify's album cover), because the game reads
 the logos only when a save loads. `radio.log` lines starting with `logo:` show which picture went where.
-
-To go back to the normal logo, delete `logo.png` (or set `custom_logo=` to empty). Nothing in the
-game's files is changed: the logo takes the slot of Thrillbilly Mud Club Radio, a hidden station, so no
-other station changes. It's made for GTA VI 1.0.2.1; if it can't be applied, `radio.log` says why
-(lines starting with `logo:`) and Custom shows the Thrillbilly logo.
 
 ### PlayStation button names
 
