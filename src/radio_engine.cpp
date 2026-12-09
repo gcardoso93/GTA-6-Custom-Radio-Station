@@ -574,8 +574,6 @@ void RadioEngine::start(LogFn log, std::vector<Station> stations, std::vector<st
     log_ = log;
     stations_ = std::move(stations);
     files_ = std::move(local_files);
-    for (Station& s : stations_)   // local stations without their own folder play the main music folder
-        if (s.url.empty() && !s.youtube && s.media == 0 && s.files.empty()) s.files = files_;
     shuffle_ = shuffle;
     volume_ = std::clamp(volume, 0, 100);
     if (start_station < 0 || start_station >= (int)stations_.size()) start_station = 0;
@@ -602,13 +600,6 @@ void RadioEngine::next_station()
 {
     if (stations_.empty()) return;
     station_ = (station_.load() + 1) % (int)stations_.size();
-    station_gen_++;
-}
-
-void RadioEngine::select_station(int i)
-{
-    if (i < 0 || i >= (int)stations_.size() || i == station_.load()) return;
-    station_ = i;
     station_gen_++;
 }
 
@@ -713,7 +704,7 @@ void RadioEngine::worker()
     int order_station = -1;
     auto track_count = [&](int st) -> size_t {
         if (st < 0 || st >= (int)stations_.size()) return 0;
-        if (!stations_[st].youtube) return stations_[st].files.size();
+        if (!stations_[st].youtube) return files_.size();
         std::lock_guard<std::mutex> lk(yt_mu_);
         return yt_[st].size();
     };
@@ -737,18 +728,6 @@ void RadioEngine::worker()
         }
     };
     reshuffle();
-    // Each station keeps its play order and the song it was on, so switching stations and back
-    // carries on where it left off (no new shuffle).
-    struct Saved { std::vector<size_t> order; size_t cur_pos = 0; uint64_t played = 0; bool valid = false; };
-    std::vector<Saved> saved(stations_.size());
-    auto remember = [&] {   // the station being left: its order and the song now playing
-        if (order_station < 0 || order_station >= (int)saved.size()) return;
-        Saved& sv = saved[order_station];
-        sv.valid = src && src_station == order_station && !order.empty();
-        sv.order = order;
-        sv.cur_pos = cur_pos;
-        sv.played = sv.valid ? played : 0;
-    };
 
     auto paused_since = std::chrono::steady_clock::now();
     bool was_playing = false;
@@ -768,11 +747,7 @@ void RadioEngine::worker()
         if (media != spot_media) { spot_media = media; spot_song = 0; }   // coming back shows its song again
         if (!spot) spotcap_set(false, 0.0f);
         if (spot) {
-            if (src) {
-                remember();
-                order_station = cur_st;
-                src.reset(); out.flush(); src_gen = -1; src_station = -1;
-            }
+            if (src) { src.reset(); out.flush(); src_gen = -1; src_station = -1; }
             if (was_playing) { out.pause(); was_playing = false; }
             spotify_set_playing(playing_ && GetTickCount64() - hb_ms_.load() <= 300);
             const float v = volume_.load() / 100.0f;
@@ -826,23 +801,7 @@ void RadioEngine::worker()
 
         const int gen = station_gen_.load();
         const int st = station_.load();
-        uint64_t resume_at = 0;
-        const bool reshuffle_now = reshuffle_req_.exchange(false);
-        if (st != order_station) {
-            remember();
-            Saved& nv = saved[st];
-            if (!reshuffle_now && nv.valid && nv.order.size() == track_count(st) && nv.cur_pos < nv.order.size()) {
-                order = nv.order;
-                order_station = st;
-                cur_pos = order_pos = nv.cur_pos;
-                resume_at = nv.played;
-                nv.valid = false;
-            } else {
-                reshuffle();
-            }
-        } else if (reshuffle_now) {
-            reshuffle();
-        }
+        if (reshuffle_req_.exchange(false) || st != order_station) reshuffle();
         if (!src || gen != src_gen || st != src_station) {
             const bool user_change = src && (gen != src_gen || st != src_station);
             src.reset();
@@ -895,12 +854,10 @@ void RadioEngine::worker()
                     order_pos = restart ? cur_pos : (cur_pos > 0 ? cur_pos - 1 : 0);
                 }
                 // Local music: next file in the play order; skip unreadable files.
-                const std::vector<std::wstring>& lf = s.files;
-                for (size_t tries = 0; tries < lf.size() && !src; ++tries) {
+                for (size_t tries = 0; tries < files_.size() && !src; ++tries) {
                     if (order_pos >= order.size()) reshuffle();
-                    if (order_pos >= order.size() || order[order_pos] >= lf.size()) break;
                     cur_pos = order_pos;
-                    const std::wstring& f = lf[order[order_pos++]];
+                    const std::wstring& f = files_[order[order_pos++]];
                     src = open_file(f);
                     if (!src) { log_("custom-radio: skipped unreadable file %s", narrow(f).c_str()); continue; }
                     np_len_ = src->length();
@@ -923,14 +880,6 @@ void RadioEngine::worker()
             fail_streak = 0;
             played = 0;
             cur_rate_ = src->rate;
-            // Back on a local or YouTube station: the same song, from where it was left.
-            // YouTube songs too: by then the song is usually cached, so the jump is instant.
-            if (resume_at && (s.youtube || (s.url.empty() && s.media == 0)) && src->seek(resume_at)) {
-                played = resume_at;
-                np_pos_ = resume_at;
-                const unsigned p = src->rate ? (unsigned)(resume_at / src->rate) : 0;
-                log_("custom-radio: [%s] resumed at %u:%02u", narrow(s.name).c_str(), p / 60, p % 60);
-            }
             log_("custom-radio: [%s] %s", narrow(s.name).c_str(), src->title.c_str());
             src->title_changed = false;
             publish_title(src->title, src->song, src->artist);
