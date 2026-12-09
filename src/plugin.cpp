@@ -1532,7 +1532,9 @@ void VISE_CALL on_tick(void*, double dt)
         else if (g_outside_hash && (src_kind == 1 || (g_game_sound && !in_vehicle))) want = g_outside_hash;
         else if (src_kind == 2 && g_radio_hash) want = g_radio_hash;
         else if (g_game_sound && g_custom_speaker_near && g_speaker_hash) want = g_speaker_hash;
-        else if (heard && !(selected && in_vehicle)) want = fm::kCustomHash;
+        // Game sound heard around you is the station playing now (its song length is what's matched):
+        // keep it. Switching to Custom here made Custom play a note when the radio came back on.
+        else if (heard && !(selected && in_vehicle)) want = g_play_hash;
         const int wi = want ? wheel_station_of(want) : -1;
         if (wi >= 0 && want != g_play_hash) {
             g_play_hash = want;
