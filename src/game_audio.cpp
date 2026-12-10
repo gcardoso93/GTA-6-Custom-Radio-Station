@@ -153,6 +153,9 @@ struct Stream {
     bool dj = false;                 // silenced as Custom's DJ
     bool dj_noted = false;           // "left alone" logged once
     bool hush_logged = false;        // silenced while your music carried over: logged once
+    uint32_t stream_id = 0;          // research: the stream id, and its Activate command
+    bool has_act = false;
+    uint8_t act[64] = {};
     unsigned long long last_ms = 0;  // last packet
     bool ever_item = false;
     uint32_t reject_logged = 0;      // the item whose "not Custom's" reason was logged
@@ -267,6 +270,89 @@ void apply(const Pending& p)
     }
 }
 
+// Research (a real station later): who hands a radio song's packets to the decoder, what the stream's
+// Activate command holds, and the raw packets of a few songs, saved to files. Only while g_research is on.
+std::atomic<bool> g_research{false};
+std::wstring g_research_dir;
+std::atomic<int> g_research_notes{24};
+uint64_t g_dump_key = 0;        // the stream whose packets are being saved (under g_st_mu)
+FILE* g_dump = nullptr;
+int g_dump_left = 0, g_dumps_done = 0;
+
+std::string hex(const uint8_t* p, size_t n)
+{
+    std::string s;
+    char b[4];
+    for (size_t i = 0; i < n; ++i) { snprintf(b, sizeof b, "%02X", p[i]); s += b; if (i % 8 == 7 && i + 1 < n) s += ' '; }
+    return s;
+}
+
+std::string where(const void* a)
+{
+    HMODULE m = nullptr;
+    char b[320];
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)a, &m) && m) {
+        char path[MAX_PATH] = {};
+        GetModuleFileNameA(m, path, MAX_PATH);
+        const char* name = strrchr(path, '\\');
+        snprintf(b, sizeof b, "%s+0x%llX", name ? name + 1 : path, (unsigned long long)((uintptr_t)a - (uintptr_t)m));
+    } else {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (VirtualQuery(a, &mi, sizeof mi))
+            snprintf(b, sizeof b, "%p (alloc %p +0x%llX, type %lX, protect %lX)", a, mi.AllocationBase,
+                     (unsigned long long)((uintptr_t)a - (uintptr_t)mi.AllocationBase), mi.Type, mi.Protect);
+        else snprintf(b, sizeof b, "%p", a);
+    }
+    return b;
+}
+
+// First packet of a stream found to be a song: where it came from. Called with g_st_mu held.
+void research_note(const Stream& s, uint32_t item, bool custom, const uint8_t* c, uintptr_t in_ptr,
+                   const uint8_t* pkt, uint32_t in_len)
+{
+    if (!g_log || g_research_notes.fetch_sub(1) <= 0) return;
+    const CatItem& ci = kCatalog[item - 1];
+    g_log("research: %s (%s, %.1f s, %s) on stream %08X after %u packets; activate: %s", ci.title, ci.role,
+          ci.seconds, custom ? "Custom's" : "not Custom's", (unsigned)s.stream_id, s.packets,
+          s.has_act ? hex(s.act, sizeof s.act).c_str() : "(not seen)");
+    if (s.has_act)
+        for (size_t o = 8; o + 8 <= sizeof s.act; o += 8) {
+            uintptr_t v;
+            memcpy(&v, s.act + o, 8);
+            uint8_t d[64];
+            if (v > 0x10000 && v < 0x7FFFFFFFFFFFull && (v & 7) == 0 && seh_copy(d, (const void*)v, sizeof d))
+                g_log("research:   activate+%zu -> %s: %s", o, where((const void*)v).c_str(), hex(d, sizeof d).c_str());
+        }
+    g_log("research:   process header: %s", hex(c, 36).c_str());
+    g_log("research:   packet (%u bytes) at %s: %s", in_len, where((const void*)in_ptr).c_str(),
+          hex(pkt, (std::min)(in_len, 32u)).c_str());
+    void* frames[28];
+    const USHORT n = RtlCaptureStackBackTrace(0, 28, frames, nullptr);
+    std::string st;
+    for (USHORT i = 0; i < n; ++i) { if (i) st += " < "; st += where(frames[i]); }
+    g_log("research:   called from: %s", st.c_str());
+}
+
+void research_dump(uint64_t key, const Stream& s, uint32_t item, const uint8_t* pkt, uint32_t in_len)
+{
+    if (!g_dump && g_dumps_done < 3 && s.custom && item) {
+        wchar_t name[96];
+        swprintf(name, 96, L"\\research-packets-%d.bin", g_dumps_done + 1);
+        g_dump = _wfopen((g_research_dir + name).c_str(), L"wb");
+        if (!g_dump) { g_dumps_done = 3; return; }
+        g_dump_key = key;
+        g_dump_left = 500;
+        ++g_dumps_done;
+        if (g_log) g_log("research: saving %d packets of %s to research-packets-%d.bin (u32 size + bytes each)",
+                         g_dump_left, kCatalog[item - 1].title, g_dumps_done);
+    }
+    if (!g_dump || key != g_dump_key) return;
+    fwrite(&in_len, 4, 1, g_dump);
+    fwrite(pkt, 1, in_len, g_dump);
+    if (--g_dump_left <= 0) { fclose(g_dump); g_dump = nullptr; }
+}
+
 HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
 {
     const EnqueueFn next = g_next.load();
@@ -291,6 +377,11 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
             g_custom_stop_how = kind == kDeactivate ? "the game stopped it" : "the game restarted it";
         }
         s = Stream{};
+        if (g_research.load()) {
+            s.stream_id = stream;
+            if (kind == kActivate) { memcpy(s.act, c, sizeof s.act); s.has_act = true; }
+            if (g_dump && key == g_dump_key) { fclose(g_dump); g_dump = nullptr; }
+        }
         return hr;
     }
 
@@ -303,6 +394,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
     Stream& s = g_streams[key];
     const unsigned long long now_ms = GetTickCount64();
     if (s.packets == 0) s.start_ms = now_ms;
+    s.stream_id = stream;
     // A new stream around when Custom's ended: the game's next song. Play your music on it at once, from
     // where the last one stopped; it's checked below and given back if it isn't Custom's song. The game
     // may start the next song a moment before the last one ends, so a stream up to 1 s old still counts.
@@ -433,6 +525,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                               g_custom_stop_item ? kCatalog[g_custom_stop_item - 1].title : "?",
                               s.start_ms > g_custom_stop_ms ? s.start_ms - g_custom_stop_ms : 0ull, g_custom_stop_how);
                 }
+                if (!s.ever_item && g_research.load()) research_note(s, item, custom, c, in_ptr, pkt, in_len);
                 s.custom = custom;
                 s.item = item;
                 s.ever_item = true;
@@ -480,6 +573,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 }
             }
         }
+        if (g_research.load()) research_dump(key, s, s.item, pkt, in_len);
         s.prev_crc = crc;
         s.have_prev = true;
     } else {
@@ -714,6 +808,13 @@ void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain)
 }
 
 void game_audio_set_custom_playing(bool on) { g_custom_playing = on; }
+
+void game_audio_set_research(bool on, const std::wstring& dir)
+{
+    std::lock_guard<std::mutex> lk(g_st_mu);
+    g_research_dir = dir;
+    g_research = on;
+}
 
 void game_feed_flush()
 {

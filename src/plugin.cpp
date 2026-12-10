@@ -147,7 +147,8 @@ struct Config {
     float radio_volume = 0.8f;                        // level right next to a radio object
     bool spatial_sound = true;                        // heard from outside: left/right, point source, muffling
     bool game_sound = true;                           // Custom through the game's own sound engine (game_audio.cpp)
-    bool hold_song = true;                            // experiment: keep our stations' hidden song from ending
+    bool hold_song = true;
+    bool research = true;                             // experiment: log where radio songs' packets come from                            // experiment: keep our stations' hidden song from ending
     float car_muffle = 0.5f;                          // 0-1, how muffled the car sounds from outside
     bool yt_auto_download = true, yt_auto_update = true;
     int  yt_cache_mb = 2048;
@@ -555,6 +556,7 @@ Config load_config(const std::wstring& path)
         else if (k == "OUTSIDE_VOLUME") c.outside_volume = (float)atof(v.c_str());
         else if (k == "GAME_SOUND") c.game_sound = atoi(v.c_str()) != 0;
         else if (k == "HOLD_SONG") c.hold_song = atoi(v.c_str()) != 0;
+        else if (k == "RESEARCH") c.research = atoi(v.c_str()) != 0;
         else if (k == "PLAY_FROM_RADIOS") c.play_from_radios = atoi(v.c_str()) != 0;
         else if (k == "RADIO_RANGE") c.radio_range = (float)atof(v.c_str());
         else if (k == "RADIO_VOLUME") c.radio_volume = (float)atof(v.c_str());
@@ -1212,6 +1214,7 @@ void VISE_CALL on_tick(void*, double dt)
     if (g_game_sound_tries > 0 && (g_game_sound_retry -= dt) <= 0.0) {
         g_game_sound_retry = 1.0;
         --g_game_sound_tries;
+        fm::game_audio_set_research(g_cfg.research, g_dir);
         g_game_sound = fm::game_audio_install(&logf, g_dir + L"\\custom-index.lsix");
         if (g_game_sound) { g_game_sound_tries = 0; logf("game-sound: hooked on a later try"); }
         else if (g_game_sound_tries == 0) logf("game-sound: gave up; Custom uses the plugin's own player");
@@ -1803,6 +1806,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     fm::wheel_set_icon_slot(g_cfg.station_icon);
     // Game sound: the copied station keeps its songs, so the game streams them on Custom; their
     // decoded sound is then replaced with yours (game_audio.cpp). Without it, the copy stays silent.
+    fm::game_audio_set_research(g_cfg.research, dir);
     g_game_sound = g_cfg.wheel_mode && g_cfg.game_sound && fm::game_audio_install(&logf, dir + L"\\custom-index.lsix");
     g_game_sound_tries = (g_cfg.wheel_mode && g_cfg.game_sound && !g_game_sound) ? 30 : 0;   // retried once a second
     fm::wheel_set_silence(g_cfg.silence_clone && !g_game_sound);
