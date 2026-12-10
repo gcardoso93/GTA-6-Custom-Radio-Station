@@ -1647,6 +1647,29 @@ void VISE_CALL on_tick(void*, double dt)
                          st, len, left, to, ok ? "ok" : "refused",
                          inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, st));
             };
+            // When your own song changes, move the heard station's hidden song back to its start: the short
+            // gap the move makes then falls between your songs, and the hidden song rarely reaches its end.
+            static unsigned s_hold_seq = 0;
+            const unsigned seq = g_engine.now_playing_seq();
+            if (seq != s_hold_seq) {
+                const bool first = s_hold_seq == 0;
+                s_hold_seq = seq;
+                size_t slot = 0;
+                for (size_t i = 1; g_multi && i < g_wstations.size(); ++i)
+                    if (g_wstations[i].hash == g_play_hash) { slot = i; break; }
+                const uint32_t st = slot ? g_play_hash : fm::kCustomHash;
+                const float len = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, st);
+                const float left = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, st);
+                const float to = 3.f;
+                if (!first && slot < std::size(g_hold_wait) && len >= 60.f && left > 0.f && len - left > to + 30.f) {
+                    const int32_t ok = inv.call<int32_t>(N::AUDIO::_SKIP_RADIO_CURRENT_TRACK_TO_TIME, st, to);
+                    g_hold_wait[slot] = 5.0;
+                    if (s_hold_logs-- > 0)
+                        logf("hold: your song changed; station %08X's hidden song (%.1f s, %.1f s left) moved back to %.0f s (%s, now %.1f s left)",
+                             st, len, left, to, ok ? "ok" : "refused",
+                             inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, st));
+                }
+            }
             hold(0, fm::kCustomHash);
             for (size_t i = 1; g_multi && i < g_wstations.size(); ++i) hold(i, g_wstations[i].hash);
         }
