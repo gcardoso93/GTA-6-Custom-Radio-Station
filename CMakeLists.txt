@@ -22,7 +22,7 @@ if(MSVC)
 endif()
 
 add_library(gta6-custom-radio MODULE src/plugin.cpp src/custom_logo.cpp src/radio_engine.cpp src/tags.cpp src/wheel_probe.cpp src/wheel_inject.cpp src/text_hook.cpp src/meta_hook.cpp src/song_hook.cpp src/overlay.cpp src/radio_volume_hook.cpp src/radio_objects.cpp src/game_audio.cpp src/ds_pad.cpp src/spotify_capture.cpp src/youtube.cpp src/spotify.cpp src/apple_uia.cpp)
-target_link_libraries(gta6-custom-radio PRIVATE vise::sdk_cpp gta6fm_decoders winmm winhttp ole32 gdi32 user32 windowsapp windowscodecs oleaut32)
+target_link_libraries(gta6-custom-radio PRIVATE vise::sdk_cpp gta6fm_decoders winmm winhttp ole32 gdi32 user32 windowsapp windowscodecs oleaut32 d3d11 dxgi)
 target_compile_features(gta6-custom-radio PRIVATE cxx_std_20)
 target_compile_definitions(gta6-custom-radio PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 set_target_properties(gta6-custom-radio PROPERTIES

@@ -51,8 +51,12 @@ uint8_t rd8(uintptr_t a) { uint8_t v = 0; rd(a, &v, 1); return v; }
 
 bool match_at(const uint8_t* p)
 {
-    for (size_t i = 0; i < sizeof(kAnchorBytes); ++i)
+    for (size_t i = 0; i < sizeof(kAnchorBytes); ++i) {
+        // Byte 7 is a jne (0x75). Runners that remove the aim vignette (Nerr's LARP_NO_AIM_VIGNETTE,
+        // no-vignette plugins) turn it into a jmp (0xEB): accept both.
+        if (i == 7 && (p[i] == 0x75 || p[i] == 0xEB)) continue;
         if (kAnchorMask[i] == 'x' && p[i] != kAnchorBytes[i]) return false;
+    }
     return true;
 }
 
@@ -73,6 +77,20 @@ uint8_t* scan_region(const uint8_t* base, size_t size)
 uint8_t* find_game_base()
 {
     if (g_base) return g_base;
+    // A failed search walks all of the game's code, which stalls whoever asked (the game thread
+    // included). Several parts of the plugin ask, so after a miss wait before looking again:
+    // 5 s for the first few tries (the game may still be mapping), then once a minute.
+    static ULONGLONG next_try = 0;
+    static int misses = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now < next_try) return nullptr;
+    struct Miss {
+        ULONGLONG now;
+        ~Miss()
+        {
+            if (!g_base) next_try = now + (++misses < 3 ? 5000 : 60000);
+        }
+    } miss{now};
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(&find_game_base), &self);

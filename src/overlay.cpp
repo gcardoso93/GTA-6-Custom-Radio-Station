@@ -20,6 +20,10 @@
 #include <vector>
 
 #include <psapi.h>
+#include <d3d11.h>
+#include <dxgi.h>
+
+void gta6cr_uninstall_size_watch();   // below: the swap chain size watch
 
 namespace fm {
 namespace {
@@ -209,8 +213,10 @@ void capsule(Canvas& c, float ax, float ay, float bx, float by, float rad, const
     }
 }
 
-// Draws text through a grayscale mask (GDI can't write alpha): soft shadow, then white.
-void text(Canvas& c, HFONT font, const std::string& s, int x, int y, int align, float fade = 1.f)
+// Draws text through a grayscale mask (GDI can't write alpha): soft shadow, then white
+// (or the grey `shade`, without the shadow when `shadow` is false).
+void text(Canvas& c, HFONT font, const std::string& s, int x, int y, int align, float fade = 1.f, float shade = 1.f,
+          bool shadow = true)
 {
     memset(c.mask, 0, (size_t)c.w * c.h * 4);
     HGDIOBJ of = SelectObject(c.mdc, font);
@@ -224,9 +230,9 @@ void text(Canvas& c, HFONT font, const std::string& s, int x, int y, int align, 
     TextOutA(c.mdc, tx, ty, s.c_str(), (int)s.size());
     SelectObject(c.mdc, of);
     const int sh = std::max(1, th / 14);   // shadow offset
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = shadow ? 0 : 1; pass < 2; ++pass) {
         const int ox = pass == 0 ? sh : 0, oy = pass == 0 ? sh : 0;
-        const float v = pass == 0 ? 0.f : 1.f, k = (pass == 0 ? 0.6f : 1.f) * fade;
+        const float v = pass == 0 ? 0.f : shade, k = (pass == 0 ? 0.6f : 1.f) * fade;
         for (int yy = std::max(0, ty); yy < std::min(c.h, ty + th); ++yy) {
             const int dy = yy + oy;
             if (dy < 0 || dy >= c.h) continue;
@@ -308,13 +314,16 @@ void run()
             vol_k = age < s.vol_hold_s ? 1.f : std::max(0.f, 1.f - (age - s.vol_hold_s) / 0.5f);
         }
         const bool song = s.show && s.len_s > 0;
-        const bool bridged = GetTickCount64() - g_bridge_frame_ms.load() < 500;   // drawn in-game instead
+        // Drawn in-game instead. Once VISE's overlay has drawn, this window stays off for the session:
+        // a pause in its frames means the game itself stopped drawing (a hitch, a freeze), and drawing
+        // here then put a second copy over the frozen picture.
+        const bool bridged = g_bridge_frame_ms.load() != 0;
         const bool ingame = !bridged && have && !IsIconic(game) && fg_pid == GetCurrentProcessId();
         const bool show = ingame && (song || vol_k > 0);
 
         // Font for the controls box and the source note, sized to the window.
         if (have) {
-            const int cpx = std::max(12, (int)std::lround(rc.bottom * 0.0155f));
+            const int cpx = std::max(12, (int)std::lround(rc.bottom * 0.0200f));
             if (cpx != pfont_px) {
                 if (pfont) DeleteObject(pfont);
                 pfont = CreateFontW(-cpx, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -411,7 +420,7 @@ void run()
         }
         const float vh = std::max(40.f, s.vol_h * sh), vw = std::max(4.f, bh * 1.6f);
         const float vgap = fpx * 0.9f;                       // song bar -> volume bar
-        const int pad = fpx * 4;                             // room for the times on both sides
+        const int pad = fpx * 7;                             // room for the times and the LT / RT prompts
         const int top = fpx;                                 // room above the song bar
         const int ww = (int)std::ceil(bw) + pad * 2;
         const int wh = top + (int)std::ceil(bh + vgap + vh) + fpx * 2;
@@ -422,9 +431,9 @@ void run()
         const int fill_px = song ? (int)std::lround(bw * pos / s.len_s) : 0;
         const int vol_a = (int)(vol_k * 32);
         char key[200];
-        snprintf(key, sizeof key, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%08x%08x", wx, wy, ww, wh, song, fill_px, (int)pos,
+        snprintf(key, sizeof key, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%08x%08x,%d", wx, wy, ww, wh, song, fill_px, (int)pos,
                  (int)s.len_s, s.vol, vol_a, *reinterpret_cast<const uint32_t*>(s.fill),
-                 *reinterpret_cast<const uint32_t*>(s.back));
+                 *reinterpret_cast<const uint32_t*>(s.back), (int)s.xbox_names);
         if (key != last_key) {
             last_key = key;
             canvas.resize(ww, wh);
@@ -434,8 +443,21 @@ void run()
                 capsule(canvas, x0 + rad, cy, x0 + bw - rad, cy, rad, s.back);
                 if (fill_px > 0) capsule(canvas, x0 + rad, cy, x0 + std::max((float)fill_px, bh) - rad, cy, rad, s.fill);
                 const int gap = std::max(6, fpx / 2);
-                text(canvas, font, mmss(pos), (int)x0 - gap, (int)cy, 1);
-                text(canvas, font, mmss(s.len_s), (int)(x0 + bw) + gap, (int)cy, 0);
+                const std::string lt = mmss(pos), rt = mmss(s.len_s);
+                text(canvas, font, lt, (int)x0 - gap, (int)cy, 1);
+                text(canvas, font, rt, (int)(x0 + bw) + gap, (int)cy, 0);
+                // Scrub buttons, like the wheel's LB / RB prompts: LT left of the time, RT right of the length.
+                static const uint8_t kPill[4] = {238, 238, 238, 242}, kEdge[4] = {0, 0, 0, 115};
+                auto pill = [&](float edge, const char* t, bool right) {
+                    const SIZE ts = text_extent(font, t);
+                    const float th = (float)ts.cy, pw = ts.cx + th * 0.7f, ph = th * 1.05f, r = ph / 2;
+                    const float px = right ? edge : edge - pw;
+                    capsule(canvas, px + r, cy, px + pw - r, cy, r + 1.5f, kEdge);
+                    capsule(canvas, px + r, cy, px + pw - r, cy, r, kPill);
+                    text(canvas, font, t, (int)(px + pw / 2), (int)cy, 2, 1.f, 0.08f, false);
+                };
+                pill(x0 - gap - text_extent(font, lt).cx - gap, s.xbox_names ? "LT" : "L2", false);
+                pill(x0 + bw + gap + text_extent(font, rt).cx + gap, s.xbox_names ? "RT" : "R2", true);
             }
             if (vol_a > 0) {
                 const float k = vol_a / 32.f, vr = vw / 2.f;
@@ -470,6 +492,13 @@ void run()
 
 } // namespace
 
+void* overlay_game_window()
+{
+    HWND g = nullptr;
+    EnumWindows(find_game_window, reinterpret_cast<LPARAM>(&g));
+    return g;
+}
+
 void overlay_start(LogFn log)
 {
     if (g_thread.joinable()) return;
@@ -482,6 +511,7 @@ void overlay_stop()
 {
     g_quit = true;
     if (g_thread.joinable()) g_thread.join();
+    gta6cr_uninstall_size_watch();
 }
 
 void overlay_update(const OverlayState& s)
@@ -506,6 +536,83 @@ std::string mmss2(double t)
 HWND g_bridge_game = nullptr;
 uint32_t g_font_times = 0, g_font_ctl = 0;   // 0 = the overlay's default font
 int g_font_times_px = 0, g_font_ctl_px = 0;
+
+// ---- the size VISE's overlay draws at ----------------------------------------------------------
+// VISE's overlay draws on the game's swap chain, in its pixels. That isn't always the window's size:
+// a runner can present a bigger (or smaller) picture scaled into the window (Nerr follows its own
+// output setting), and VISE doesn't tell plugins the size. So, like VISE, we put a hook in the shared
+// IDXGISwapChain function table (slot 8, Present) in front of VISE's own: it reads the size of the
+// swap chain that is presenting to the game window and hands straight on. Nothing is drawn there.
+using PresentFn = HRESULT(STDMETHODCALLTYPE*)(IDXGISwapChain*, UINT, UINT);
+std::atomic<PresentFn> g_prev_present{nullptr};
+void** g_sc_vtable = nullptr;
+std::atomic<uint32_t> g_sc_w{0}, g_sc_h{0};
+std::atomic<unsigned long long> g_sc_ms{0};
+std::atomic<HWND> g_sc_game{nullptr};
+
+HRESULT STDMETHODCALLTYPE size_present(IDXGISwapChain* sc, UINT sync, UINT flags)
+{
+    __try {
+        DXGI_SWAP_CHAIN_DESC d{};
+        const HWND game = g_sc_game.load();
+        if (sc && game && SUCCEEDED(sc->GetDesc(&d)) &&
+            (d.OutputWindow == game || GetAncestor(d.OutputWindow, GA_ROOT) == game) &&
+            d.BufferDesc.Width >= 320 && d.BufferDesc.Height >= 200) {
+            g_sc_w = d.BufferDesc.Width;
+            g_sc_h = d.BufferDesc.Height;
+            g_sc_ms = GetTickCount64();
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    const PresentFn prev = g_prev_present.load();
+    return prev ? prev(sc, sync, flags) : S_OK;
+}
+
+void install_size_watch()
+{
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"GTA6CustomRadioSizeProbe";
+    RegisterClassW(&wc);
+    HWND w = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPED, 0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+    if (!w) return;
+    DXGI_SWAP_CHAIN_DESC d{};
+    d.BufferCount = 2;
+    d.BufferDesc.Width = 64;
+    d.BufferDesc.Height = 64;
+    d.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    d.OutputWindow = w;
+    d.SampleDesc.Count = 1;
+    d.Windowed = TRUE;
+    d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    IDXGISwapChain* sc = nullptr;
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    HRESULT hr = E_FAIL;
+    for (D3D_DRIVER_TYPE t : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+        hr = D3D11CreateDeviceAndSwapChain(nullptr, t, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d, &sc, &dev, nullptr, &ctx);
+        if (SUCCEEDED(hr)) break;
+    }
+    if (SUCCEEDED(hr) && sc) {
+        void** vt = *reinterpret_cast<void***>(sc);
+        DWORD old = 0;
+        if (VirtualProtect(&vt[8], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) {
+            g_prev_present = reinterpret_cast<PresentFn>(vt[8]);
+            InterlockedExchangePointer(&vt[8], reinterpret_cast<void*>(&size_present));
+            VirtualProtect(&vt[8], sizeof(void*), old, &old);
+            g_sc_vtable = vt;
+            if (fm::g_log) fm::g_log("bar: watching the swap chain's size (VISE's overlay draws in it)");
+        }
+    } else if (fm::g_log) {
+        fm::g_log("bar: couldn't watch the swap chain's size (0x%08X); the bars follow the window", (unsigned)hr);
+    }
+    if (sc) sc->Release();
+    if (ctx) ctx->Release();
+    if (dev) dev->Release();
+    DestroyWindow(w);
+}
 
 // A clean condensed font from Windows (falls back to the overlay's default font).
 uint32_t load_ui_font(const fm::UiBridge* b, int px)
@@ -548,7 +655,22 @@ void bridge_draw(const fm::UiBridge* b)
     const bool ctl = s.wheel_open && !s.controls.empty();
     if (!song && vol_k <= 0 && src_k <= 0 && !ctl) return;
 
-    const float sw = (float)rc.right, sh = (float)rc.bottom;
+    // VISE's overlay draws in the swap chain's pixels (see install_size_watch); the window when unknown.
+    g_sc_game = g_bridge_game;
+    float sw = (float)rc.right, sh = (float)rc.bottom;
+    if (GetTickCount64() - g_sc_ms.load() < 3000 && g_sc_w.load() && g_sc_h.load()) {
+        sw = (float)g_sc_w.load();
+        sh = (float)g_sc_h.load();
+    }
+    {
+        static float said_w = 0, said_h = 0;
+        if (sw != said_w || sh != said_h) {
+            said_w = sw;
+            said_h = sh;
+            if (fm::g_log)
+                fm::g_log("bar: VISE overlay draws at %.0fx%.0f (game window %ldx%ld)", sw, sh, rc.right, rc.bottom);
+        }
+    }
     const float bx = s.x * sw, by = s.y * sh, bw = s.w * sw, bh = std::max(3.f, s.h * sh);
     const float fr = s.fill[0] / 255.f, fg = s.fill[1] / 255.f, fb = s.fill[2] / 255.f, fa = s.fill[3] / 255.f;
     const float br = s.back[0] / 255.f, bg = s.back[1] / 255.f, bb = s.back[2] / 255.f, ba = s.back[3] / 255.f;
@@ -556,7 +678,7 @@ void bridge_draw(const fm::UiBridge* b)
     const bool has_ex = b->size >= offsetof(fm::UiBridge, draw_text_ex) + sizeof(void*) && b->draw_text_ex;
     // Fonts sized to the window (loaded once per size; usable from the next frame).
     const int times_px = std::max(12, (int)std::lround(sh * s.text_size));
-    const int ctl_px = std::max(12, (int)std::lround(sh * 0.0155f));
+    const int ctl_px = std::max(12, (int)std::lround(sh * 0.0200f));
     if (times_px != g_font_times_px) { g_font_times_px = times_px; g_font_times = load_ui_font(b, times_px); }
     if (ctl_px != g_font_ctl_px) { g_font_ctl_px = ctl_px; g_font_ctl = load_ui_font(b, ctl_px); }
     uint32_t font = g_font_times;
@@ -651,6 +773,19 @@ void bridge_draw(const fm::UiBridge* b)
 
 } // namespace
 
+void gta6cr_uninstall_size_watch()
+{
+    // Only take the hook out if nothing has replaced it since (VISE puts its own entry back itself).
+    if (!g_sc_vtable) return;
+    DWORD old = 0;
+    if (VirtualProtect(&g_sc_vtable[8], sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) {
+        InterlockedCompareExchangePointer(&g_sc_vtable[8], reinterpret_cast<void*>(g_prev_present.load()),
+                                          reinterpret_cast<void*>(&size_present));
+        VirtualProtect(&g_sc_vtable[8], sizeof(void*), old, &old);
+    }
+    g_sc_vtable = nullptr;
+}
+
 extern "C" __declspec(dllexport) int __cdecl vise_luau_set_ui_bridge(const fm::UiBridge* bridge)
 {
     // First call comes from VISE; a second one (depth 1) comes back from a plugin we passed it to.
@@ -659,6 +794,8 @@ extern "C" __declspec(dllexport) int __cdecl vise_luau_set_ui_bridge(const fm::U
         if (bridge && bridge->size < offsetof(fm::UiBridge, draw_line)) return 1;   // too old to use
         fm::g_bridge = bridge;
         if (fm::g_log) fm::g_log("bar: VISE overlay %s; the bars draw inside the game", bridge ? "bound" : "cleared");
+        static std::atomic<bool> watching{false};
+        if (bridge && !watching.exchange(true)) std::thread(install_size_watch).detach();
     }
     fm::SetBridgeFn sets[8];
     fm::DispatchFn disps[8];

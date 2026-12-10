@@ -126,8 +126,8 @@ struct Config {
     int  key_scrub_fwd = 0, key_scrub_back = 0;
     int  key_shuffle = 0;
     bool song_bar = true;                             // progress bar (needs the .luau script)
-    float bar_x = 0.4490f, bar_y = 0.2800f, bar_w = 0.0940f, bar_h = 0.0042f, bar_text = 0.0190f;
-    float speaker_bar_x = 0.4490f, speaker_bar_y = 0.2800f;   // the bar under a speaker's menu
+    float bar_x = 0.4350f, bar_y = 0.2850f, bar_w = 0.1220f, bar_h = 0.0055f, bar_text = 0.0250f;
+    float speaker_bar_x = 0.4350f, speaker_bar_y = 0.2800f;   // the bar under a speaker's menu
     uint32_t bar_color = 0xFF8C00FF;                  // RRGGBBAA
     bool wheel_volume = true;                         // Y/B on the open radio wheel = volume
     bool show_controls = true;                        // controls box in the bottom-left while the wheel is open
@@ -157,6 +157,7 @@ struct Config {
     std::string apple_music_player = "auto";
     bool apple_music_launch = true;
     float spotify_boost = 0.0f;                       // dB on top of Spotify's automatic level
+    float music_boost = 6.0f;                         // dB on Custom heard through the game (game_sound=1)
 };
 
 const char kDefaultIni[] =
@@ -172,6 +173,9 @@ const char kDefaultIni[] =
     ";     distance, walls). Needs custom-index.lsix next to this file; dj-index.lsix there also keeps\n"
     ";     the DJ quiet on Custom. 0 = the plugin plays it itself (the settings marked [own player]).\n"
     "game_sound=1\n"
+    "; extra loudness in dB for Custom through the game (game_sound=1): the game plays radio quieter\n"
+    "; than the plugin's own player. A limiter keeps loud songs from distorting. 0 = none.\n"
+    "music_boost=6\n"
     "; [own player] 1 = remove the copied station's songs so only your music plays on Custom\n"
     "; (with game_sound=1 the songs stay: the game plays them and your music replaces them)\n"
     "silence_clone=1\n"
@@ -243,11 +247,11 @@ const char kDefaultIni[] =
     "; position on the left and the song length on the right. Position/size are fractions of\n"
     "; the game window (0.5 = middle); bar_text = height of the times.\n"
     "song_bar=1\n"
-    "bar_x=0.4490\n"
-    "bar_y=0.2800\n"
-    "bar_width=0.0940\n"
-    "bar_height=0.0042\n"
-    "bar_text=0.0190\n"
+    "bar_x=0.4350\n"
+    "bar_y=0.2850\n"
+    "bar_width=0.1220\n"
+    "bar_height=0.0055\n"
+    "bar_text=0.0250\n"
     "; RRGGBB or RRGGBBAA\n"
     "bar_color=FF8C00\n"
     ";\n"
@@ -507,6 +511,7 @@ Config load_config(const std::wstring& path)
         else if (k == "APPLE_MUSIC") c.apple_music = atoi(v.c_str()) != 0;
 #endif
         else if (k == "APPLE_MUSIC_PLAYER") { c.apple_music_player = v; for (auto& ch : c.apple_music_player) ch = (char)tolower((unsigned char)ch); }
+        else if (k == "MUSIC_BOOST") c.music_boost = (float)atof(v.c_str());
         else if (k == "SPOTIFY_BOOST") c.spotify_boost = (float)atof(v.c_str());
         else if (k == "APPLE_MUSIC_LAUNCH") c.apple_music_launch = atoi(v.c_str()) != 0;
         else if (k == "YOUTUBE_AUTO_DOWNLOAD") c.yt_auto_download = atoi(v.c_str()) != 0;
@@ -561,6 +566,14 @@ Config load_config(const std::wstring& path)
             c.bar_color = col;
         }
     });
+    // radio.ini files from before 1.3.2 hold the old, smaller bar as numbers: move those (only if
+    // unchanged) to the new size, centred at the same place.
+    auto same = [](float a, float b) { return std::fabs(a - b) < 0.00005f; };
+    if (same(c.bar_x, 0.4490f) && same(c.bar_w, 0.0940f)) { c.bar_x = 0.4350f; c.bar_w = 0.1220f; }
+    if (same(c.bar_y, 0.2800f)) c.bar_y = 0.2850f;
+    if (same(c.bar_h, 0.0042f)) c.bar_h = 0.0055f;
+    if (same(c.bar_text, 0.0190f)) c.bar_text = 0.0250f;
+    if (same(c.speaker_bar_x, 0.4490f)) c.speaker_bar_x = 0.4350f;
     return c;
 }
 
@@ -978,6 +991,8 @@ void announce()
          narrow(g_engine.station_name(i)).c_str(), g_engine.volume());
 }
 
+int g_game_w = 0, g_game_h = 0;   // the game's output size (0 = unknown)
+
 void VISE_CALL on_tick(void*, double dt)
 {
     flush_log_to_host();
@@ -986,6 +1001,28 @@ void VISE_CALL on_tick(void*, double dt)
     g_game_sound_flag = g_game_sound;
 
     const vise::game::NativeInvoker inv(g_host);
+
+    // The game's output size: VISE's overlay draws in the game's picture, which can be bigger than the
+    // window when a runner scales it down (Nerr: 3840x2160 shown in a smaller window). Checked every 2 s.
+    {
+        static double res_timer = 0.0;
+        res_timer -= dt;
+        if (res_timer <= 0.0) {
+            res_timer = 2.0;
+            alignas(16) int32_t w[4] = {}, h[4] = {};
+            inv.call<void>(N::GRAPHICS::GET_ACTUAL_SCREEN_RESOLUTION, &w[0], &h[0]);
+            const bool ok = w[0] >= 640 && h[0] >= 360 && w[0] <= 16384 && h[0] <= 16384;
+            if ((ok ? w[0] : 0) != g_game_w || (ok ? h[0] : 0) != g_game_h) {
+                g_game_w = ok ? w[0] : 0;
+                g_game_h = ok ? h[0] : 0;
+                const HWND gw = static_cast<HWND>(fm::overlay_game_window());
+                RECT rc{};
+                if (gw) GetClientRect(gw, &rc);
+                logf("overlay: game picture %dx%d, game window %ldx%ld%s", w[0], h[0], rc.right, rc.bottom,
+                     ok ? "" : " (picture size not usable: the bars follow the window)");
+            }
+        }
+    }
 
     // Game paused? The game timer stops (and frame time drops to 0) while the pause menu is open.
     {
@@ -1494,6 +1531,8 @@ void VISE_CALL on_tick(void*, double dt)
         o.vol_h = g_cfg.vol_bar_height;
         o.source = narrow(g_engine.station_name(g_engine.station_index()));
         o.xbox_names = xbox_names();
+        o.game_w = g_game_w;
+        o.game_h = g_game_h;
         o.wheel_open = g_cfg.show_controls && (wheel_open || speaker);
         if (o.wheel_open) {
             o.controls = speaker ? controls_list(true, true) : controls_list(g_custom_live);
@@ -1609,7 +1648,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 {
     const vise::Host api(host);
     if (const auto status = api.check(); status != VISE_OK) return status;
-    if (const auto status = vise::fill_info(info, "gta6-custom-radio", "1.3.1", "based on GTA6-FM by mastersword64"); status != VISE_OK)
+    if (const auto status = vise::fill_info(info, "gta6-custom-radio", "1.3.3", "based on GTA6-FM by mastersword64"); status != VISE_OK)
         return status;
     g_host = api;
 
@@ -1763,6 +1802,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         sc.apple_launch = g_cfg.apple_music_launch;
         fm::spotify_start(&logf, sc);
         fm::spotcap_set_boost_db(g_cfg.spotify_boost);
+        fm::game_feed_set_boost_db(g_cfg.music_boost);
         fm::spotcap_start(&logf);
     }
     if (!yt_urls.empty()) {

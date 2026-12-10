@@ -1,6 +1,25 @@
 GTA6 Custom Radio adds your own **Custom** station to GTA VI's radio wheel (PC, game version 1.0.2.1, VISE).
 Play your own music (MP3, FLAC, WAV, OGG), YouTube / YouTube Music playlists, or Spotify on it.
 
+### 1.3.3 (hotfix)
+
+- **Custom is louder.** I noticed the music got quieter after the previous version: with the in-game sound
+  (`game_sound=1`), the game plays Custom at its own radio level, which is lower than the mod's own player.
+  Custom now gets +6 dB through the game, with a limiter so loud songs don't distort. Change it with
+  `music_boost` in `radio.ini` (higher = louder, `0` = off).
+
+**Updating from 1.3.2:** replace `gta6-custom-radio.asi`. The new setting is added to your `radio.ini` automatically.
+
+### 1.3.2 (hotfix)
+
+- **Works on Larp-Nerr V4.1.** The mod now finds the game when Nerr's "no vignette when aiming or moving
+  fast" option is on. Before, it couldn't, and the game got stuck on a black screen while loading.
+- **Spotify no longer picks up other apps' players.** Apps that show web pages inside themselves (like the
+  OBS replay viewer, Discord or Teams) were taken for the Spotify web player. They're ignored now, so the
+  Spotify source opens the Spotify app as it should.
+
+**Updating from 1.3.1:** replace `gta6-custom-radio.asi`. Nothing else changes.
+
 ### 1.3.1 (hotfix)
 
 - **DualSense / DualShock 4 buttons now work with the mod when another Xbox-style controller is present**,

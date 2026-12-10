@@ -452,6 +452,19 @@ void game_audio_set_lengths(float custom, const float* stations, size_t n)
     for (size_t i = 0; i < kStations; ++i) g_station_len[i] = i < n ? stations[i] : 0.0f;
 }
 
+std::atomic<float> g_feed_boost{1.0f};
+
+void game_feed_set_boost_db(float db) { g_feed_boost = std::pow(10.0f, std::clamp(db, -12.0f, 18.0f) / 20.0f); }
+
+// Soft limiter: untouched below 0.8, then eases towards 1.0 instead of clipping.
+inline float soft_limit(float x)
+{
+    const float a = std::fabs(x);
+    if (a <= 0.8f) return x;
+    const float y = 0.8f + 0.2f * std::tanh((a - 0.8f) / 0.2f);
+    return x < 0 ? -y : y;
+}
+
 void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain)
 {
     if (!g_on.load() || !rate || !frames) return;
@@ -462,6 +475,7 @@ void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain)
         g_work.assign(3 * 2, 0.0f);
     }
     const float k = gain / 32768.0f;
+    const float boost = g_feed_boost.load();
     const size_t old = g_work.size() / 2;
     g_work.resize((old + frames) * 2);
     for (size_t i = 0; i < frames * 2; ++i) g_work[old * 2 + i] = in[i] * k;
@@ -478,7 +492,7 @@ void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain)
             const float a = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
             const float b = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
             const float d = -0.5f * y0 + 0.5f * y2;
-            g_ring[w + c] = ((a * t + b) * t + d) * t + y1;
+            g_ring[w + c] = soft_limit((((a * t + b) * t + d) * t + y1) * boost);
         }
         ++g_written;
         g_in_pos += step;

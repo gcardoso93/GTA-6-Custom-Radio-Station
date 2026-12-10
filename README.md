@@ -319,6 +319,7 @@ with `;` are comments.
 | `button_names` | `auto` | Button names on screen: `auto` (from the controller you use), `playstation` or `xbox`. |
 | `separate_stations` | `1` | In wheel mode, `1` = each music source is its own station on the wheel (folders in `stations\`, Spotify, YouTube links); see [Your stations](#your-stations). `0` = only Custom on the wheel, as in 1.3.1: switch what it plays with X (Square) on the wheel or Page Down / Page Up. |
 | `game_sound` | `1` | In wheel mode, `1` = Custom is played by the game's own sound engine (car, speakers, outside); needs `custom-index.lsix`. `0` = the mod plays it itself (the settings for outside the car, world radios and 3D sound below apply then). |
+| `music_boost` | `6` | Extra loudness in dB for Custom through the game's sound (`game_sound=1`), since the game plays radio quieter than the mod's own player. A limiter keeps loud songs from distorting. `0` = none. |
 | `mute_game_radio` | `1` | With `game_sound=0`, `1` turns the car's radio volume down while Custom plays. |
 | `silence_clone` | `1` | With `game_sound=0`: `1` = Custom has no game songs of its own, so only your music plays. Leave on. (With `game_sound=1` the game plays the songs and your music replaces them.) |
 | `play_from_radios`, `radio_range`, `radio_volume` | `1`, `15`, `0.8` | With `game_sound=0`: world radios tuned to Custom play your music from where they stand (range in metres, level next to them). |
@@ -334,10 +335,10 @@ with `;` are comments.
 | Setting | Default | What it does |
 | :--- | :--- | :--- |
 | `song_bar` | `1` | `1` = show the progress bar under the song info while the wheel is open. |
-| `bar_x`, `bar_y` | `0.4490`, `0.2800` | Where the progress bar starts, as a fraction of the game window (`0.5` = middle). |
-| `speaker_bar_x`, `speaker_bar_y` | `0.4490`, `0.2800` | Optional position of the progress bar under a speaker menu, as fractions of the game window. |
-| `bar_width`, `bar_height` | `0.0940`, `0.0042` | Size of the progress bar, as a fraction of the game window. |
-| `bar_text` | `0.0190` | Height of the times next to the bar, as a fraction of the window height. |
+| `bar_x`, `bar_y` | `0.4350`, `0.2850` | Where the progress bar starts, as a fraction of the game window (`0.5` = middle). |
+| `speaker_bar_x`, `speaker_bar_y` | `0.4350`, `0.2800` | Optional position of the progress bar under a speaker menu, as fractions of the game window. |
+| `bar_width`, `bar_height` | `0.1220`, `0.0055` | Size of the progress bar, as a fraction of the game window. |
+| `bar_text` | `0.0250` | Height of the times next to the bar, as a fraction of the window height. |
 | `bar_color` | `FF8C00` | Colour of the bar, `RRGGBB` (or `RRGGBBAA`). |
 | `wheel_volume` | `1` | `1` = Y / B change the volume while the radio wheel is open. |
 | `pad_wheel_vol_up`, `pad_wheel_vol_down` | `Y`, `B` | The volume buttons on the wheel. Avoid `A` (the game's "Turn Off"). |

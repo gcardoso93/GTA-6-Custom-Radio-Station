@@ -31,6 +31,8 @@ void game_audio_set_lengths(float custom, const float* stations, size_t n);
 
 // Your music, from the radio engine's worker: interleaved stereo at `rate`, already at its volume.
 void game_feed_push(const int16_t* stereo, size_t frames, unsigned rate, float gain);
+// Extra loudness for everything fed to the game (dB), with a soft limiter so peaks don't clip.
+void game_feed_set_boost_db(float db);
 // Song change / skip: streams drop what they have not played yet and go straight to the new audio.
 void game_feed_flush();
 // Custom is heard right now (your car on Custom, or a speaker near you): its DJ voice is silenced.
