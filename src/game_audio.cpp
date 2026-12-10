@@ -152,6 +152,7 @@ struct Stream {
     uint32_t packets = 0, matched = 0, replaced = 0, item = 0, ch = 0;
     bool dj = false;                 // silenced as Custom's DJ
     bool dj_noted = false;           // "left alone" logged once
+    bool hush_logged = false;        // silenced while your music carried over: logged once
     unsigned long long last_ms = 0;  // last packet
     bool ever_item = false;
     uint32_t reject_logged = 0;      // the item whose "not Custom's" reason was logged
@@ -496,10 +497,24 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                   kProvisionalMs, s.packets);
     }
     if (frames) s.ch = out_len / (4 * frames) >= 2 ? 2 : 1;
-    if ((s.custom || s.dj) && out_ptr && frames) {
+    // The game sometimes starts Custom's next song on a second stream while the first new stream already
+    // carries your music: until that second one is recognized (a few packets), its own sound would be heard
+    // (a note of the game's song). A young, unrecognized stream while another one carries your music on is
+    // silenced until it's known.
+    bool hush = false;
+    if (!s.custom && !s.dj && !s.ever_item && now_ms - s.start_ms < kProvisionalMs && g_custom_playing.load())
+        for (const auto& kv : g_streams)
+            if (&kv.second != &s && kv.second.provisional) { hush = true; break; }
+    if (hush) {
+        static std::atomic<int> s_hush_logs{60};
+        if (!s.hush_logged && g_log && s_hush_logs.fetch_sub(1) > 0)
+            g_log("game-sound: silenced a new stream while your music carries over (until it's recognized)");
+        s.hush_logged = true;
+    }
+    if ((s.custom || s.dj || hush) && out_ptr && frames) {
         auto& q = g_pending[h];
         if (q.size() >= kMaxPending) q.pop_front();
-        q.push_back(Pending{key, stream, sequence, s.custom, s.dj, resumed, out_ptr, frames, out_len});
+        q.push_back(Pending{key, stream, sequence, s.custom, s.dj || hush, resumed, out_ptr, frames, out_len});
         queued = true;
         queued_out = out_ptr;
     }
