@@ -52,6 +52,7 @@ constexpr int kMaxRadios = 8;
 std::atomic<uint64_t> g_radio_lo[kMaxRadios], g_radio_hi[kMaxRadios];
 std::atomic<int> g_radio_n{0};
 std::atomic<uint32_t> g_song_station{kCustomHash};   // the Custom station the plugin plays now
+std::atomic<uint32_t> g_text_station{kCustomHash};   // the station whose song the labels hold
 
 std::atomic<uint64_t> g_player_lo{0}, g_player_hi{0};   // the vehicle the player sits in
 
@@ -108,6 +109,8 @@ uint32_t answer(int which, const uint64_t* entity)
         bool ours = st == kCustomHash;
         for (int k = 0; k < kMaxExtraStations && !ours; ++k) ours = st == kExtraStationHash[k];
         if (ours && st != g_song_station.load(std::memory_order_relaxed)) return 0;
+        // The plugin switched to it, but the song text is still the last station's: empty until it's there.
+        if (ours && st != g_text_station.load(std::memory_order_relaxed)) return 0;
     }
     if (!(lo | hi) || !plays_custom(entity, r)) {
         return r;
@@ -223,6 +226,7 @@ void song_hook_set_player_vehicle(uint64_t lo, uint64_t hi)
 }
 
 void song_hook_set_station(uint32_t hash) { g_song_station.store(hash ? hash : kCustomHash, std::memory_order_relaxed); }
+void song_hook_set_text_station(uint32_t hash) { g_text_station.store(hash ? hash : kCustomHash, std::memory_order_relaxed); }
 
 void song_hook_set_vehicle(uint64_t lo, uint64_t hi)
 {

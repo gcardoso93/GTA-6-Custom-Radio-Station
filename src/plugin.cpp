@@ -1169,6 +1169,11 @@ void VISE_CALL on_tick(void*, double dt)
                 const std::string title = np.text.empty() ? std::string() : cut_text(np.title);
                 const std::string artist = np.text.empty() ? std::string() : cut_text(np.artist);
                 fm::text_hook_set_song(title, artist);
+                // Which station's song this is, so another station of yours doesn't show it meanwhile.
+                uint32_t text_hash = fm::kCustomHash;
+                for (size_t i = 0; g_multi && i < g_wstations.size(); ++i)
+                    if (g_wstations[i].engine == np.station) { text_hash = g_wstations[i].hash; break; }
+                fm::song_hook_set_text_station(text_hash);
             }
         }
     }

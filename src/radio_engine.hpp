@@ -32,6 +32,7 @@ struct NowPlaying {
     std::string title;    // song title alone
     std::string artist;   // empty when the file has no artist tag
     double pos_s = 0, len_s = 0;   // position / length of the current song in seconds (0 = unknown)
+    int station = -1;              // the engine station this song is on
 };
 
 class RadioEngine {
@@ -70,7 +71,7 @@ public:
 
 private:
     void worker();
-    void publish_title(const std::string& text, const std::string& song, const std::string& artist);
+    void publish_title(const std::string& text, const std::string& song, const std::string& artist, int station);
 
     mutable std::mutex title_mx_;
     NowPlaying np_;
