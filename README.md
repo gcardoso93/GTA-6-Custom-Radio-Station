@@ -153,9 +153,11 @@ Restart the game after a change. There's room for 5 stations after Custom (folde
 Spotify, then YouTube); `radio.log` says which are left out. Each station goes on from where you left
 it, and plays in the car, outside and on speakers like Custom.
 
-**One Custom station, as before:** set `separate_stations=0`. Then only Custom is on the wheel, and
-your folders, Spotify and YouTube links are sources inside it: switch with **X** (Square) on the radio
-wheel, or **Page Down / Page Up**.
+**Prefer one Custom station, as in 1.3.1?** Set `separate_stations=0` in `radio.ini` (`1`, the
+default, gives the separate stations above). With `0`, only Custom is on the wheel, and you switch what
+it plays: open the radio wheel on Custom and press **X** (Square), or press **Page Down / Page Up**.
+Each press goes to the next source (your music, each folder, Spotify, each YouTube link) and shows its
+name on screen. Hiding works the same as above.
 
 ### On the radio wheel
 
@@ -315,7 +317,7 @@ with `;` are comments.
 | `outside_volume` | `0.7` | Volume just outside the car, `0`-`1`. |
 | `show_controls` | `1` | `1` = show the controls box in the bottom-left corner while the radio wheel (or a speaker's menu on Custom) is open. |
 | `button_names` | `auto` | Button names on screen: `auto` (from the controller you use), `playstation` or `xbox`. |
-| `separate_stations` | `1` | In wheel mode, `1` = each music source is its own station on the wheel (folders in `stations\`, Spotify, YouTube links); see [Your stations](#your-stations). `0` = one Custom station with a source button. |
+| `separate_stations` | `1` | In wheel mode, `1` = each music source is its own station on the wheel (folders in `stations\`, Spotify, YouTube links); see [Your stations](#your-stations). `0` = only Custom on the wheel, as in 1.3.1: switch what it plays with X (Square) on the wheel or Page Down / Page Up. |
 | `game_sound` | `1` | In wheel mode, `1` = Custom is played by the game's own sound engine (car, speakers, outside); needs `custom-index.lsix`. `0` = the mod plays it itself (the settings for outside the car, world radios and 3D sound below apply then). |
 | `mute_game_radio` | `1` | With `game_sound=0`, `1` turns the car's radio volume down while Custom plays. |
 | `silence_clone` | `1` | With `game_sound=0`: `1` = Custom has no game songs of its own, so only your music plays. Leave on. (With `game_sound=1` the game plays the songs and your music replaces them.) |
