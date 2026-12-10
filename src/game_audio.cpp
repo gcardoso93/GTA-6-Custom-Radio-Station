@@ -134,7 +134,6 @@ double g_in_pos = 1.0;             // resampler read position in g_work
 std::vector<float> g_work;         // last 3 input frames, then the new ones (stereo)
 
 // ---- decode streams ----
-struct EarlyPkt { uintptr_t out; uint32_t frames, out_len; };
 struct Stream {
     bool have_prev = false;
     uint32_t prev_crc = 0;
@@ -154,7 +153,6 @@ struct Stream {
     bool handed_over = false;        // Custom's stream that stopped: its place went to the next song
     uint64_t gap = 0;                // frames of silence in a row: your music wasn't there in time
     uint64_t gap_flush = 0;          // g_flush_at when the gap began (a new song or skip isn't a stutter)
-    std::vector<EarlyPkt> early;     // packets decoded before it was known what it plays (see fill_early)
 };
 std::mutex g_st_mu;
 std::unordered_map<uint64_t, Stream> g_streams;   // key: connection handle ^ stream id
@@ -227,40 +225,6 @@ void fill(Stream& s, float* out, uint32_t frames, uint32_t ch, bool quiet)
                    (unsigned long long)(jumped * 1000 / kRate));
     }
     seh_copy(out, tmp.data(), tmp.size() * sizeof(float));
-}
-
-// The game starts the next song's stream a few seconds early and decodes its first second ahead; those
-// packets wait in its buffer and play first when it moves on. They were decoded before the stream was known
-// to be Custom's song (the game still reported the last song's length), so they still hold the game's song.
-// Once it is known, your music is written into them too, in order, from where your music is. Called with
-// g_st_mu held.
-void fill_early(Stream& s, uint64_t now_ms, const char* title)
-{
-    uint64_t total = 0;
-    for (const EarlyPkt& e : s.early) {
-        const uint32_t ch = e.out_len / (4 * e.frames) >= 2 ? 2 : 1;
-        total += (std::min)(e.frames, e.out_len / (4 * ch));
-    }
-    uint64_t rewound = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_ring_mu);
-        const uint64_t w = g_written;
-        if (!s.cursor_set) { s.cursor = w > kLead ? w - kLead : 0; s.cursor_set = true; }
-        if (s.cursor + total > w) {   // not all of it is there yet: start a little earlier instead of a gap
-            const uint64_t start = w > total ? w - total : 0;
-            if (s.cursor > start) { rewound = s.cursor - start; s.cursor = start; }
-        }
-    }
-    for (const EarlyPkt& e : s.early) {
-        const uint32_t ch = e.out_len / (4 * e.frames) >= 2 ? 2 : 1;
-        fill(s, reinterpret_cast<float*>(e.out), (std::min)(e.frames, e.out_len / (4 * ch)), ch, true);
-    }
-    static std::atomic<int> s_logs{40};
-    if (g_log && s_logs.fetch_sub(1) > 0)
-        g_log("game-sound: %s was started %llu ms early; its first %zu packets (%llu ms) now play your music too "
-              "(%llu ms repeated)", title, now_ms - s.start_ms, s.early.size(),
-              (unsigned long long)(total * 1000 / kRate), (unsigned long long)(rewound * 1000 / kRate));
-    s.early.clear();
 }
 
 HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
@@ -420,9 +384,6 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                               g_custom_stop_item ? kCatalog[g_custom_stop_item - 1].title : "?",
                               s.start_ms > g_custom_stop_ms ? s.start_ms - g_custom_stop_ms : 0ull, g_custom_stop_how);
                 }
-                if (custom && !was && !s.early.empty() && now_ms - s.start_ms < 8000)
-                    fill_early(s, now_ms, kCatalog[item - 1].title);
-                s.early.clear();
                 s.custom = custom;
                 s.item = item;
                 s.ever_item = true;
@@ -495,9 +456,6 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         fill(s, reinterpret_cast<float*>(out_ptr), n, ch, resumed);
         g_last_heard = GetTickCount64();
         ++g_replaced;
-    } else if (!s.dj && !s.ever_item && SUCCEEDED(hr) && out_ptr && frames && s.early.size() < 64 &&
-               g_custom_playing.load()) {
-        s.early.push_back({out_ptr, frames, out_len});   // not known yet what it plays (see fill_early)
     }
     return hr;
 }
