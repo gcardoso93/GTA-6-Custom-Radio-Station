@@ -366,6 +366,7 @@ void run()
     AppleApp apple;
     std::vector<std::wstring> restore_names;   // a player that just stopped being the source
     ULONGLONG restore_at = 0;                  // when to give its mixer volume back (0 = nothing pending)
+    int restore_target = 0;                    // the source it was (1 Spotify, 2 Apple Music)
     double seek_pos = 0;                 // Apple Music: where the last scrub sent it
     ULONGLONG seek_tick = 0, seek_hold_until = 0;
 
@@ -375,9 +376,12 @@ void run()
         if (restore_at && GetTickCount64() >= restore_at) {
             // The player left as the source a moment ago: its own volume back (unless it's the source again).
             restore_at = 0;
-            const bool again = cur && mixer_names(std::wstring{cur.SourceAppUserModelId()}) == restore_names;
+            // Back on the same app as the source (sources flicked through quickly): keep its volume ours.
+            const bool again = g_target.load() == restore_target ||
+                               (cur && mixer_names(std::wstring{cur.SourceAppUserModelId()}) == restore_names);
             if (!again) try { set_mixer_volume(restore_names, 1.0f); } catch (...) {}
             restore_names.clear();
+            applied_vol = -1.f;   // whatever plays now gets its volume set again
         }
         const int target = g_target.load();
         // Leaving a player (other source, other app, or none): pause it and give it its volume back.
@@ -388,6 +392,7 @@ void run()
                 try {
                     cur.TryPauseAsync().get();
                     restore_names = mixer_names(std::wstring{cur.SourceAppUserModelId()});
+                    restore_target = cur_target;
                     restore_at = GetTickCount64() + 1200;
                 } catch (...) {}
             }

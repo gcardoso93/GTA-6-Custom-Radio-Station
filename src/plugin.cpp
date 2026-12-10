@@ -916,6 +916,15 @@ EdgeKeys g_keys;
 
 bool g_custom_on = false;              // hotkey mode toggle
 bool g_user_paused = false;            // pause/play button
+
+// Your pause holds until you press play, switch the music source or turn the radio back on:
+// those mean you want to hear Custom again (it stayed silent before).
+void resume_after_pause(const char* why)
+{
+    if (!g_user_paused) return;
+    g_user_paused = false;
+    logf("custom-radio: playing (%s)", why);
+}
 bool g_game_paused = false;            // pause menu (game timer stopped)
 int32_t g_last_game_timer = 0;
 double g_timer_still = 0.0;            // real seconds the game timer has not moved
@@ -1082,6 +1091,7 @@ void VISE_CALL on_tick(void*, double dt)
     }
     if ((k_next || k_prev) && !g_multi && (g_custom_live || g_custom_here) && g_engine.station_count() > 1) {
         if (k_next) g_engine.next_station(); else g_engine.prev_station();
+        resume_after_pause("switched source");
         announce();
         g_saved_station = g_engine.station_index();
         g_saved_source = narrow(g_engine.station_name(g_saved_station));
@@ -1243,6 +1253,7 @@ void VISE_CALL on_tick(void*, double dt)
             const bool on = inv.call<bool>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, veh);
             if ((int)on != g_radio_on_last) {
                 logf("custom-radio: car radio %s", on ? "on" : "off");
+                if (on && g_radio_on_last == 0) resume_after_pause("car radio on");
                 g_radio_on_last = on;
             }
             const bool radio_off = !on;
@@ -1538,6 +1549,7 @@ void VISE_CALL on_tick(void*, double dt)
         if (((wheel_open && g_custom_live) || speaker) && !g_multi && g_engine.station_count() > 1 && pad_combo(g_cfg.pad_wheel_source) &&
             (g_pad_now & shoulders) == 0) {
             g_engine.next_station();
+            resume_after_pause("switched source");
             announce();
             g_saved_station = g_engine.station_index();
         g_saved_source = narrow(g_engine.station_name(g_saved_station));
@@ -1633,6 +1645,7 @@ void VISE_CALL on_tick(void*, double dt)
         if (wi >= 0 && want != g_play_hash) {
             g_play_hash = want;
             g_engine.select_station(g_wstations[wi].engine);
+            resume_after_pause("switched station");   // like switching source with one Custom station
             fm::song_hook_set_station(want);
             g_song_seq = ~0u;   // refresh the wheel's song text for the new station
             // Its last song at once (each station goes on with the song you left), until the player gives it.
@@ -1710,7 +1723,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 {
     const vise::Host api(host);
     if (const auto status = api.check(); status != VISE_OK) return status;
-    if (const auto status = vise::fill_info(info, "gta6-custom-radio", "1.3.3", "based on GTA6-FM by mastersword64"); status != VISE_OK)
+    if (const auto status = vise::fill_info(info, "gta6-custom-radio", "1.3.4", "based on GTA6-FM by mastersword64"); status != VISE_OK)
         return status;
     g_host = api;
 
