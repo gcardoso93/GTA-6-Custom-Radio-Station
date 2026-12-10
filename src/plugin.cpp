@@ -147,6 +147,7 @@ struct Config {
     float radio_volume = 0.8f;                        // level right next to a radio object
     bool spatial_sound = true;                        // heard from outside: left/right, point source, muffling
     bool game_sound = true;                           // Custom through the game's own sound engine (game_audio.cpp)
+    bool hold_song = true;                            // experiment: keep our stations' hidden song from ending
     float car_muffle = 0.5f;                          // 0-1, how muffled the car sounds from outside
     bool yt_auto_download = true, yt_auto_update = true;
     int  yt_cache_mb = 2048;
@@ -553,6 +554,7 @@ Config load_config(const std::wstring& path)
         else if (k == "OUTSIDE_RANGE") c.outside_range = (float)atof(v.c_str());
         else if (k == "OUTSIDE_VOLUME") c.outside_volume = (float)atof(v.c_str());
         else if (k == "GAME_SOUND") c.game_sound = atoi(v.c_str()) != 0;
+        else if (k == "HOLD_SONG") c.hold_song = atoi(v.c_str()) != 0;
         else if (k == "PLAY_FROM_RADIOS") c.play_from_radios = atoi(v.c_str()) != 0;
         else if (k == "RADIO_RANGE") c.radio_range = (float)atof(v.c_str());
         else if (k == "RADIO_VOLUME") c.radio_volume = (float)atof(v.c_str());
@@ -767,6 +769,7 @@ double g_scrub_timer = 0.0;
 bool g_custom_live = false;            // in a vehicle, radio on, Custom tuned (last tick)
 bool g_game_sound = false;             // Custom goes through the game's own sound engine
 double g_music_only_timer = 0.0;       // seconds until Custom is set to songs only again
+double g_hold_wait[1 + 16] = {};       // per station of ours: seconds before its song may be moved back again
 int g_game_sound_tries = 0;            // game-sound hookup retries left
 double g_game_sound_retry = 1.0;
 std::wstring g_dir;                    // the plugin's data folder
@@ -1624,6 +1627,28 @@ void VISE_CALL on_tick(void*, double dt)
                 inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, g_wstations[i].hash, true);
             static bool s_logged = false;
             if (!s_logged) { s_logged = true; logf("game-sound: Custom set to songs only (no ads or talk segments)"); }
+        }
+        // Experiment (hold_song): the game moves on to its next hidden song every few minutes, loading its start
+        // about 5 s early, and that start is heard as a short pause (and the next song's own volume). A few
+        // seconds before then, move the hidden song back to its middle so it never ends.
+        if (g_cfg.hold_song) {
+            static int s_hold_logs = 60;
+            auto hold = [&](size_t slot, uint32_t st) {
+                if (slot >= std::size(g_hold_wait)) return;
+                if (g_hold_wait[slot] > 0.0) { g_hold_wait[slot] -= dt; return; }
+                const float len = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, st);
+                const float left = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, st);
+                if (len < 60.f || left <= 0.f || left > 12.f) return;
+                const float to = std::min(45.f, len * 0.3f);
+                const int32_t ok = inv.call<int32_t>(N::AUDIO::_SKIP_RADIO_CURRENT_TRACK_TO_TIME, st, to);
+                g_hold_wait[slot] = 5.0;
+                if (s_hold_logs-- > 0)
+                    logf("hold: station %08X's hidden song (%.1f s) had %.1f s left; moved back to %.0f s (%s, now %.1f s left)",
+                         st, len, left, to, ok ? "ok" : "refused",
+                         inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, st));
+            };
+            hold(0, fm::kCustomHash);
+            for (size_t i = 1; g_multi && i < g_wstations.size(); ++i) hold(i, g_wstations[i].hash);
         }
     }
     const bool heard = g_game_sound && (fm::game_audio_custom_heard(1500) || (g_custom_speaker_near && !in_vehicle));
