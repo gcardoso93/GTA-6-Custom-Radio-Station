@@ -290,6 +290,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                     s.custom = false;   // decided now, like any new stream
                     s.provisional = false;
                     const bool yes = m == 1 || m == 2;
+                    if (!yes) g_end = {true, now_ms, s.cursor};   // not the next song: the next stream can still take over
                     if (g_log && s_change_logs.fetch_sub(1) > 0)
                         g_log(yes ? "game-sound: the game moved to its next song (%s); your music carried on (recognized after %u packets, %llu ms)"
                                   : "game-sound: a new stream after Custom's song isn't Custom's (%s); given back after %u packets, %llu ms",
@@ -323,6 +324,20 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                           kCatalog[item - 1].title, kCatalog[item - 1].seconds);
                 // Recognized as Custom's without being carried over: still go on from where Custom's last
                 // stream stopped, if that was just now, instead of a fresh place in your music.
+                // The game started another sound first and that one got the carry-over: this is the real next
+                // song, so it takes the other one's place in your music, and the other is given back.
+                if (custom && !was && !s.cursor_set) {
+                    for (auto& kv : g_streams)
+                        if (&kv.second != &s && kv.second.provisional) {
+                            s.cursor = kv.second.cursor;
+                            s.cursor_set = true;
+                            kv.second.custom = kv.second.provisional = false;
+                            if (g_log && s_change_logs.fetch_sub(1) > 0)
+                                g_log("game-sound: the game moved to its next song (%s) on another stream; your music "
+                                      "carried on (recognized after %u packets)", kCatalog[item - 1].title, s.packets);
+                            break;
+                        }
+                }
                 if (custom && !was && !s.cursor_set && g_end.valid && now_ms - g_end.ms < kEndWindowMs) {
                     s.cursor = g_end.cursor;
                     s.cursor_set = true;
@@ -369,6 +384,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 const unsigned long long now = GetTickCount64();
                 if (s.provisional) {   // the DJ's line, not the next song
                     s.custom = s.provisional = false;
+                    g_end = {true, now, s.cursor};
                     if (g_log && s_change_logs.fetch_sub(1) > 0)
                         g_log("game-sound: a new stream after Custom's song is the DJ's; given back after %u packets", s.packets);
                 }
@@ -396,6 +412,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
     ++s.packets;
     if (s.provisional && s.last_ms - s.prov_ms >= kProvisionalMs) {
         s.custom = s.provisional = false;
+        g_end = {true, s.last_ms, s.cursor};   // not the next song: the next stream can still take over
         if (g_log && s_change_logs.fetch_sub(1) > 0)
             g_log("game-sound: a new stream after Custom's song wasn't recognized in %llu ms; given back (%u packets)",
                   kProvisionalMs, s.packets);
