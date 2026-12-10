@@ -19,7 +19,6 @@
 //   radio.log     this plugin's log (also mirrored into vise.log)
 
 #include "custom_logo.hpp"
-#include "perf.hpp"
 #include "radio_engine.hpp"
 #include "wheel_probe.hpp"
 #include "wheel_inject.hpp"
@@ -1012,46 +1011,8 @@ void announce()
 
 int g_game_w = 0, g_game_h = 0;   // the game's output size (0 = unknown)
 
-// Performance test build only: every 30 s, the game's frame times and the plugin's own cost.
-struct PerfTick {
-    double t0 = perf::qpc_us();
-    ~PerfTick()
-    {
-        static double last_start = 0, window_start = 0;
-        static std::vector<float> frames, costs;
-        static unsigned long long calls0 = 0, tenths0 = 0;
-        const double end = perf::qpc_us();
-        if (last_start > 0) frames.push_back((float)((t0 - last_start) / 1000.0));
-        last_start = t0;
-        costs.push_back((float)(end - t0));
-        if (window_start == 0) window_start = t0;
-        if (end - window_start < 30e6 || frames.size() < 10) return;
-        const double secs = (end - window_start) / 1e6;
-        window_start = end;
-        auto pct = [](std::vector<float> v, double q) {
-            std::sort(v.begin(), v.end());
-            return (double)v[(size_t)((v.size() - 1) * q)];
-        };
-        double fsum = 0, csum = 0, fmax = 0, cmax = 0;
-        for (float f : frames) { fsum += f; fmax = std::max(fmax, (double)f); }
-        for (float c : costs) { csum += c; cmax = std::max(cmax, (double)c); }
-        const unsigned long long calls = perf::g_hook_calls.load(), tenths = perf::g_hook_tenths.load();
-        const unsigned long long dc = calls - calls0, dt10 = tenths - tenths0;
-        calls0 = calls; tenths0 = tenths;
-        const double hmax = perf::g_hook_max_tenths.exchange(0) / 10.0;
-        logf("perf: %.0f fps (frame avg %.1f ms, worst 1%% %.1f ms, max %.1f ms) | plugin per frame avg %.0f us, "
-             "worst 1%% %.0f us, max %.0f us (%.2f%% of the frame) | audio hook %.0f calls/s, avg %.1f us, max %.0f us | %s",
-             frames.size() / (fsum / 1000.0), fsum / frames.size(), pct(frames, 0.99), fmax, csum / costs.size(),
-             pct(costs, 0.99), cmax, 100.0 * (csum / costs.size()) / (1000.0 * fsum / frames.size()), dc / secs,
-             dc ? dt10 / 10.0 / dc : 0.0, hmax, narrow(g_engine.station_name(g_engine.station_index())).c_str());
-        frames.clear();
-        costs.clear();
-    }
-};
-
 void VISE_CALL on_tick(void*, double dt)
 {
-    PerfTick perf_tick;
     flush_log_to_host();
     if (!g_engine_started) return;
     g_engine.heartbeat();
