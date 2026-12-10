@@ -160,6 +160,10 @@ std::unordered_map<uint64_t, Stream> g_streams;   // key: connection handle ^ st
 // the new stream picks up your music right there, before it's recognized, so the music doesn't stutter.
 struct StreamEnd { bool valid = false; unsigned long long ms = 0; uint64_t cursor = 0; };
 StreamEnd g_end;
+// Diagnostics: when Custom's last stream stopped, and why (a song change that wasn't carried over).
+unsigned long long g_custom_stop_ms = 0;
+uint32_t g_custom_stop_item = 0;
+const char* g_custom_stop_how = "";
 constexpr unsigned long long kEndWindowMs = 1000;   // a new stream this soon after is taken as the next song
 // Not recognized as Custom's song by then: it isn't. The next song is usually recognized within 1-7 packets
 // (30 ms), sometimes only after about 25 (300 ms); a stream of another station (switching stations right
@@ -237,9 +241,14 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
 
     std::lock_guard<std::mutex> lk(g_st_mu);
     Stream& s = g_streams[stream_key(h, stream)];
-    static std::atomic<int> s_change_logs{40};
+    static std::atomic<int> s_change_logs{100};
     if (kind != kProcess) {
-        if (s.custom && !s.provisional && s.cursor_set) g_end = {true, GetTickCount64(), s.cursor};
+        if (s.custom && !s.provisional && s.cursor_set) {
+            g_end = {true, GetTickCount64(), s.cursor};
+            g_custom_stop_ms = g_end.ms;
+            g_custom_stop_item = s.item;
+            g_custom_stop_how = kind == kDeactivate ? "the game stopped it" : "the game restarted it";
+        }
         s = Stream{};
         return hr;
     }
@@ -256,12 +265,17 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                     now_ms - kv.second.last_ms >= 150 && now_ms - kv.second.last_ms < kEndWindowMs) {
                     g_end = {true, kv.second.last_ms, kv.second.cursor};
                     kv.second.handed_over = true;
+                    g_custom_stop_ms = kv.second.last_ms;
+                    g_custom_stop_item = kv.second.item;
+                    g_custom_stop_how = "it stopped getting sound";
                     break;
                 }
         }
         if (g_end.valid && now_ms - g_end.ms < kEndWindowMs && g_custom_playing.load()) {
             s.custom = s.provisional = true;
             s.prov_ms = now_ms;
+            if (g_log && s_change_logs.fetch_sub(1) > 0)
+                g_log("game-sound: a new stream takes Custom's place (Custom's last stream ended %llu ms ago)", now_ms - g_end.ms);
             s.cursor = g_end.cursor;
             s.cursor_set = true;
             g_end.valid = false;
@@ -362,6 +376,13 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                     if (last && now_ms - last < 2000 && s_change_logs.fetch_sub(1) > 0)
                         g_log("game-sound: not carried over: %s recognized after %u packets (%llu ms); Custom's last stream "
                               "played %llu ms ago", kCatalog[item - 1].title, s.packets, now_ms - s.start_ms, now_ms - last);
+                    else if (!(last && now_ms - last < 2000) && g_custom_stop_ms && now_ms - g_custom_stop_ms < 15000 &&
+                             s_change_logs.fetch_sub(1) > 0)
+                        g_log("game-sound: not carried over: %s recognized after %u packets (%llu ms); Custom's last song "
+                              "(%s) ended %llu ms before this stream began (%s)", kCatalog[item - 1].title, s.packets,
+                              now_ms - s.start_ms,
+                              g_custom_stop_item ? kCatalog[g_custom_stop_item - 1].title : "?",
+                              s.start_ms > g_custom_stop_ms ? s.start_ms - g_custom_stop_ms : 0ull, g_custom_stop_how);
                 }
                 s.custom = custom;
                 s.item = item;
