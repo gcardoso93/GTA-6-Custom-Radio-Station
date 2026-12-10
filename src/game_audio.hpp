@@ -3,7 +3,10 @@
 // With the copied station's songs kept (silence_clone=0), the game plays real songs on Custom: in the
 // car, from portable speakers, anywhere. The game decodes every song through the Xbox audio chip's
 // interface (xapu.dll, emulated by the runner): XApuEnqueueCommand(PROCESS) turns one Opus packet into
-// 20 ms of PCM in the game's buffer, synchronously. This module wraps that import. A stream whose packets
+// 20 ms of PCM in the game's buffer, and XApuDequeueResult hands the finished result back. Some runners
+// (vodka, LARP_AUDIO_ASYNC) decode on their own threads after the enqueue returns, so this module
+// fingerprints each packet at enqueue time and changes the decoded sound only when the game dequeues it,
+// which works whether the runner decodes synchronously or not. A stream whose packets
 // belong to the song Custom is playing right now (found by packet fingerprints, research index
 // custom-index.lsix, and the song's length, which the game reports per station) gets your music written
 // over the decoded sound, before the game places it in the world. Distance, direction, walls, rooms and the

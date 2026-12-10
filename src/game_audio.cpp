@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <algorithm>
@@ -23,6 +24,10 @@ namespace {
 
 // GTA VI 1.0.2.1: where xapu.dll!XApuEnqueueCommand's address is kept in the game's import table.
 constexpr uintptr_t kEnqueueIatRva = 0x6794158;
+// ... and xapu.dll!XApuDequeueResult's. The decoded sound is changed when the game collects it here: a
+// runner may decode on its own threads after XApuEnqueueCommand returns (vodka's LARP_AUDIO_ASYNC), and
+// then only a result the game dequeues is sure to hold the decoded packet.
+constexpr uintptr_t kDequeueIatRva = 0x6794148;
 constexpr uint32_t kActivate = 1, kDeactivate = 2, kProcess = 3;
 constexpr unsigned kRate = 48000;                  // the game's decode rate
 constexpr size_t kRing = kRate * 4;                // 4 s of your music, stereo
@@ -32,10 +37,13 @@ constexpr float kSameLength = 0.2f;                // seconds
 constexpr uint8_t kCustomSource = 1;               // Custom's songs come from radio_back_country
 
 using EnqueueFn = HRESULT (*)(void* handle, const uint8_t* command, uint32_t* total);
+using DequeueFn = HRESULT (*)(void* handle, uint8_t* result);
 
 LogFn g_log = nullptr;
 void** g_slot = nullptr;
 std::atomic<EnqueueFn> g_next{nullptr};
+void** g_dq_slot = nullptr;
+std::atomic<DequeueFn> g_dq_next{nullptr};
 std::atomic<bool> g_on{false};
 
 // ---- fingerprints: crc32(previous packet) << 32 | crc32(packet) -> catalog item (1-based) ----
@@ -222,26 +230,66 @@ void fill(Stream& s, float* out, uint32_t frames, uint32_t ch, bool quiet)
     seh_copy(out, tmp.data(), tmp.size() * sizeof(float));
 }
 
+// A PROCESS command whose decoded sound is changed when the game dequeues its result (PR #12).
+struct Pending {
+    uint64_t key = 0;        // stream_key(handle, stream)
+    uint32_t stream = 0, sequence = 0;
+    bool custom = false, dj = false, quiet = false;
+    uintptr_t out = 0;
+    uint32_t frames = 0, out_len = 0;
+};
+std::unordered_map<void*, std::deque<Pending>> g_pending;   // by connection handle, in enqueue order
+constexpr size_t kMaxPending = 1024;                        // per connection; older ones are dropped
+std::atomic<long long> g_unmatched{0};
+
+// Changes one decoded packet: silence for the DJ, your music for Custom's song. Called with g_st_mu held.
+void apply(const Pending& p)
+{
+    if (!p.out || !p.frames) return;
+    Stream& s = g_streams[p.key];
+    if (p.dj) {
+        const uint32_t ch = s.ch ? s.ch : 1;
+        seh_zero(reinterpret_cast<void*>(p.out), (std::min)(p.out_len, p.frames * 4u * ch));
+    }
+    if (p.custom) {
+        ++s.replaced;
+        const uint32_t ch = p.out_len / (4 * p.frames) >= 2 ? 2 : 1;
+        const uint32_t n = (std::min)(p.frames, p.out_len / (4 * ch));
+        fill(s, reinterpret_cast<float*>(p.out), n, ch, p.quiet);
+        g_last_heard = GetTickCount64();
+        ++g_replaced;
+    }
+}
+
 HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
 {
     const EnqueueFn next = g_next.load();
     uint8_t c[64];
-    const bool ok = g_on.load() && cmd && seh_copy(c, cmd, sizeof c);
-    const HRESULT hr = next(h, cmd, total);   // the game's packet is decoded here, synchronously
-    if (!ok) return hr;
-    uint32_t kind, stream;
+    if (!g_on.load() || !cmd || !seh_copy(c, cmd, sizeof c)) return next(h, cmd, total);
+    uint32_t kind, stream, sequence;
     memcpy(&kind, c, 4);
     memcpy(&stream, c + 4, 4);
-    if (kind != kActivate && kind != kDeactivate && kind != kProcess) return hr;
+    memcpy(&sequence, c + 8, 4);
+    if (kind != kActivate && kind != kDeactivate && kind != kProcess) return next(h, cmd, total);
 
-    std::lock_guard<std::mutex> lk(g_st_mu);
-    Stream& s = g_streams[stream_key(h, stream)];
+    const uint64_t key = stream_key(h, stream);
     static std::atomic<int> s_change_logs{40};
     if (kind != kProcess) {
+        const HRESULT hr = next(h, cmd, total);
+        std::lock_guard<std::mutex> lk(g_st_mu);
+        Stream& s = g_streams[key];
         if (s.custom && !s.provisional && s.cursor_set) g_end = {true, GetTickCount64(), s.cursor};
         s = Stream{};
         return hr;
     }
+
+    // Decide before the packet is queued: a runner that decodes on its own threads may hand the result
+    // to the game (on another thread) before XApuEnqueueCommand even returns.
+    bool queued = false;
+    uintptr_t queued_out = 0;
+    {
+    std::lock_guard<std::mutex> lk(g_st_mu);
+    Stream& s = g_streams[key];
     const unsigned long long now_ms = GetTickCount64();
     if (s.packets == 0) s.start_ms = now_ms;
     // A new stream around when Custom's ended: the game's next song. Play your music on it at once, from
@@ -418,15 +466,56 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                   kProvisionalMs, s.packets);
     }
     if (frames) s.ch = out_len / (4 * frames) >= 2 ? 2 : 1;
-    if (s.dj && SUCCEEDED(hr) && out_ptr && frames) seh_zero(reinterpret_cast<void*>(out_ptr), (std::min)(out_len, frames * 4u * (s.ch ? s.ch : 1)));
-    if (s.custom && SUCCEEDED(hr) && out_ptr && frames) {
-        ++s.replaced;
-        const uint32_t ch = out_len / (4 * frames) >= 2 ? 2 : 1;
-        const uint32_t n = (std::min)(frames, out_len / (4 * ch));
-        fill(s, reinterpret_cast<float*>(out_ptr), n, ch, resumed);
-        g_last_heard = GetTickCount64();
-        ++g_replaced;
+    if ((s.custom || s.dj) && out_ptr && frames) {
+        auto& q = g_pending[h];
+        if (q.size() >= kMaxPending) q.pop_front();
+        q.push_back(Pending{key, stream, sequence, s.custom, s.dj, resumed, out_ptr, frames, out_len});
+        queued = true;
+        queued_out = out_ptr;
     }
+    }
+    const HRESULT hr = next(h, cmd, total);
+    if (FAILED(hr) && queued) {
+        // Not queued after all (queue full, bad stream): its sound never comes.
+        std::lock_guard<std::mutex> lk(g_st_mu);
+        auto& q = g_pending[h];
+        for (auto it = q.end(); it != q.begin();) {
+            --it;
+            if (it->key == key && it->sequence == sequence && it->out == queued_out) { q.erase(it); break; }
+        }
+    }
+    return hr;
+}
+
+// XApuDequeueResult: the game collects one finished command. Its result starts with the command's id
+// { kind, stream, sequence, options, context }; the decoded sound is in the game's buffer by now.
+HRESULT hooked_dequeue(void* h, uint8_t* result)
+{
+    const DequeueFn next = g_dq_next.load();
+    const HRESULT hr = next(h, result);
+    if (hr != S_OK || !result || !g_on.load()) return hr;
+    uint8_t id[12];
+    if (!seh_copy(id, result, sizeof id)) return hr;
+    uint32_t kind, stream, sequence;
+    memcpy(&kind, id, 4);
+    memcpy(&stream, id + 4, 4);
+    memcpy(&sequence, id + 8, 4);
+    if (kind != kProcess) return hr;
+
+    std::lock_guard<std::mutex> lk(g_st_mu);
+    auto pit = g_pending.find(h);
+    if (pit == g_pending.end() || pit->second.empty()) return hr;
+    auto& q = pit->second;
+    // Results come in the order commands were queued; match the stream and its command's number.
+    auto found = q.end();
+    for (auto it = q.begin(); it != q.end(); ++it)
+        if (it->stream == stream && it->sequence == sequence) { found = it; break; }
+    if (found == q.end()) {
+        ++g_unmatched;
+        return hr;
+    }
+    apply(*found);
+    q.erase(found);
     return hr;
 }
 
@@ -476,6 +565,17 @@ bool game_audio_install(LogFn log, const std::wstring& index_path)
         return false;
     }
     g_slot = slot;
+    auto** dq_slot = reinterpret_cast<void**>(base + kDequeueIatRva);
+    if (readable(dq_slot, sizeof(void*), false) && readable(*dq_slot, 1, true)) {
+        g_dq_next = reinterpret_cast<DequeueFn>(*dq_slot);
+        if (patch(dq_slot, reinterpret_cast<void*>(&hooked_dequeue), &old)) g_dq_slot = dq_slot;
+    }
+    if (!g_dq_slot) {
+        log("game-sound: cannot wrap the decoder's result import; Custom is not heard through the game");
+        patch(g_slot, reinterpret_cast<void*>(g_next.load()), &old);
+        g_slot = nullptr;
+        return false;
+    }
     g_on = true;
     log("game-sound: on (%zu fingerprints, %zu songs); Custom is heard through the game's own sound", g_index.size(), kItems);
     {
@@ -497,6 +597,11 @@ void game_audio_uninstall()
         void* old = nullptr;
         patch(g_slot, reinterpret_cast<void*>(g_next.load()), &old);
         g_slot = nullptr;
+    }
+    if (g_dq_slot) {
+        void* old = nullptr;
+        patch(g_dq_slot, reinterpret_cast<void*>(g_dq_next.load()), &old);
+        g_dq_slot = nullptr;
     }
 }
 
