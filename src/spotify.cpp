@@ -76,6 +76,9 @@ bool is_app(int target, const std::wstring& aumid) { return target == 1 ? is_spo
 bool is_browser(const std::wstring& aumid)
 {
     const std::wstring a = lower(aumid);
+    // Apps that show web pages inside themselves (OBS, Discord, Teams, ...) use Edge's web view
+    // (msedgewebview2.exe): those aren't a browser with the web player open.
+    if (a.find(L"webview") != std::wstring::npos) return false;
     for (const wchar_t* b : {L"chrome", L"msedge", L"firefox", L"opera", L"brave", L"vivaldi", L"308046b0af4a39cb"})
         if (a.find(b) != std::wstring::npos) return true;
     return false;
@@ -361,19 +364,31 @@ void run()
     bool unmute_next = false;     // unmute it with the next volume change
     ULONGLONG next_poll = 0;
     AppleApp apple;
+    std::vector<std::wstring> restore_names;   // a player that just stopped being the source
+    ULONGLONG restore_at = 0;                  // when to give its mixer volume back (0 = nothing pending)
     double seek_pos = 0;                 // Apple Music: where the last scrub sent it
     ULONGLONG seek_tick = 0, seek_hold_until = 0;
 
     while (!g_quit) {
         Sleep(50);
         apple_uia_tick();
+        if (restore_at && GetTickCount64() >= restore_at) {
+            // The player left as the source a moment ago: its own volume back (unless it's the source again).
+            restore_at = 0;
+            const bool again = cur && mixer_names(std::wstring{cur.SourceAppUserModelId()}) == restore_names;
+            if (!again) try { set_mixer_volume(restore_names, 1.0f); } catch (...) {}
+            restore_names.clear();
+        }
         const int target = g_target.load();
         // Leaving a player (other source, other app, or none): pause it and give it its volume back.
         if (target != cur_target) {
             if (cur) {
+                // Pause it, and give its mixer volume back only once it has gone quiet: pausing takes a moment,
+                // and full volume before then was heard as a short burst when switching sources.
                 try {
                     cur.TryPauseAsync().get();
-                    set_mixer_volume(mixer_names(std::wstring{cur.SourceAppUserModelId()}), 1.0f);
+                    restore_names = mixer_names(std::wstring{cur.SourceAppUserModelId()});
+                    restore_at = GetTickCount64() + 1200;
                 } catch (...) {}
             }
             apple_leave(apple);
@@ -451,6 +466,14 @@ void run()
 
         try {
             if (active) {
+                // Volume first (Custom's volume and the distance fade when you're out of the car), so a player
+                // that is about to start never plays a moment at its old (full) mixer volume.
+                const float v = g_volume.load();
+                if (std::fabs(v - applied_vol) > 0.004f || unmute_next) {
+                    applied_vol = v;
+                    set_mixer_volume(names, v, unmute_next);
+                    unmute_next = false;
+                }
                 // Commands from the game (next, previous, shuffle).
                 std::deque<LONG> cmds;
                 {
@@ -512,13 +535,6 @@ void run()
                             L("media: this player doesn't allow scrubbing");
                     }
                 }
-                // Volume (Custom's volume and the distance fade when you're out of the car).
-                const float v = g_volume.load();
-                if (std::fabs(v - applied_vol) > 0.004f || unmute_next) {
-                    applied_vol = v;
-                    set_mixer_volume(names, v, unmute_next);
-                    unmute_next = false;
-                }
             }
 
             // Song info and progress for the wheel (a few times a second).
@@ -565,8 +581,10 @@ void run()
     apple_leave(apple);
     LockSetForegroundWindow(LSFW_UNLOCK);
     try {
+        if (restore_at) set_mixer_volume(restore_names, 1.0f);
         if (cur) {
             cur.TryPauseAsync().get();
+            Sleep(400);   // let it go quiet before its full volume comes back
             set_mixer_volume(mixer_names(std::wstring{cur.SourceAppUserModelId()}), 1.0f);
         }
     } catch (...) {}

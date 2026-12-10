@@ -27,10 +27,13 @@ struct OverlayState {
     // Controls box (bottom left) while the radio wheel is open: title and (action, buttons) rows.
     bool wheel_open = false;
     bool xbox_names = false;      // button labels: Xbox (LT/RT) instead of PlayStation (L2/R2)
+    int game_w = 0, game_h = 0;   // the game's output size (VISE's overlay draws in it); 0 = use the window
     std::string controls_title;
     std::vector<std::pair<std::string, std::string>> controls;
 };
 
+// The game's main window (null if not found).
+void* overlay_game_window();
 void overlay_start(LogFn log);
 void overlay_stop();
 void overlay_update(const OverlayState& s);

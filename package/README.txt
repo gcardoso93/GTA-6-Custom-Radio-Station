@@ -344,6 +344,10 @@ General
       In wheel mode, 1 uses the game's sound engine and needs custom-index.lsix.
       0 uses the mod's own player, including the outside-car and spatial settings.
 
+  music_boost   (default: 6)
+      Extra loudness in dB for Custom through the game's sound (game_sound=1). A limiter
+      keeps loud songs from distorting. 0 = none.
+
   play_from_radios, radio_range, radio_volume   (defaults: 1, 15, 0.8)
       With game_sound=0, play from world radios tuned to Custom. Range is in metres and
       radio_volume is the level next to the radio (0-1).
@@ -385,16 +389,16 @@ Radio wheel
   song_bar   (default: 1)
       1 = show the progress bar under the song info while the wheel is open.
 
-  bar_x, bar_y   (default: 0.4490, 0.2800)
+  bar_x, bar_y   (default: 0.4350, 0.2850)
       Where the progress bar starts, as a fraction of the game window (0.5 = middle).
 
-  speaker_bar_x, speaker_bar_y   (defaults: 0.4490, 0.2800)
+  speaker_bar_x, speaker_bar_y   (defaults: 0.4350, 0.2800)
       Optional progress bar position for a speaker menu, as fractions of the window.
 
-  bar_width, bar_height   (default: 0.0940, 0.0042)
+  bar_width, bar_height   (default: 0.1220, 0.0055)
       Size of the progress bar, as a fraction of the game window.
 
-  bar_text   (default: 0.0190)
+  bar_text   (default: 0.0250)
       Height of the times next to the bar, as a fraction of the window height.
 
   bar_color   (default: FF8C00)
