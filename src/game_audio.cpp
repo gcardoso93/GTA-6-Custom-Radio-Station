@@ -161,9 +161,10 @@ std::unordered_map<uint64_t, Stream> g_streams;   // key: connection handle ^ st
 struct StreamEnd { bool valid = false; unsigned long long ms = 0; uint64_t cursor = 0; };
 StreamEnd g_end;
 constexpr unsigned long long kEndWindowMs = 1000;   // a new stream this soon after is taken as the next song
-// Not recognized as Custom's song by then: it isn't. The next song is recognized within about 30 ms, so a
-// stream of another station (switching stations right then) only gets a moment of your music.
-constexpr unsigned long long kProvisionalMs = 250;
+// Not recognized as Custom's song by then: it isn't. The next song is usually recognized within 1-7 packets
+// (30 ms), sometimes only after about 25 (300 ms); a stream of another station (switching stations right
+// then) gets at most this much of your music.
+constexpr unsigned long long kProvisionalMs = 600;
 std::atomic<unsigned long long> g_last_heard{0};
 std::atomic<long long> g_replaced{0}, g_missed{0};
 
@@ -326,6 +327,14 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 // stream stopped, if that was just now, instead of a fresh place in your music.
                 // The game started another sound first and that one got the carry-over: this is the real next
                 // song, so it takes the other one's place in your music, and the other is given back.
+                // Given back too early (recognized late): it was the next song after all. It still has its place
+                // in your music; the carry-over it left for others is dropped.
+                if (custom && !was && s.prov_ms && s.cursor_set) {
+                    g_end.valid = false;
+                    if (g_log && s_change_logs.fetch_sub(1) > 0)
+                        g_log("game-sound: the game moved to its next song (%s), recognized late (%u packets, %llu ms); "
+                              "your music carried on", kCatalog[item - 1].title, s.packets, now_ms - s.prov_ms);
+                }
                 if (custom && !was && !s.cursor_set) {
                     for (auto& kv : g_streams)
                         if (&kv.second != &s && kv.second.provisional) {
