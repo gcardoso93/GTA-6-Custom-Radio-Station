@@ -781,6 +781,13 @@ vise::NativeHandle g_custom_veh{};     // the car Custom was playing in (kept af
 bool g_outside_last = false;
 int g_outside_kind = 0;                 // 0 = none, 1 = the car (from outside), 2 = a radio object
 double g_radio_scan = 0.0;              // seconds until the radio objects are checked again
+// The radio right at you (headphones, or a speaker you stand by): checked every frame, not only
+// 4 times a second with the others, so switching its station is followed at once.
+vise::NativeHandle g_near_radio{};
+bool g_speaker_is_near = false;          // g_speaker_hash came from g_near_radio
+// The last song shown on each station of yours: shown at once when you switch to it, until the
+// player has switched over and gives the song itself.
+std::vector<std::pair<uint32_t, std::pair<std::string, std::string>>> g_station_text;
 bool g_radio_found = false;             // a radio object near you plays Custom
 vise::Vec3 g_radio_pos{};
 float g_radio_dist = 0.0f;
@@ -1168,12 +1175,21 @@ void VISE_CALL on_tick(void*, double dt)
             if (g_cfg.song_lines) {
                 const std::string title = np.text.empty() ? std::string() : cut_text(np.title);
                 const std::string artist = np.text.empty() ? std::string() : cut_text(np.artist);
-                fm::text_hook_set_song(title, artist);
                 // Which station's song this is, so another station of yours doesn't show it meanwhile.
                 uint32_t text_hash = fm::kCustomHash;
                 for (size_t i = 0; g_multi && i < g_wstations.size(); ++i)
                     if (g_wstations[i].engine == np.station) { text_hash = g_wstations[i].hash; break; }
-                fm::song_hook_set_text_station(text_hash);
+                if (!np.text.empty()) {
+                    auto it = std::find_if(g_station_text.begin(), g_station_text.end(),
+                                           [&](const auto& e) { return e.first == text_hash; });
+                    if (it == g_station_text.end()) g_station_text.push_back({text_hash, {title, artist}});
+                    else it->second = {title, artist};
+                }
+                // The last station's song, while the plugin already switched: keep the new station's lines.
+                if (!g_multi || text_hash == g_play_hash) {
+                    fm::text_hook_set_song(title, artist);
+                    fm::song_hook_set_text_station(text_hash);
+                }
             }
         }
     }
@@ -1354,6 +1370,9 @@ void VISE_CALL on_tick(void*, double dt)
             float speaker_best = kSpeakerHearing;
             uint32_t speaker_hash = 0;
             static std::vector<std::pair<fm::RadioObject, long long>> s_seen;   // last state per object, for the log
+            vise::NativeHandle near_h{};
+            float near_d = 3.0f;   // headphones are at you; a speaker you stand right by counts too
+            float speaker_best_near = -1.0f;
             for (const fm::RadioObject& o : fm::radio_objects_list()) {
                 const vise::NativeHandle h{o.lo, o.hi};
                 long long key = 0;
@@ -1365,13 +1384,17 @@ void VISE_CALL on_tick(void*, double dt)
                     const bool on = inv.call<bool>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, h);
                     st = inv.call<uint32_t>(N::AUDIO::_GET_ENTITY_RADIO_STATION, h);
                     key = 1 | (on ? 2 : 0) | (ours(st) ? 4 : 0) | (long long)st << 8;
+                    if (g_game_sound && on) {
+                        const float dn = dist(me, inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, h, false));
+                        if (dn < near_d) { near_d = dn; near_h = h; }
+                    }
                     if (on && ours(st)) {
                         on_custom.push_back({o.lo, o.hi});
                         // Far-away speakers on Custom don't keep your music running.
                         if (g_game_sound) {
                             const float d = dist(me, inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, h, false));
                             if (d <= kSpeakerHearing) custom_in_range = true;
-                            if (d <= speaker_best) { speaker_best = d; speaker_hash = st; }
+                            if (d <= speaker_best) { speaker_best = d; speaker_hash = st; speaker_best_near = d; }
                         }
                     }
                     if (on && plugin_3d(st) && g_cfg.play_from_radios && !g_custom_live) {
@@ -1396,6 +1419,25 @@ void VISE_CALL on_tick(void*, double dt)
             g_custom_speaker_near = custom_in_range;
             g_speaker_hash = speaker_hash;
             g_speaker_dist = speaker_best;
+            g_near_radio = near_h;
+            g_speaker_is_near = near_h.valid() && speaker_hash && speaker_best_near >= 0.0f && speaker_best_near <= near_d;
+        } else if (g_game_sound && g_near_radio.valid()) {
+            // Between scans: the radio right at you, every frame.
+            if (!inv.call<bool>(N::ENTITY::DOES_ENTITY_EXIST, g_near_radio)) {
+                g_near_radio = {};
+            } else {
+                const bool on = inv.call<bool>(N::AUDIO::_GET_ENTITY_RADIO_IS_ON, g_near_radio);
+                const uint32_t st = on ? inv.call<uint32_t>(N::AUDIO::_GET_ENTITY_RADIO_STATION, g_near_radio) : 0;
+                if (on && ours(st)) {
+                    g_speaker_hash = st;
+                    g_speaker_dist = 0.0f;
+                    g_speaker_is_near = true;
+                    g_custom_speaker_near = true;
+                } else if (g_speaker_is_near) {
+                    g_speaker_hash = 0;   // switched to a game station or turned off
+                    g_speaker_is_near = false;
+                }
+            }
         }
         if (g_radio_found) {
             const float range = std::max(5.0f, g_cfg.radio_range);
@@ -1593,6 +1635,14 @@ void VISE_CALL on_tick(void*, double dt)
             g_engine.select_station(g_wstations[wi].engine);
             fm::song_hook_set_station(want);
             g_song_seq = ~0u;   // refresh the wheel's song text for the new station
+            // Its last song at once (each station goes on with the song you left), until the player gives it.
+            if (g_cfg.song_lines && g_text_state == 2 && fm::text_hook_ready())
+                for (const auto& e : g_station_text)
+                    if (e.first == want) {
+                        fm::text_hook_set_song(e.second.first, e.second.second);
+                        fm::song_hook_set_text_station(want);
+                        break;
+                    }
             logf("custom-radio: playing the %s station (%s)", g_wstations[wi].name.c_str(),
                  narrow(g_engine.station_name(g_wstations[wi].engine)).c_str());
         }
