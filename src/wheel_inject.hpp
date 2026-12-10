@@ -30,6 +30,8 @@ void wheel_keep_genre(LogFn log);
 void wheel_set_label(uint32_t label);
 bool wheel_custom_is_current();
 uintptr_t wheel_clone();
+// One of the extra stations of ours (separate stations), as a station object.
+bool wheel_is_extra(uintptr_t st);
 // Custom's RadioStationSettings copy (what the game resolves the Custom hash to), or null.
 void* wheel_custom_settings();
 

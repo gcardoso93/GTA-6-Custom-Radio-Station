@@ -97,8 +97,10 @@ uint64_t apply(uint64_t st, Again again, uint64_t who, uint64_t what)
     if (mode == Mode::genre) return st;
     const uint64_t custom = (uint64_t)wheel_clone();
     if (!custom) return st;
-    for (int i = 0; i < 8 && st == custom; ++i) st = again();
-    if (st == custom) st = 0;   // nothing but Custom came up: no station, like an empty pick
+    // Our other stations too: a world radio on one would play its hidden game song, not your music.
+    auto ours = [&](uint64_t s) { return s == custom || wheel_is_extra((uintptr_t)s); };
+    for (int i = 0; i < 8 && ours(st); ++i) st = again();
+    if (ours(st)) st = 0;   // nothing but our stations came up: no station, like an empty pick
     // Hand the game Custom only while it is really in the station list (it can drop out until re-added).
     if (mode == Mode::any && st && roll(mix64(who * 31 + mix64(what) + mix64(st))) && wheel_custom_on_wheel())
         st = custom;

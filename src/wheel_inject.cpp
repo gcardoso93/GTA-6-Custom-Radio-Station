@@ -425,6 +425,14 @@ void* wheel_custom_settings() { return g_built ? g_clone + AS_OFF : nullptr; }
 
 uintptr_t wheel_clone() { return g_built ? (uintptr_t)g_clone : 0; }
 
+bool wheel_is_extra(uintptr_t st)
+{
+    if (!st) return false;
+    for (int k = 0; k < kMaxExtraStations; ++k)
+        if (g_extra_built[k] && st == (uintptr_t)g_extra[k]) return true;
+    return false;
+}
+
 bool wheel_custom_on_wheel()
 {
     if (!g_obj || !g_built) return false;
