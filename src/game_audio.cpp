@@ -158,7 +158,9 @@ std::unordered_map<uint64_t, Stream> g_streams;   // key: connection handle ^ st
 struct StreamEnd { bool valid = false; unsigned long long ms = 0; uint64_t cursor = 0; };
 StreamEnd g_end;
 constexpr unsigned long long kEndWindowMs = 1000;   // a new stream this soon after is taken as the next song
-constexpr unsigned long long kProvisionalMs = 2000; // not recognized as Custom's song by then: it isn't
+// Not recognized as Custom's song by then: it isn't. The next song is recognized within about 30 ms, so a
+// stream of another station (switching stations right then) only gets a moment of your music.
+constexpr unsigned long long kProvisionalMs = 250;
 std::atomic<unsigned long long> g_last_heard{0};
 std::atomic<long long> g_replaced{0}, g_missed{0};
 

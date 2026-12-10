@@ -691,6 +691,7 @@ std::vector<WheelStation> g_wstations;
 bool g_multi = false;                  // more than one Custom station on the wheel (no source button)
 uint32_t g_play_hash = 0xF60CF1EAu;    // the Custom station whose music plays now (fm::kCustomHash)
 uint32_t g_outside_hash = 0;           // the station of the car heard from outside
+float g_outside_dist = 0.0f;            // how far that car is (game sound)
 
 int wheel_station_of(uint32_t h)
 {
@@ -706,6 +707,7 @@ bool g_game_sound_flag = false;        // mirrors g_game_sound (declared later)
 bool plugin_3d(uint32_t h) { return ours(h) && !g_game_sound_flag; }
 uint32_t g_radio_hash = 0;             // the station of the nearest speaker the plugin plays
 uint32_t g_speaker_hash = 0;           // game sound: the station of the nearest speaker of ours in earshot
+float g_speaker_dist = 0.0f;            // how far that speaker is (headphones: right at you)
 double g_restore_wait = 0.0;
 
 void save_state()
@@ -1295,7 +1297,8 @@ void VISE_CALL on_tick(void*, double dt)
                               const vise::Vec3 a = inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, ped, true);
                               const vise::Vec3 b = inv.call<vise::Vec3>(N::ENTITY::GET_ENTITY_COORDS, g_custom_veh, true);
                               const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-                              return dx * dx + dy * dy + dz * dz <= kSpeakerHearing * kSpeakerHearing;
+                              g_outside_dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                              return g_outside_dist <= kSpeakerHearing;
                           }();
         g_outside_hash = in_earshot && ours(st) ? st : 0;
         if (!exists) g_custom_veh = {};
@@ -1387,6 +1390,7 @@ void VISE_CALL on_tick(void*, double dt)
             fm::song_hook_set_radios(on_custom);
             g_custom_speaker_near = custom_in_range;
             g_speaker_hash = speaker_hash;
+            g_speaker_dist = speaker_best;
         }
         if (g_radio_found) {
             const float range = std::max(5.0f, g_cfg.radio_range);
@@ -1569,7 +1573,10 @@ void VISE_CALL on_tick(void*, double dt)
     if (g_multi) {
         uint32_t want = 0;
         if (tuned_ours) want = tuned_ours;
-        else if (g_outside_hash && (src_kind == 1 || (g_game_sound && !in_vehicle))) want = g_outside_hash;
+        // Out of the car with a speaker of ours closer than it (headphones are right at you): the speaker.
+        else if (g_outside_hash && (src_kind == 1 || (g_game_sound && !in_vehicle)) &&
+                 !(g_game_sound && g_custom_speaker_near && g_speaker_hash && g_speaker_dist < g_outside_dist))
+            want = g_outside_hash;
         else if (src_kind == 2 && g_radio_hash) want = g_radio_hash;
         else if (g_game_sound && g_custom_speaker_near && g_speaker_hash) want = g_speaker_hash;
         // Game sound heard around you is the station playing now (its song length is what's matched):
