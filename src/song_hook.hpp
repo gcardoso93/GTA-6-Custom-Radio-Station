@@ -12,10 +12,6 @@ namespace fm {
 bool song_hook_install(LogFn log);
 // The vehicle whose radio is playing Custom right now (the 16-byte entity handle), or 0, 0 for none.
 void song_hook_set_vehicle(uint64_t lo, uint64_t hi);
-// The Custom station (Custom or an extra one) whose songs the plugin plays now: it gets the song lines.
-void song_hook_set_station(uint32_t hash);
-// The station whose song the song text labels hold now (they're only shown on that station).
-void song_hook_set_text_station(uint32_t hash);
 // GetTickCount64() of the last time a speaker's menu got Custom's song line (0 = never).
 unsigned long long song_hook_last_radio_answer_ms();
 // The vehicle the player sits in (0, 0 = none): its lines follow the radio's current station directly.

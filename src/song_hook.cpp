@@ -51,8 +51,6 @@ uint32_t g_reported_answered = 0;
 constexpr int kMaxRadios = 8;
 std::atomic<uint64_t> g_radio_lo[kMaxRadios], g_radio_hi[kMaxRadios];
 std::atomic<int> g_radio_n{0};
-std::atomic<uint32_t> g_song_station{kCustomHash};   // the Custom station the plugin plays now
-std::atomic<uint32_t> g_text_station{kCustomHash};   // the station whose song the labels hold
 
 std::atomic<uint64_t> g_player_lo{0}, g_player_hi{0};   // the vehicle the player sits in
 
@@ -78,7 +76,7 @@ bool plays_custom(const uint64_t* entity, uint32_t game_line)
     const uint64_t lo = entity[0], hi = entity[1];
     const bool known = lo == g_veh_lo.load(std::memory_order_relaxed) && hi == g_veh_hi.load(std::memory_order_relaxed);
     (void)game_line;
-    if (g_station_of) return station_of(entity) == g_song_station.load(std::memory_order_relaxed);
+    if (g_station_of) return station_of(entity) == kCustomHash;
     if (known) return true;
     const int n = g_radio_n.load(std::memory_order_acquire);
     for (int i = 0; i < n && i < kMaxRadios; ++i)
@@ -102,16 +100,6 @@ uint32_t answer(int which, const uint64_t* entity)
     // Custom may have a game song underneath (game sound keeps the copied station's songs): its name is
     // never shown; whatever plays Custom (car, speaker) gets Custom's own lines.
     const bool player = lo == g_player_lo.load(std::memory_order_relaxed) && hi == g_player_hi.load(std::memory_order_relaxed);
-    // One of your stations that the plugin hasn't switched to yet (just after you change station): the game
-    // song underneath must not show, so the lines stay empty for that moment.
-    if ((lo | hi) && g_station_of) {
-        const uint32_t st = station_of(entity);
-        bool ours = st == kCustomHash;
-        for (int k = 0; k < kMaxExtraStations && !ours; ++k) ours = st == kExtraStationHash[k];
-        if (ours && st != g_song_station.load(std::memory_order_relaxed)) return 0;
-        // The plugin switched to it, but the song text is still the last station's: empty until it's there.
-        if (ours && st != g_text_station.load(std::memory_order_relaxed)) return 0;
-    }
     if (!(lo | hi) || !plays_custom(entity, r)) {
         return r;
     }
@@ -224,9 +212,6 @@ void song_hook_set_player_vehicle(uint64_t lo, uint64_t hi)
     g_player_hi.store(hi, std::memory_order_relaxed);
     g_player_lo.store(lo, std::memory_order_relaxed);
 }
-
-void song_hook_set_station(uint32_t hash) { g_song_station.store(hash ? hash : kCustomHash, std::memory_order_relaxed); }
-void song_hook_set_text_station(uint32_t hash) { g_text_station.store(hash ? hash : kCustomHash, std::memory_order_relaxed); }
 
 void song_hook_set_vehicle(uint64_t lo, uint64_t hi)
 {
