@@ -4,9 +4,10 @@ GTA6 CUSTOM RADIO
 
 Your own radio station on GTA VI's radio wheel (PC, game version 1.0.2.1, VISE).
 
-GTA6 Custom Radio adds a Custom station to the radio wheel. On it you can play your own music
-(MP3, FLAC, WAV, OGG), YouTube / YouTube Music playlists, or Spotify (desktop app or web player)
-while you drive. Custom has its own name on the wheel. By default it uses the game's own
+GTA6 Custom Radio adds a Custom station to the radio wheel that plays your own music (MP3, FLAC,
+WAV, OGG) while you drive: put your favourite songs in the music folder and pick Custom. Spotify
+(desktop app or web player) and YouTube / YouTube Music playlists get stations of their own next to
+it, and if you like, you can add more stations from folders of songs. Custom has its own name on the wheel. By default it uses the game's own
 sound engine, so it sounds like a car radio, and speakers in the world can play it too.
 
 CREDITS
@@ -39,9 +40,11 @@ INSTALL
    <runner folder>\plugins\gta6-custom-radio\custom-index.lsix
    <runner folder>\plugins\gta6-custom-radio\dj-index.lsix
    <runner folder>\plugins\gta6-custom-radio\music\
+   <runner folder>\plugins\gta6-custom-radio\stations\
 
 2. Put your music in plugins\gta6-custom-radio\music\. Sub-folders are fine.
 3. Start the game, get in a car, open the radio wheel and pick the new station.
+4. Optional: Spotify, YouTube playlists and more stations from folders; see "Your stations" below.
 
 Updating: replace gta6-custom-radio.asi and copy custom-index.lsix and dj-index.lsix
 to plugins\gta6-custom-radio\ next to radio.ini. Keep your settings, music and YouTube links.
@@ -58,6 +61,8 @@ HOW TO USE
 ----------
 
 - Pick Custom on the radio wheel in any car to hear your music. Pick another station to switch back.
+- Spotify and YouTube each get their own station next to Custom, and you can add more stations
+  from folders if you like; see "Your stations" below.
 - Custom pauses when you pause the game or switch away from the game window, and resumes where
   it left off.
 - Custom stays on while the car's radio does. If a normal exit turns the radio off, double-tap
@@ -65,8 +70,8 @@ HOW TO USE
 - Nearby speakers and other world radios tuned to Custom can play your music too.
 - Turning the car radio off silences Custom too, and its buttons stop working until the radio is
   on again.
-- After you load a save, the game usually puts your car back on Custom by itself. If it doesn't,
-  pick Custom on the wheel again.
+- After you load a save, the game usually puts your car back on Custom (or the station of yours you
+  had) by itself. If it doesn't, pick it on the wheel again.
 
 Controls (defaults)
 ~~~~~~~~~~~~~~~~~~~
@@ -79,8 +84,8 @@ Controls (defaults)
   Scrub forward / back                                      Hold D-pad Left,       (not set)
                                                             then RT / LT
   Volume up / down, with the radio wheel open               Y / B
-  Next music source, with the radio wheel open on Custom    X                      Page Down
-                                                                                   (Page Up =
+  Next music source, only with separate_stations=0          X                      Page Down
+  (otherwise each source is its own station)                                       (Page Up =
                                                                                    previous)
   Custom volume up / down                                   (not set)              ] / [
   Custom on / off without the wheel                         (not set)              F8
@@ -104,10 +109,41 @@ down, 5 at a time (hold to keep going). It works on every station:
 Volume uses Y / B because A on the radio wheel is the game's own "Turn Off" button. Both volumes
 go back to their starting values (volume and game_radio_volume) when the game restarts.
 
-Music sources: Custom can play from several sources: Local Music (your files), Spotify, and one
-source for each YouTube link. With the radio wheel open on Custom, press X to go to the next one;
-the source's name shows on screen for a moment. Custom remembers the source you used last, so
-picking Custom on the wheel (or starting the game) goes straight back to it.
+Your music
+~~~~~~~~~~
+
+Custom plays the music files in plugins\gta6-custom-radio\music\ (MP3, FLAC, WAV, OGG).
+Sub-folders are scanned too. Restart the game after adding music, because the folder is read at startup.
+
+Song names come from the files' own tags (ID3 in MP3, Vorbis comments in FLAC and OGG, INFO or ID3
+in WAV) and show as "Artist - Title". A file without tags shows its file name instead. The song
+playing on Custom is shown on the radio wheel under the station name, on the wheel's own title and
+artist lines like the game's stations (see song_lines), and written to radio.log.
+
+Your stations
+~~~~~~~~~~~~~
+
+Most people only need Custom and their music\ folder. Your other stations come right after Custom
+on the wheel; pick them like the game's stations.
+
+  Custom              your music\ folder; always there, can't be hidden
+  Spotify             the Spotify app or web player
+                      show: spotify=1 in radio.ini (default)   hide: spotify=0
+  YouTube             a playlist, album or video
+                      show: a line Name=link in youtube.txt    hide: # at the start of its line
+  Optional: a folder  the songs in it
+                      show: a folder of songs in stations\, e.g. stations\Metal\ (its name is
+                      the station's name)                      hide: delete the folder
+
+Restart the game after a change. There's room for 5 stations after Custom (folders A to Z, then
+Spotify, then YouTube); radio.log says which are left out. Each station goes on from where you left
+it, and plays in the car, outside and on speakers like Custom.
+
+Prefer one Custom station, as in 1.3.1? Set separate_stations=0 in radio.ini (1, the default,
+gives the separate stations above). With 0, only Custom is on the wheel, and you switch what it
+plays: open the radio wheel on Custom and press X (Square), or press Page Down / Page Up. Each press
+goes to the next source (your music, each folder, Spotify, each YouTube link) and shows its name on
+screen. Hiding works the same as above.
 
 On the radio wheel
 ~~~~~~~~~~~~~~~~~~
@@ -141,23 +177,11 @@ before.
 
 - Speakers in the world (portable speakers, stereos, parked cars): tune one to Custom and it plays
   your music. Its menu shows Custom's song, artist and logo, the progress bar and the controls box, and
-  the song, pause and scrub controls work there too. Use the configured source button (Square / X
-  by default) while the menu shows Custom, or Page Down / Page Up. A speaker more than 40 m away
-  doesn't keep your music running.
+  the song, pause and scrub controls work there too. Speakers can be tuned to your other stations as
+  well. A speaker more than 40 m away doesn't keep your music running.
 - No DJ, ads or talk: Custom plays songs only, and the DJ's lines over song intros and endings are
   silenced by matching the DJ's recordings (dj-index.lsix). The silencer doesn't target dialogue or
   phone calls; see KNOWN LIMITATIONS for the shared Back Country recordings.
-
-Your music
-~~~~~~~~~~
-
-Custom plays the music files in plugins\gta6-custom-radio\music\ (MP3, FLAC, WAV, OGG).
-Sub-folders are scanned too. Restart the game after adding music, because the folder is read at startup.
-
-Song names come from the files' own tags (ID3 in MP3, Vorbis comments in FLAC and OGG, INFO or ID3
-in WAV) and show as "Artist - Title". A file without tags shows its file name instead. The song
-playing on Custom is shown on the radio wheel under the station name, on the wheel's own title and
-artist lines like the game's stations (see song_lines), and written to radio.log.
 
 YouTube and YouTube Music
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -166,7 +190,8 @@ YouTube and YouTube Music
 2. Put your links in it, one per line: playlists, albums or single videos, from YouTube or
    YouTube Music. You can put a name before a link:
    Chill Mix=https://music.youtube.com/playlist?list=...
-3. Restart the game. Each link becomes a music source on Custom.
+   (without one it's called YouTube 1, YouTube 2, ...)
+3. Restart the game. Each link becomes its own station on the wheel, after Custom.
 
 The first time, the mod downloads the free tools it needs to play YouTube (about 150 MB, once)
 into plugins\gta6-custom-radio\tools: yt-dlp (github.com/yt-dlp/yt-dlp), deno
@@ -177,7 +202,8 @@ YouTube changes often.
 Everything works as with your own files: song title and artist on the wheel, the progress bar,
 scrubbing, next / previous and shuffle. A song that hasn't played before takes a few seconds to
 start; after it plays it's kept in plugins\gta6-custom-radio\cache (up to 2 GB, see
-youtube_cache_mb), so it starts instantly next time. The mod also saves the next song ahead. Your
+youtube_cache_mb), so it starts instantly next time. The mod also saves the next song ahead,
+and with shuffle on a link starts on a song that's already saved, so it usually plays at once. Your
 music folder is never touched.
 
 Playing YouTube this way uses yt-dlp, which YouTube's terms of service don't allow. Use it at
@@ -186,11 +212,12 @@ your own risk, and only with music you're allowed to listen to.
 Spotify
 ~~~~~~~
 
-Pick the Spotify source on Custom and the mod controls Spotify for you: play / pause, next /
+Pick the Spotify station on the wheel and the mod controls Spotify for you: play / pause, next /
 previous, scrubbing, the song title and artist and the progress bar on the wheel, volume, and the
 fade when you get out of the car. It works with the Spotify desktop app and the web player
 (open.spotify.com) in your browser. No login or Premium is needed; Spotify just has to be open.
-If no player is open when you pick the source, the mod starts the desktop app.
+If no player is open when you pick the station, the mod starts the desktop app. Don't use Spotify?
+Set spotify=0 in radio.ini and the station is gone.
 
 With the desktop app and game_sound=1, the mod can play Spotify through the game. This needs
 Windows process loopback support (documented minimum build 20348). The app's direct output is
@@ -224,6 +251,13 @@ Custom can show your own picture on the radio wheel instead of a borrowed logo:
 To go back to the normal logo, delete logo.png (or set custom_logo= to empty). No game files are
 changed. If the logo can't be applied, radio.log says why (lines starting with logo:) and Custom
 shows the Thrillbilly Mud Club Radio logo.
+
+Logos for your stations
+~~~~~~~~~~~~~~~~~~~~~~~
+
+Put a picture named like the station in the logos folder (e.g. logos\Spotify.png,
+logos\Chill Mix.png), or a logo.png in a folder station's folder. Square works best (256x256);
+restart the game after a change. A station without one shows Custom's logo.
 
 PlayStation button names
 ------------------------
@@ -300,6 +334,11 @@ General
 
   button_names   (default: auto)
       auto follows the controller in use; playstation and xbox force those button names.
+
+  separate_stations   (default: 1)
+      In wheel mode, 1 = each music source is its own station on the wheel (folders in stations\,
+      Spotify, YouTube links); see "Your stations". 0 = only Custom on the wheel, as in 1.3.1:
+      switch what it plays with X (Square) on the wheel or Page Down / Page Up.
 
   game_sound   (default: 1)
       In wheel mode, 1 uses the game's sound engine and needs custom-index.lsix.
@@ -383,17 +422,17 @@ Radio wheel
   vol_bar_seconds   (default: 2)
       How long the volume bar stays after the last press before it fades.
 
-Music sources, YouTube and Spotify
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Stations, YouTube and Spotify
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
   pad_wheel_source   (default: X)
-      Next source while the radio wheel or speaker menu shows Custom (X / Square by default).
+      With separate_stations=0: next source while the radio wheel or speaker menu shows Custom.
 
   pad_next_source, pad_prev_source   (default: empty)
-      Controller combos to switch source at any time, e.g. LB+RIGHT.
+      With separate_stations=0: controller combos to switch source at any time, e.g. LB+RIGHT.
 
   key_next_source, key_prev_source   (default: PGDN, PGUP)
-      Keyboard keys to switch source.
+      With separate_stations=0: keyboard keys to switch source.
 
   youtube_auto_download   (default: 1)
       1 = download yt-dlp, deno and ffmpeg when needed. 0 = put yt-dlp.exe, deno.exe and
@@ -406,7 +445,7 @@ Music sources, YouTube and Spotify
       Size of the YouTube song cache in MB (0 = no cache).
 
   spotify   (default: 1)
-      1 = add the Spotify source.
+      1 = a Spotify station on the wheel (separate_stations=0: a source on Custom). 0 = no Spotify.
 
   spotify_player   (default: auto)
       auto = the desktop app if it's open, else a browser. app or browser to use only one.
@@ -486,6 +525,8 @@ KNOWN LIMITATIONS
 - At speakers, Custom follows the game's own radio volume (low / medium / high); Custom's volume applies
   on top.
 - custom-index.lsix and dj-index.lsix are made for GTA VI 1.0.2.1.
+- At most 5 stations after Custom (each one can have its own logo). Their logos can't change while you
+  play, e.g. to the song's album cover: the game loads the radio logos only when a save loads.
 
 TROUBLESHOOTING
 ---------------
@@ -496,6 +537,10 @@ TROUBLESHOOTING
   controls (F10 -> Controls), so the game gets both at once. Updating VISE may put the file
   back; rename it again if so.
 - Custom isn't on the wheel: get out of the car and back in. Check radio.log for lines starting with wheel:.
+- A station of yours is missing: a folder station needs songs in its folder; check the lines starting
+  with "custom-radio: station folder" and "separate stations" in radio.log. Only 5 fit after Custom.
+- A station's picture doesn't show: check that the file is named like the station on the wheel (for
+  logos\) or logo.png (in a station folder), restart the game, and read the "logo:" lines in radio.log.
 - The game stays on a black screen while loading: set custom_text=0 in radio.ini.
 - No music: make sure music\ has supported files (the first line of radio.log says how many were found).
 - A song plays under your music: with game_sound=1, check that the indexes match your game

@@ -216,8 +216,21 @@ constexpr uint64_t kMemorySource = 1ull << 22;
 // GTA VI 1.0.2.1 (game_scarlett_master.exe): where XCRDAPI.dll!DStorageGetFactory's address is kept,
 // and where the texture's compressed data lies in ttdb_ui.ttpf.
 constexpr uintptr_t kGetFactoryIatRva = 0x6793FB8;
-constexpr uint64_t kLogoOffset = 0xDE2B600;
-constexpr uint32_t kLogoPacked = 55167;
+// The logo slots: where each logo's full-size image lies in ttdb_ui.ttpf, its packed size and its texture
+// code (found in the pool's own index: a sorted list of codes, their descriptors and the data chunks).
+struct LogoSlot {
+    uint64_t offset;
+    uint32_t packed;
+    uint64_t code;
+};
+constexpr LogoSlot kSlots[kLogoSlots] = {
+    {0xDE2B600, 55167, 0x4565E7460CD71E92ull},    // Thrillbilly Mud Club Radio (hidden station; Custom)
+    {0x1CB01000, 60982, 0x9356B9F36943ED24ull},   // hidden stations' logos, loaded with the radio,
+    {0xD4F7000, 55179, 0x42F49CF5ECB2D171ull},    // not on the wheel
+    {0x7FE6300, 57814, 0x28B7CF0ABDDB39D1ull},
+    {0x2B1CAC00, 49472, 0xDBF19EAEF93E96F9ull},
+    {0x2E7A0200, 62715, 0xEC7A0BB0715E66C6ull},
+};
 constexpr GUID kFactoryIid = {0x62959D11, 0xD45F, 0x4884, {0xA0, 0xA3, 0xF7, 0x86, 0x2E, 0xA2, 0x43, 0xAE}};
 constexpr int kOpenFileSlot = 4, kCreateQueueSlot = 10, kEnqueueSlot = 3;
 
@@ -226,7 +239,7 @@ using OpenFileFn = HRESULT (*)(void*, const wchar_t*, const GUID*, void**);
 using CreateQueueFn = HRESULT (*)(void*, const DsQueueDesc*, const GUID*, void**);
 using EnqueueFn = void (*)(void*, const DsRequest*);
 
-std::vector<uint8_t> g_picture;                // the encoded picture; set before the hooks go in
+std::vector<uint8_t> g_pictures[kLogoSlots];   // the encoded pictures; set before the hooks go in
 std::atomic<OpenFileFn> g_open_file{nullptr};
 std::atomic<EnqueueFn> g_enqueue{nullptr};
 void** g_open_file_slot = nullptr;
@@ -256,14 +269,25 @@ HRESULT hooked_open_file(void* factory, const wchar_t* path, const GUID* iid, vo
     return hr;
 }
 
-// 0: not the texture; 1: the texture's request from a known ttdb_ui.ttpf; 2: from a file not seen opened.
-int logo_request(const DsRequest& r)
+// The slot whose logo this read is (with a picture to give it), or -1. how: 1 = from a known
+// ttdb_ui.ttpf, 2 = from a file not seen opened (matched by position).
+int logo_request(const DsRequest& r, const LogoSlot& slot);
+int logo_slot(const DsRequest& r, int* how)
 {
-    if (r.offset != kLogoOffset || r.source_size != kLogoPacked || r.destination_size != kTexBytes) return 0;
+    int s = 0;
+    while (s < kLogoSlots && kSlots[s].offset != r.offset) ++s;
+    if (s == kLogoSlots || g_pictures[s].empty()) return -1;
+    *how = logo_request(r, kSlots[s]);
+    return *how ? s : -1;
+}
+
+int logo_request(const DsRequest& r, const LogoSlot& slot)
+{
+    if (r.offset != slot.offset || r.source_size != slot.packed || r.destination_size != kTexBytes) return 0;
     if (r.options & (kMemorySource | kPageDestination | kBcpack) || !(r.options & kZlib)) return 0;
     bool any_known = false;
-    for (auto& slot : g_ui_files) {
-        void* f = slot.load();
+    for (auto& file : g_ui_files) {
+        void* f = file.load();
         if (!f) break;
         any_known = true;
         if (f == r.source) return 1;
@@ -275,23 +299,21 @@ void hooked_enqueue(void* queue, const DsRequest* request)
 {
     const EnqueueFn next = g_enqueue.load();
     if (!g_seen_read.exchange(true)) g_log("logo: the game's DirectStorage reads now pass through the plugin");
-    if (request && request->offset == kLogoOffset) {
-        if (const int how = logo_request(*request)) {
+    int how = 0;
+    if (const int s = request ? logo_slot(*request, &how) : -1; s >= 0) {
+        {
             DsRequest mine = *request;
             mine.options = (request->options & ~kZlib) | kMemorySource;
-            mine.source = g_picture.data();
+            mine.source = g_pictures[s].data();
             mine.offset = 0;
             mine.source_size = uint32_t(kTexBytes);
             mine.intermediate_size = 0;
-            if (g_swapped.fetch_add(1) < 4)
-                g_log("logo: the game is loading the logo texture; it gets your picture%s",
+            if (g_swapped.fetch_add(1) < 24)
+                g_log("logo: the game is loading logo slot %d; it gets your picture%s", s,
                       how == 2 ? " (the pool file was opened before the plugin started; matched by position)" : "");
             next(queue, &mine);
             return;
         }
-        if (g_logged.fetch_add(1) < 4)
-            g_log("logo: a read at the logo's position that is not the logo (options %llX, %u -> %u bytes); left alone",
-                  (unsigned long long)request->options, request->source_size, request->destination_size);
     }
     next(queue, request);
 }
@@ -395,25 +417,30 @@ void sleep_for(double seconds)
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
 }
 
-void worker(std::wstring path)
+void worker(std::vector<std::wstring> paths)
 {
     std::string error;
-    g_picture = custom_logo_encode(path, error);
-    if (g_picture.empty()) {
-        g_log("logo: %s; Custom shows the Thrillbilly logo instead", error.c_str());
-        return;
+    int ready = 0;
+    for (int s = 0; s < kLogoSlots && s < (int)paths.size(); ++s) {
+        if (paths[s].empty()) continue;
+        g_pictures[s] = custom_logo_encode(paths[s], error);
+        if (g_pictures[s].empty())
+            g_log("logo: slot %d: %s; that station shows the game's logo instead", s, error.c_str());
+        else
+            ++ready;
     }
+    if (!ready) return;
     // DirectStorage is set up early; give it a minute in case the plugin starts first.
     for (int tries = 0; !g_stop.load(); ++tries) {
         error = install_hooks();
         if (error.empty()) {
-            g_log("logo: your picture is ready (%zu bytes); the game will get it when it loads the logo", g_picture.size());
+            g_log("logo: %d picture(s) ready; the game gets them when it loads the station logos (when a save loads)", ready);
             return;
         }
         if (tries >= 60) break;
         sleep_for(1.0);
     }
-    if (!g_stop.load()) g_log("logo: %s; Custom shows the Thrillbilly logo instead", error.c_str());
+    if (!g_stop.load()) g_log("logo: %s; the stations show the game's logos instead", error.c_str());
 }
 
 } // namespace
@@ -435,14 +462,21 @@ std::vector<uint8_t> custom_logo_encode(const std::wstring& image_path, std::str
     return tiled;
 }
 
-bool custom_logo_start(LogFn log, const std::wstring& image_path)
+bool custom_logo_start_slots(LogFn log, const std::vector<std::wstring>& paths)
 {
     if (g_thread.joinable()) return false;
     g_log = log;
     g_stop = false;
-    g_thread = std::thread(worker, image_path);
+    g_thread = std::thread(worker, paths);
     return true;
 }
+
+bool custom_logo_start(LogFn log, const std::wstring& image_path)
+{
+    return custom_logo_start_slots(log, std::vector<std::wstring>{image_path});
+}
+
+uint64_t custom_logo_slot_code(int slot) { return slot >= 0 && slot < kLogoSlots ? kSlots[slot].code : 0; }
 
 void custom_logo_stop()
 {

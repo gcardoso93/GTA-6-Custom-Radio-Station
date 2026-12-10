@@ -24,6 +24,7 @@ struct Station {
     std::string  url;    // empty = local music station
     bool youtube = false;   // url is a YouTube / YouTube Music link (songs come from set_tracks)
     int  media = 0;         // 1 = Spotify, 2 = Apple Music: an app / web player steered through Windows' media controls
+    std::vector<std::wstring> files;   // local station: its own songs (empty = the main music folder)
 };
 
 struct NowPlaying {
@@ -31,6 +32,7 @@ struct NowPlaying {
     std::string title;    // song title alone
     std::string artist;   // empty when the file has no artist tag
     double pos_s = 0, len_s = 0;   // position / length of the current song in seconds (0 = unknown)
+    int station = -1;              // the engine station this song is on
 };
 
 class RadioEngine {
@@ -42,6 +44,7 @@ public:
     // Commands (any thread).
     void set_playing(bool playing);   // false = paused (device paused, stream dropped after a while)
     void next_station();
+    void select_station(int i);       // a station by index (no change if it is already the current one)
     void prev_station();
     void next_track();                // local music: next file; stream: next station
     void prev_track();                // local music: previous file (restart if >3 s in); stream: previous station
@@ -68,7 +71,7 @@ public:
 
 private:
     void worker();
-    void publish_title(const std::string& text, const std::string& song, const std::string& artist);
+    void publish_title(const std::string& text, const std::string& song, const std::string& artist, int station);
 
     mutable std::mutex title_mx_;
     NowPlaying np_;
