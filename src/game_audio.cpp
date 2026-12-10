@@ -29,6 +29,7 @@ constexpr size_t kRing = kRate * 4;                // 4 s of your music, stereo
 constexpr uint64_t kLead = kRate * 35 / 100;       // a new stream starts this far behind the newest sample
 constexpr uint64_t kTooOld = kRate * 2;            // a stream further behind than this jumps forward
 constexpr float kSameLength = 0.2f;                // seconds
+constexpr uint8_t kCustomSource = 1;               // Custom's songs come from radio_back_country
 
 using EnqueueFn = HRESULT (*)(void* handle, const uint8_t* command, uint32_t* total);
 
@@ -300,6 +301,23 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                     for (const auto& kv : g_streams)
                         if (&kv.second != &s && kv.second.custom && kv.second.item == item) { custom = false; break; }
                 } else custom = m == 1;
+                // Fallback: the game's track length for Custom can lag (the radio switched back on, a
+                // load), and then nothing matched. While Custom is the radio you hear and no stream is
+                // Custom's, a Back Country song (Custom's songs come from it) that the real Back Country
+                // isn't playing right now is Custom's.
+                const CatItem& ci = kCatalog[item - 1];
+                if (!custom && !s.custom && ci.station == kCustomSource && !strcmp(ci.role, "music") &&
+                    g_custom_playing.load() &&
+                    std::fabs(g_station_len[kCustomSource].load() - ci.seconds) > kSameLength) {
+                    const unsigned long long now = GetTickCount64();
+                    bool other = false;
+                    for (const auto& kv : g_streams)
+                        if (&kv.second != &s && kv.second.custom && now - kv.second.last_ms < 1000) { other = true; break; }
+                    if (!other) {
+                        custom = true;
+                        if (g_log) g_log("game-sound: recognized Custom's song by its station (the game's length for it lagged)");
+                    }
+                }
                 if (custom != was && g_log)
                     g_log("game-sound: a stream %s Custom's song (%s, %.1f s)", custom ? "plays" : "no longer plays",
                           kCatalog[item - 1].title, kCatalog[item - 1].seconds);

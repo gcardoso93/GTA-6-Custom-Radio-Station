@@ -1,6 +1,17 @@
 GTA6 Custom Radio adds your own **Custom** station to GTA VI's radio wheel (PC, game version 1.0.2.1, VISE).
 Play your own music (MP3, FLAC, WAV, OGG), YouTube / YouTube Music playlists, or Spotify on it.
 
+### 1.3.4 (hotfix)
+
+- **The volume on the radio wheel controls Spotify again.** Switching sources quickly could leave Spotify
+  playing at full volume straight from the app, out of reach of the wheel's volume.
+- **Turning the car radio off and on again on Custom plays your music.** Before, the game's own song could
+  play instead when the radio came back on partway through a song.
+- **A pause ends when you switch the music source or turn the radio back on**, so Custom doesn't stay
+  silent. Pressing play still works too.
+
+**Updating from 1.3.3:** replace `gta6-custom-radio.asi`. Nothing else changes.
+
 ### 1.3.3 (hotfix)
 
 - **Custom is louder.** I noticed the music got quieter after the previous version: with the in-game sound
