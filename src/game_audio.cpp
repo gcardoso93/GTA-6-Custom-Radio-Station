@@ -145,6 +145,8 @@ struct Stream {
     unsigned long long last_ms = 0;  // last packet
     bool ever_item = false;
     uint32_t reject_logged = 0;      // the item whose "not Custom's" reason was logged
+    uint64_t gap = 0;                // frames of silence in a row: your music wasn't there in time
+    uint64_t gap_flush = 0;          // g_flush_at when the gap began (a new song or skip isn't a stutter)
 };
 std::mutex g_st_mu;
 std::unordered_map<uint64_t, Stream> g_streams;   // key: connection handle ^ stream id
@@ -168,19 +170,38 @@ void fill(Stream& s, float* out, uint32_t frames, uint32_t ch)
 {
     static thread_local std::vector<float> tmp;
     tmp.assign((size_t)frames * ch, 0.0f);
+    uint64_t ended_gap = 0, jumped = 0;
     {
         std::lock_guard<std::mutex> lk(g_ring_mu);
         const uint64_t w = g_written;
+        if (s.cursor_set && s.cursor + kTooOld < w) jumped = w - s.cursor;
         if (!s.cursor_set || s.cursor + kTooOld < w || s.cursor > w) {
             s.cursor = w > kLead ? w - kLead : 0;
             s.cursor_set = true;
         }
         if (s.cursor < g_flush_at) s.cursor = g_flush_at;   // skipped: the old audio is not played out
-        for (uint32_t i = 0; i < frames && s.cursor < w; ++i, ++s.cursor) {
+        uint32_t i = 0;
+        for (; i < frames && s.cursor < w; ++i, ++s.cursor) {
             const size_t k = (size_t)(s.cursor % kRing) * 2;
             if (ch == 2) { tmp[i * 2] = g_ring[k]; tmp[i * 2 + 1] = g_ring[k + 1]; }
             else tmp[i] = 0.5f * (g_ring[k] + g_ring[k + 1]);
         }
+        // Diagnostics for stutters: a short run of silence in the middle of a song means your music
+        // wasn't there in time. Long gaps are pauses; a gap over a new song or skip is the song starting.
+        if (i < frames) {
+            if (s.gap == 0) s.gap_flush = g_flush_at;
+            s.gap += frames - i;
+        } else if (s.gap) {
+            if (s.gap_flush == g_flush_at && s.gap < kRate * 3) ended_gap = s.gap;
+            s.gap = 0;
+        }
+    }
+    static std::atomic<int> s_gap_logs{40};
+    if ((ended_gap || jumped) && g_log && s_gap_logs.fetch_sub(1) > 0) {
+        if (ended_gap) g_log("game-sound: your music stuttered: %llu ms of silence (it wasn't ready in time)",
+                             (unsigned long long)(ended_gap * 1000 / kRate));
+        else g_log("game-sound: the game fell %llu ms behind your music and jumped ahead",
+                   (unsigned long long)(jumped * 1000 / kRate));
     }
     seh_copy(out, tmp.data(), tmp.size() * sizeof(float));
 }
