@@ -67,7 +67,8 @@ uint32_t crc32(const uint8_t* p, size_t n)
 }
 
 // The DJ's own recordings (dj-index.lsix, made from the game's audio files by make_dj_index.py):
-// 1 = Back Country's DJ lines at the end of songs, 2 = its song intros.
+// 1 = Back Country's DJ lines at the end of songs. (2 was taken for song intros, but that part of the
+// game's files is its horn and car alarm bank; the list no longer contains it.)
 std::vector<std::pair<uint64_t, uint32_t>> g_dj_index;
 
 uint32_t index_find(const std::vector<std::pair<uint64_t, uint32_t>>& index, uint64_t key)
@@ -113,6 +114,28 @@ std::atomic<bool> g_custom_playing{false};              // Custom is heard (your
 std::atomic<unsigned long long> g_flush_ms{0};          // when the last new song / skip / station switch began
 std::atomic<int> g_our_cat{-1};                         // catalog station of the songs ours play (diagnostics)
 std::atomic<long long> g_dj_muted{0};
+
+// Test builds: every packet that matches the DJ list goes to dj-matches.txt, so recordings that aren't the
+// DJ (horn, siren, alarm) can be found and taken out of dj-index.lsix.
+#ifndef GTA6CR_DJ_MATCH_LOG
+#define GTA6CR_DJ_MATCH_LOG 0
+#endif
+FILE* g_match_file = nullptr;
+long g_match_lines = 0;
+constexpr long kMaxMatchLines = 200000;
+
+void match_note(uint64_t stream_key, uint64_t key, uint32_t which, double into, const char* action)
+{
+    if (!g_match_file || g_match_lines >= kMaxMatchLines) return;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    std::fprintf(g_match_file, "%02d:%02d:%02d.%03d stream=%016llx key=%016llx kind=%s into=%.1f len=%.1f custom=%d %s\n",
+                 t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, (unsigned long long)stream_key,
+                 (unsigned long long)key, which == 1 ? "end" : "intro", into, g_custom_len.load(),
+                 g_custom_playing.load() ? 1 : 0, action);
+    ++g_match_lines;
+    std::fflush(g_match_file);   // matches are rare now; keep each one even if the game is closed abruptly
+}
 
 // 0: not Custom's song. 1: Custom's song. 2: Custom's song, but a real station plays the very same song
 // right now (Custom shares Back Country's songs), so the stream could be either.
@@ -457,9 +480,12 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         // Custom's DJ: one of the DJ's own recordings while Custom is near you. Nothing else can match:
         // dialogue, people and other stations are different recordings. (A real Back Country radio right
         // next to Custom loses its DJ lines too: they are the same recordings.)
-        if (s.have_prev && !s.dj && (!s.custom || s.provisional) && !s.ever_item && !g_dj_index.empty()) {
-            if (const uint32_t which = index_find(g_dj_index, (uint64_t)s.prev_crc << 32 | crc)) {
+        if (s.have_prev && (!s.custom || s.provisional) && !s.ever_item && !g_dj_index.empty()) {
+            const uint64_t dkey = (uint64_t)s.prev_crc << 32 | crc;
+            if (const uint32_t which = index_find(g_dj_index, dkey)) {
                 const unsigned long long now = GetTickCount64();
+                const unsigned long long song_ms = g_custom_song_ms.load();
+                const double into = song_ms ? (now - song_ms) / 1000.0 : -1.0;
                 if (s.provisional) {   // the DJ's line, not the next song
                     s.custom = s.provisional = false;
                     g_end = {true, now, s.cursor};
@@ -467,16 +493,24 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                         g_log("game-sound: a new stream after Custom's song is the DJ's; given back after %u packets", s.packets);
                 }
                 static std::atomic<int> s_dj_logs{300};
-                if (g_custom_playing.load()) {
-                    s.dj = true;
-                    ++g_dj_muted;
-                    if (g_log && s_dj_logs.fetch_sub(1) > 0)
-                        g_log("game-sound: silenced Custom's DJ (%s), %.1f s into Custom's song",
-                              which == 1 ? "end-of-song line" : "song intro", (now - g_custom_song_ms.load()) / 1000.0);
-                } else if (!s.dj_noted && g_log && s_dj_logs.fetch_sub(1) > 0) {
-                    s.dj_noted = true;
-                    g_log("game-sound: the DJ's recording plays but Custom isn't near you; left alone");
+                const char* action = s.dj ? "muted" : "left";
+                if (!s.dj) {
+                    // The DJ list holds only the DJ's own lines, so a match while Custom is near is the DJ.
+                    // (A window around the song's start and end was tried: the song's start time isn't
+                    // known well enough, and it let real DJ lines through.)
+                    if (g_custom_playing.load()) {
+                        s.dj = true;
+                        action = "muted";
+                        ++g_dj_muted;
+                        if (g_log && s_dj_logs.fetch_sub(1) > 0)
+                            g_log("game-sound: silenced Custom's DJ (%s), %.1f s into Custom's song",
+                                  which == 1 ? "end-of-song line" : "song intro", into);
+                    } else if (!s.dj_noted && g_log && s_dj_logs.fetch_sub(1) > 0) {
+                        s.dj_noted = true;
+                        g_log("game-sound: the DJ's recording plays but Custom isn't near you; left alone");
+                    }
                 }
+                match_note(key, dkey, which, into, action);
             }
         }
         s.prev_crc = crc;
@@ -612,8 +646,18 @@ bool game_audio_install(LogFn log, const std::wstring& index_path)
         std::wstring dj = index_path;
         const size_t slash = dj.find_last_of(L"\\/");
         dj = (slash == std::wstring::npos ? std::wstring() : dj.substr(0, slash + 1)) + L"dj-index.lsix";
-        if (load_index(dj, g_dj_index))
+        if (load_index(dj, g_dj_index)) {
             log("game-sound: DJ silencer ready (%zu fingerprints of the DJ's own recordings)", g_dj_index.size());
+#if GTA6CR_DJ_MATCH_LOG
+            const std::wstring ml = dj.substr(0, dj.size() - wcslen(L"dj-index.lsix")) + L"dj-matches.txt";
+            g_match_file = _wfopen(ml.c_str(), L"a");
+            if (g_match_file) {
+                std::fprintf(g_match_file, "# new session\n");
+                std::fflush(g_match_file);
+                log("game-sound: test build: sounds matching the DJ list are written to dj-matches.txt");
+            }
+#endif
+        }
         else
             log("game-sound: dj-index.lsix missing; the DJ is not silenced");
     }
@@ -623,6 +667,10 @@ bool game_audio_install(LogFn log, const std::wstring& index_path)
 void game_audio_uninstall()
 {
     g_on = false;
+    {
+        std::lock_guard<std::mutex> lk(g_st_mu);
+        if (g_match_file) { std::fclose(g_match_file); g_match_file = nullptr; }
+    }
     if (g_slot) {
         void* old = nullptr;
         patch(g_slot, reinterpret_cast<void*>(g_next.load()), &old);
@@ -651,14 +699,13 @@ std::atomic<float> g_feed_boost{1.0f};
 
 void game_feed_set_boost_db(float db) { g_feed_boost = std::pow(10.0f, std::clamp(db, -12.0f, 18.0f) / 20.0f); }
 
-// Soft limiter: untouched below 0.8, then eases towards 1.0 instead of clipping.
-inline float soft_limit(float x)
-{
-    const float a = std::fabs(x);
-    if (a <= 0.8f) return x;
-    const float y = 0.8f + 0.2f * std::tanh((a - 0.8f) / 0.2f);
-    return x < 0 ? -y : y;
-}
+// Limiter for music_boost: rides the volume instead of bending the wave. When a boosted peak would pass
+// kCeiling the gain drops at once just enough, then comes back up over about a quarter second. (1.3.3
+// bent every sample above 0.8 instead: with +6 dB that squashed loud songs' bass up to 30% of the time,
+// which sounded "bass boosted".) Same gain on both channels, so the stereo picture stays put.
+constexpr float kCeiling = 0.95f;
+float g_lim_gain = 1.0f;                                   // under g_ring_mu
+const float kLimRelease = 1.0f - std::exp(-1.0f / (0.25f * 48000.0f));
 
 void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain)
 {
@@ -681,14 +728,19 @@ void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain)
         const size_t i = (size_t)g_in_pos;
         const float t = (float)(g_in_pos - (double)i);
         const size_t w = (size_t)(g_written % kRing) * 2;
+        float out[2];
         for (int c = 0; c < 2; ++c) {
             const float y0 = g_work[(i - 1) * 2 + c], y1 = g_work[i * 2 + c], y2 = g_work[(i + 1) * 2 + c],
                         y3 = g_work[(i + 2) * 2 + c];
             const float a = -0.5f * y0 + 1.5f * y1 - 1.5f * y2 + 0.5f * y3;
             const float b = y0 - 2.5f * y1 + 2.0f * y2 - 0.5f * y3;
             const float d = -0.5f * y0 + 0.5f * y2;
-            g_ring[w + c] = soft_limit((((a * t + b) * t + d) * t + y1) * boost);
+            out[c] = (((a * t + b) * t + d) * t + y1) * boost;
         }
+        const float peak = (std::max)(std::fabs(out[0]), std::fabs(out[1]));
+        const float want = peak > kCeiling ? kCeiling / peak : 1.0f;
+        g_lim_gain = want < g_lim_gain ? want : g_lim_gain + (want - g_lim_gain) * kLimRelease;
+        for (int c = 0; c < 2; ++c) g_ring[w + c] = std::clamp(out[c] * g_lim_gain, -1.0f, 1.0f);
         ++g_written;
         g_in_pos += step;
     }

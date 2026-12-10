@@ -10,6 +10,8 @@
 #include "spotify.hpp"
 #include "game_audio.hpp"
 #include "spotify_capture.hpp"
+#include "level.hpp"
+#include "loudness.hpp"
 
 #include <windows.h>
 #include <mmsystem.h>
@@ -80,6 +82,9 @@ struct Source {
     virtual uint64_t length() { return 0; }
     // True while the sound hasn't started yet (a YouTube song downloading): don't wait in read().
     virtual bool waiting() { return false; }
+    std::string level_key;      // for evening out loudness (level.hpp); empty = not leveled (streams)
+    TrackTags tags;             // a file's tags (ReplayGain values)
+    bool has_tags = false;
 };
 
 struct Mp3File : Source {
@@ -232,6 +237,7 @@ std::unique_ptr<Source> open_youtube(const YtTrack& t)
     s->artist = t.artist;
     s->title = t.artist.empty() ? t.title : t.artist + " - " + t.title;
     s->title_changed = true;
+    s->level_key = level_key_youtube(t.id);
     return s;
 }
 
@@ -260,6 +266,9 @@ std::unique_ptr<Source> open_file(const std::wstring& path)
     s->song = tags.title.empty() ? narrow(name) : tags.title;
     s->artist = tags.title.empty() ? std::string() : tags.artist;
     s->title_changed = true;
+    s->level_key = level_key_file(path);
+    s->tags = tags;
+    s->has_tags = true;
     return s;
 }
 
@@ -598,7 +607,68 @@ private:
     bool paused_ = false;
 };
 
+// Evens out how loud songs are (level.hpp): the song's gain glides to its target (a measurement can
+// arrive while it plays), and a limiter keeps a raised quiet song from clipping. Stereo 16-bit in place.
+struct Leveler {
+    bool on = false;
+    float target = 1.0f, cur = 1.0f, lim = 1.0f;
+    unsigned rate = 48000;
+    void start(float db, unsigned r)
+    {
+        on = true;
+        rate = r ? r : 48000;
+        target = cur = std::pow(10.0f, db / 20.0f);
+        lim = 1.0f;
+    }
+    void change(float db) { target = std::pow(10.0f, db / 20.0f); }
+    void process(int16_t* b, size_t frames)
+    {
+        if (!on) return;
+        const float glide = 1.0f - std::exp(-1.0f / (0.2f * rate));     // ~200 ms to a new gain
+        const float release = 1.0f - std::exp(-1.0f / (0.25f * rate));  // limiter lets go in ~250 ms
+        const float ceiling = 0.95f * 32767.0f;
+        for (size_t f = 0; f < frames; ++f) {
+            cur += (target - cur) * glide;
+            const float l = b[f * 2] * cur, r = b[f * 2 + 1] * cur;
+            const float pk = std::max(std::fabs(l), std::fabs(r));
+            if (pk * lim > ceiling) lim = ceiling / pk;
+            else lim += (1.0f - lim) * release;
+            b[f * 2] = (int16_t)std::clamp(l * lim, -32768.0f, 32767.0f);
+            b[f * 2 + 1] = (int16_t)std::clamp(r * lim, -32768.0f, 32767.0f);
+        }
+    }
+};
+
 } // namespace
+
+bool level_measure_song(const std::string& key, double* lufs, double* peak, const std::atomic<bool>& stop)
+{
+    std::unique_ptr<Source> s;
+    if (key.rfind("f:", 0) == 0) {
+        s = open_file(widen(key.substr(2)));
+    } else if (key.rfind("yt:", 0) == 0) {
+        std::wstring path;
+        const std::string id = key.substr(3);
+        if (!yt_cached(id, path)) return false;
+        auto y = std::make_unique<YtSource>(id, narrow(path), false, 0.0);
+        if (!y->ok) return false;
+        s = std::move(y);
+    }
+    if (!s || !s->rate || !s->channels) return false;
+    LoudnessMeter m;
+    m.reset(s->rate, s->channels);
+    std::vector<int16_t> buf(4096 * 2);
+    for (;;) {
+        if (stop) return false;
+        const size_t n = s->read(buf.data(), 4096);
+        if (!n) break;
+        m.add(buf.data(), n);
+    }
+    if (m.seconds() < 1.0) return false;
+    *lufs = m.integrated();
+    *peak = m.peak();
+    return true;
+}
 
 // ------------------------------------------------------------------------------------------
 // RadioEngine
@@ -687,6 +757,9 @@ void RadioEngine::set_tracks(int station, std::vector<YtTrack> tracks)
     yt_state_[station] = tracks.empty() ? 2 : 1;
     // Download one song now, so the station has one ready to start at once the first time too.
     if (!tracks.empty()) yt_prefetch({tracks[shuffle_ ? (size_t)(GetTickCount64() % tracks.size()) : 0].id});
+    std::vector<std::string> ids;
+    for (const YtTrack& t : tracks) ids.push_back(t.id);
+    level_note_youtube(ids);
     yt_[station] = std::move(tracks);
     reshuffle_req_ = true;
 }
@@ -793,6 +866,9 @@ void RadioEngine::worker()
 
     unsigned spot_song = 0;
     int spot_media = 0;
+    Leveler lev;
+    bool lev_known = true;                // the playing song's gain is known (or it isn't leveled)
+    unsigned long long lev_poll = 0;
     while (!quit_) {
         if (stations_.empty()) { Sleep(200); continue; }
 
@@ -967,6 +1043,17 @@ void RadioEngine::worker()
                 const unsigned p = src->rate ? (unsigned)(resume_at / src->rate) : 0;
                 log_("custom-radio: [%s] resumed at %u:%02u", narrow(s.name).c_str(), p / 60, p % 60);
             }
+            lev.on = false;
+            lev_known = true;
+            if (level_on() && !src->level_key.empty()) {
+                float db = 0.0f;
+                std::string why;
+                lev_known = level_gain(src->level_key, src->has_tags ? &src->tags : nullptr, &db, &why);
+                lev.start(lev_known ? db : 0.0f, src->rate);
+                lev_poll = GetTickCount64();
+                if (lev_known) log_("level: %s: %s, gain %+.1f dB", src->title.c_str(), why.c_str(), db);
+                else log_("level: %s: %s", src->title.c_str(), why.c_str());
+            }
             log_("custom-radio: [%s] %s", narrow(s.name).c_str(), src->title.c_str());
             src->title_changed = false;
             publish_title(src->title, src->song, src->artist, src_station);
@@ -1018,6 +1105,18 @@ void RadioEngine::worker()
         // The device is always stereo (so the sound can be placed left/right): widen a mono source.
         if (src->channels == 1)
             for (size_t f = got; f-- > 0;) buf[f * 2] = buf[f * 2 + 1] = buf[f];
+        // Loudness: a measurement that arrives while the song plays glides in.
+        if (!lev_known && GetTickCount64() - lev_poll > 500) {
+            lev_poll = GetTickCount64();
+            float db = 0.0f;
+            std::string why;
+            if (level_gain(src->level_key, src->has_tags ? &src->tags : nullptr, &db, &why)) {
+                lev_known = true;
+                lev.change(db);
+                log_("level: %s: %s, gain now %+.1f dB", src->title.c_str(), why.c_str(), db);
+            }
+        }
+        lev.process(buf, got);
         if (src->title_changed) {
             src->title_changed = false;
             log_("custom-radio: [%s] %s", narrow(stations_[src_station].name).c_str(), src->title.c_str());

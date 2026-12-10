@@ -178,10 +178,12 @@ before.
 - Speakers in the world (portable speakers, stereos, parked cars): tune one to Custom and it plays
   your music. Its menu shows Custom's song, artist and logo, the progress bar and the controls box, and
   the song, pause and scrub controls work there too. Speakers can be tuned to your other stations as
-  well. A speaker more than 40 m away doesn't keep your music running.
-- No DJ, ads or talk: Custom plays songs only, and the DJ's lines over song intros and endings are
-  silenced by matching the DJ's recordings (dj-index.lsix). The silencer doesn't target dialogue or
-  phone calls; see KNOWN LIMITATIONS for the shared Back Country recordings.
+  well. With separate_stations=0, the configured source button (Square / X by default) or Page Down /
+  Page Up switches Custom's source while the menu shows it. A speaker more than 40 m away doesn't keep
+  your music running.
+- No DJ, ads or talk: Custom plays songs only, and the DJ's lines at the end of songs are silenced by
+  matching the DJ's recordings (dj-index.lsix). Nothing else is: horns, alarms, sirens, dialogue and
+  phone calls play as usual. See KNOWN LIMITATIONS for the shared Back Country recordings.
 
 YouTube and YouTube Music
 ~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -282,6 +284,57 @@ The buttons themselves stay the same, only their names change: Cross = A, Circle
 Square = X, Triangle = Y, L1/R1 = LB/RB, L2/R2 = LT/RT. You can also write the PlayStation names
 when you change buttons in radio.ini, for example pad_next_track=R1+CROSS.
 
+Song loudness (ReplayGain)
+--------------------------
+
+Songs from different sources are often mastered at very different levels: one can be hard to
+hear while the next one blasts. Custom evens this out for your own music and YouTube songs, so
+every song plays at about the same loudness. (Spotify does this itself.)
+
+- If a song has a ReplayGain tag (for example from foobar2000, MusicBrainz Picard or Mp3tag),
+  Custom uses it right away.
+- Otherwise Custom measures the song once, the way ReplayGain does, on a low-priority thread in
+  the background: the song you're playing first, then the rest of your music folder and your
+  downloaded YouTube songs. The results are kept in loudness.txt, so later sessions don't
+  measure again. A song played before it's measured adjusts a moment after it starts.
+- A limiter keeps songs that are turned up from distorting.
+
+Settings in radio.ini (close the game, change them, start it again):
+
+    level_songs=1      on (the default). 0 = songs play at their own loudness.
+    level_target=-12   how loud songs are brought, in LUFS. Higher is louder (-10), lower is
+                       quieter (-16). If Custom sounds quieter than you'd like, try -10.
+    level_mode=track   every song on its own. album = songs with album ReplayGain tags keep the
+                       loud and quiet songs of their album as the artist made them.
+
+radio.log shows each song's loudness and the change, for example
+"level: Song: measured -7.7 LUFS, gain -4.3 dB".
+
+How often other cars play Custom
+--------------------------------
+
+With the in-game sound on (game_sound=1, the default), other drivers, shops, bars and parked
+cars sometimes pick Custom and play your music. By default that's about 1 in 10 of the stations
+they pick. To change it:
+
+    1. Close the game.
+    2. Open plugins\gta6-custom-radio\radio.ini in Notepad.
+    3. Find the line world_share=10 and change the number to the percent you want:
+         world_share=5     rarely (about 1 in 20)
+         world_share=10    about 1 in 10 (default)
+         world_share=25    about 1 in 4
+         world_share=50    about half of them
+         world_share=100   every car and place that picks a station
+    4. Save the file and start the game.
+
+The change applies to cars and places as they pick a station, so ones already playing keep their
+station for now. Cars and places that are set to one fixed station never switch to Custom.
+
+- To turn it off: change world_genre=any to world_genre=none. Only you ever tune to Custom.
+- To match a genre instead: set world_genre to one of the game's genres, for example
+  world_genre=modern_hip_hop. Then only drivers and places that like that genre pick Custom, and
+  world_share isn't used. The genres are listed in radio.ini above world_genre.
+
 SETTINGS (PLUGINS\GTA6-CUSTOM-RADIO\RADIO.INI)
 ------------------------------------
 
@@ -344,9 +397,24 @@ General
       In wheel mode, 1 uses the game's sound engine and needs custom-index.lsix.
       0 uses the mod's own player, including the outside-car and spatial settings.
 
+  level_songs, level_target, level_mode   (defaults: 1, -12, track)
+      Even out how loud songs are (your music and YouTube); see "Song loudness" above.
+      level_songs=0 turns it off. level_target is the loudness in LUFS (higher = louder).
+      level_mode=album uses album ReplayGain tags when a song has them.
+
   music_boost   (default: 6)
       Extra loudness in dB for Custom through the game's sound (game_sound=1). A limiter
       keeps loud songs from distorting. 0 = none.
+
+  world_genre   (default: any)
+      With game_sound=1, passing cars and world radios (shops, bars, parked cars) play Custom
+      too. any = whatever their taste, world_share percent of the time. A genre (for example
+      modern_hip_hop) = only those whose taste suits it. none = never. The genres are listed
+      in radio.ini.
+
+  world_share   (default: 10)
+      With world_genre=any, percent of the stations picked for cars and places that become
+      Custom (0-100). Places and cars set to one fixed station keep it.
 
   play_from_radios, radio_range, radio_volume   (defaults: 1, 15, 0.8)
       With game_sound=0, play from world radios tuned to Custom. Range is in metres and
@@ -511,6 +579,8 @@ FILES THE MOD WRITES
 - plugins\gta6-custom-radio\youtube.txt: your YouTube links.
 - plugins\gta6-custom-radio\tools\: yt-dlp, deno and ffmpeg (only if you use YouTube).
 - plugins\gta6-custom-radio\cache\: YouTube songs kept after they play. Safe to delete at any time.
+- plugins\gta6-custom-radio\loudness.txt: how loud each song measured (song loudness). Safe to
+  delete: songs are measured again.
 
 KNOWN LIMITATIONS
 -----------------

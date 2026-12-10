@@ -22,6 +22,7 @@
 #include "radio_engine.hpp"
 #include "wheel_probe.hpp"
 #include "wheel_inject.hpp"
+#include "world_mix.hpp"
 #include "text_hook.hpp"
 #include "meta_hook.hpp"
 #include "song_hook.hpp"
@@ -33,6 +34,7 @@
 #include "spotify_capture.hpp"
 #include "youtube.hpp"
 #include "spotify.hpp"
+#include "level.hpp"
 
 #include <vise_game.hpp>
 
@@ -158,6 +160,11 @@ struct Config {
     bool apple_music_launch = true;
     float spotify_boost = 0.0f;                       // dB on top of Spotify's automatic level
     float music_boost = 6.0f;                         // dB on Custom heard through the game (game_sound=1)
+    bool level_songs = true;                          // even out how loud songs are (ReplayGain / measured)
+    float level_target = -12.0f;                      // LUFS every song is brought to
+    bool level_album = false;                         // level_mode=album: prefer album gain tags
+    std::string world_genre = "any";                  // cars / world radios pick Custom: any, a genre, or none
+    int world_share = 10;                             // world_genre=any: percent of picks that become Custom
 };
 
 const char kDefaultIni[] =
@@ -176,6 +183,42 @@ const char kDefaultIni[] =
     "; extra loudness in dB for Custom through the game (game_sound=1): the game plays radio quieter\n"
     "; than the plugin's own player. A limiter keeps loud songs from distorting. 0 = none.\n"
     "music_boost=6\n"
+    "; Even out how loud your songs are (local music and YouTube; Spotify does this itself): every song is\n"
+    "; brought to about the same loudness, so a quiet song isn't drowned out and a loud one doesn't blast.\n"
+    "; Uses a song's ReplayGain tag when it has one, otherwise measures the song once in the background\n"
+    "; (the results are kept in loudness.txt). 1 = on, 0 = songs play at their own loudness.\n"
+    "level_songs=1\n"
+    "; the loudness songs are brought to, in LUFS: higher (e.g. -10) = louder, lower (e.g. -16) = quieter\n"
+    "level_target=-12\n"
+    "; track = every song on its own. album = songs with album ReplayGain tags keep their album's own\n"
+    ";         loud and quiet parts (songs without album tags are leveled on their own)\n"
+    "level_mode=track\n"
+    "; Passing cars and radios in the world (shops, bars, parked cars) pick their station by genre.\n"
+    "; any (the default) = whatever they like, world_share percent of them play Custom, with your music.\n"
+    "; Or give Custom one of the game's genres: drivers and places that like it sometimes play Custom.\n"
+    "; none = only you ever tune to Custom. Change the word, then restart the game.\n"
+    "; A specific genre reaches more of them than its family: modern_hip_hop is picked by fans of\n"
+    "; modern_hip_hop and fans of hip_hop, but hip_hop only by fans of hip_hop (the game's own rule).\n"
+    ";   hip-hop:   modern_hip_hop  classic_hip_hop  latin_hip_hop (latin fans too)  grime  hip_hop\n"
+    ";   pop:       eighties_pop  synth_pop  pop_rnb  pop_ballads  pop\n"
+    ";   rock:      classic_rock  modern_rock  punk  surf  rock_ballads  rock\n"
+    ";   dance:     club_edm  club_house  club_techno  latin_dance (latin fans too)  dance\n"
+    ";   latin:     latin_pop  latin_classic_pop  latin_modern_pop (pop fans too)  mexican  latin\n"
+    ";   country:   country_classic  country_modern  country\n"
+    ";   reggae:    reggae_classic  reggae_modern  reggae\n"
+    ";   jazz:      smooth_jazz  jazz\n"
+    ";   soul:      soul  funk  motown  blues\n"
+    ";   talk:      left_wing_talk  right_wing_talk  talk_radio\n"
+    ";   only their own fans: metal  nu_metal  thrash_metal  club_dance  club_pop  club_latin_dance\n"
+    ";              club_hiphop_classic  club_hiphop_modern  club_rock_classic  haitian  eighties\n"
+    ";              ballads  classical  meditation  all\n"
+    "; any  = every taste: cars and places pick Custom about world_share percent of the time, whatever\n"
+    ";        they like (cars and places tuned to one fixed station are never changed). The default.\n"
+    "; none = never: a car or place that lands on Custom picks another station\n"
+    "; (only with game_sound=1: without it the game has nothing of yours to play on those radios)\n"
+    "world_genre=any\n"
+    "; with world_genre=any: percent of the stations picked for cars and places that become Custom (0-100)\n"
+    "world_share=10\n"
     "; [own player] 1 = remove the copied station's songs so only your music plays on Custom\n"
     "; (with game_sound=1 the songs stay: the game plays them and your music replaces them)\n"
     "silence_clone=1\n"
@@ -442,14 +485,16 @@ void add_missing_ini_keys(const std::wstring& path)
     std::string have;
     if (!read_text(path, have)) return;
     std::string have_upper = "\n" + upper(have);
-    std::string add;
+    std::string add, notes;   // notes: the comment lines right above a setting, added with it
     for_each_line(kDefaultIni, [&](const std::string& raw) {
         const std::string line = trim(raw);
-        if (line.empty() || line[0] == ';') return;
+        if (line.empty()) return;
+        if (line[0] == ';') { notes += raw + "\n"; return; }
         const size_t eq = line.find('=');
-        if (eq == std::string::npos) return;
+        if (eq == std::string::npos) { notes.clear(); return; }
         const std::string key = upper(trim(line.substr(0, eq)));
-        if (have_upper.find("\n" + key + "=") == std::string::npos) add += raw + "\n";
+        if (have_upper.find("\n" + key + "=") == std::string::npos) add += notes + raw + "\n";
+        notes.clear();
     });
     if (add.empty()) return;
     if (FILE* f = _wfopen(path.c_str(), L"ab")) {
@@ -512,6 +557,11 @@ Config load_config(const std::wstring& path)
 #endif
         else if (k == "APPLE_MUSIC_PLAYER") { c.apple_music_player = v; for (auto& ch : c.apple_music_player) ch = (char)tolower((unsigned char)ch); }
         else if (k == "MUSIC_BOOST") c.music_boost = (float)atof(v.c_str());
+        else if (k == "LEVEL_SONGS") c.level_songs = atoi(v.c_str()) != 0;
+        else if (k == "LEVEL_TARGET") c.level_target = std::clamp((float)atof(v.c_str()), -30.0f, -5.0f);
+        else if (k == "LEVEL_MODE") c.level_album = upper(v) == "ALBUM";
+        else if (k == "WORLD_GENRE") c.world_genre = v;
+        else if (k == "WORLD_SHARE") c.world_share = atoi(v.c_str());
         else if (k == "SPOTIFY_BOOST") c.spotify_boost = (float)atof(v.c_str());
         else if (k == "APPLE_MUSIC_LAUNCH") c.apple_music_launch = atoi(v.c_str()) != 0;
         else if (k == "YOUTUBE_AUTO_DOWNLOAD") c.yt_auto_download = atoi(v.c_str()) != 0;
@@ -1213,6 +1263,9 @@ void VISE_CALL on_tick(void*, double dt)
         if (g_game_sound) { g_game_sound_tries = 0; logf("game-sound: hooked on a later try"); }
         else if (g_game_sound_tries == 0) logf("game-sound: gave up; Custom uses the plugin's own player");
         fm::wheel_set_silence(g_cfg.silence_clone && !g_game_sound);
+        fm::wheel_set_world_genre(g_game_sound ? g_cfg.world_genre.c_str() : "none");
+        fm::world_mix_set_policy(&logf, g_game_sound ? g_cfg.world_genre.c_str() : "none", g_cfg.world_share,
+                                 g_cfg.wheel_mode);
     }
 
     // Radio wheel: add Custom once the name is settled (retries a few times, then gives up). Waits while
@@ -1221,6 +1274,7 @@ void VISE_CALL on_tick(void*, double dt)
         g_wheel_retry -= dt;
         if (g_wheel_retry <= 0.0) {
             g_wheel_retry = 2.0;
+            fm::wheel_keep_genre(&logf);
             fm::wheel_set_extra_count(g_multi ? (int)g_wstations.size() - 1 : 0);
             if (!fm::wheel_all_on_wheel()) {
                 if (fm::wheel_inject(&logf)) {
@@ -1723,7 +1777,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
 {
     const vise::Host api(host);
     if (const auto status = api.check(); status != VISE_OK) return status;
-    if (const auto status = vise::fill_info(info, "gta6-custom-radio", "1.3.4", "based on GTA6-FM by mastersword64"); status != VISE_OK)
+    if (const auto status = vise::fill_info(info, "gta6-custom-radio", "1.5.0", "based on GTA6-FM by mastersword64"); status != VISE_OK)
         return status;
     g_host = api;
 
@@ -1758,6 +1812,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_game_sound = g_cfg.wheel_mode && g_cfg.game_sound && fm::game_audio_install(&logf, dir + L"\\custom-index.lsix");
     g_game_sound_tries = (g_cfg.wheel_mode && g_cfg.game_sound && !g_game_sound) ? 30 : 0;   // retried once a second
     fm::wheel_set_silence(g_cfg.silence_clone && !g_game_sound);
+    fm::wheel_set_world_genre(g_game_sound ? g_cfg.world_genre.c_str() : "none");
+    fm::world_mix_set_policy(&logf, g_game_sound ? g_cfg.world_genre.c_str() : "none", g_cfg.world_share,
+                             g_cfg.wheel_mode);
 
     std::vector<std::wstring> files;
     scan_music(dir + L"\\music", files);
@@ -1868,6 +1925,13 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
         logf("custom-radio: separate stations: Custom + %zu more on the wheel", g_wstations.size() - 1);
     }
     logf("custom-radio: Custom starts on its last source: %s", narrow(stations[start].name).c_str());
+    {
+        fm::LevelConfig lc;
+        lc.on = g_cfg.level_songs;
+        lc.target = g_cfg.level_target;
+        lc.album = g_cfg.level_album;
+        fm::level_start(&logf, dir, lc, files);
+    }
     g_engine.start(&logf, std::move(stations), std::move(files), g_cfg.shuffle, g_cfg.volume, start);
     if (g_cfg.spotify || g_cfg.apple_music) {
         fm::SpotifyConfig sc;
@@ -1951,8 +2015,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     fm::yt_stop();
     fm::custom_logo_stop();
     fm::radio_objects_uninstall();
+    fm::world_mix_uninstall();
     fm::game_audio_uninstall();
     fm::ds_pad_stop();
+    fm::level_stop();
     if (g_engine_started) g_engine.stop();
     fm::spotcap_stop();
     fm::spotify_stop();

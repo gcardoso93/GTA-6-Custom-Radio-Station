@@ -1,8 +1,12 @@
-"""make_dj_index.py <audio.rpf> <out.lsix>  - fingerprints of the DJ's own recordings (two speech files in audio.rpf).
+"""make_dj_index.py <audio.rpf> <out.lsix>  - fingerprints of the DJ's own recordings (Back Country's end-of-song lines in audio.rpf).
 
 Each recording is stored as 160-byte Opus packets, each preceded by its length (u16 = 160). Packets that
 follow each other form chains; a key is crc32(previous packet) << 32 | crc32(packet), as the plugin computes
-it while the game decodes. Value: 1 = file A (end-of-song lines), 2 = file B (song intros). Read-only.
+it while the game decodes. Value: 1 = the end-of-song lines. Read-only.
+
+The second range used before (10700529664-10704420864, taken for song intros) is the game's bank of
+vehicle horns and car alarms, not speech: every sound in it is a steady tone. It made the mod mute horns
+and alarms on Custom (issue #13), so it's left out.
 """
 import mmap
 import struct
@@ -10,7 +14,7 @@ import sys
 import zlib
 
 archive, out = sys.argv[1:3]
-FILES = {1: (4803571712, 4811153408), 2: (10700529664, 10704420864)}
+FILES = {1: (4803571712, 4811153408)}
 
 index = {}
 with open(archive, 'rb') as f:
@@ -36,7 +40,16 @@ with open(archive, 'rb') as f:
             else:
                 prev = None
                 p += 1
-        print(f"file {'AB'[tag - 1]}: {packets} packets in {chains} runs")
+        print(f"end-of-song lines: {packets} packets in {chains} runs")
+# Sounds that aren't the DJ but sit among its recordings (horn, alarm, siren): see dj-not-dj.txt.
+import os
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from drop_dj_runs import drop, load_keys
+not_dj = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dj-not-dj.txt')
+if os.path.exists(not_dj):
+    before = len(index)
+    index = drop(index, load_keys(not_dj))
+    print(f"dj-not-dj.txt: {before - len(index)} fingerprint pairs of other sounds left out")
 with open(out, 'wb') as o:
     o.write(b'LSIX' + struct.pack('<II', 1, len(index)))
     for k in sorted(index):
