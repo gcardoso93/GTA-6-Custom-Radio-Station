@@ -101,6 +101,14 @@ uint32_t answer(int which, const uint64_t* entity)
     // Custom may have a game song underneath (game sound keeps the copied station's songs): its name is
     // never shown; whatever plays Custom (car, speaker) gets Custom's own lines.
     const bool player = lo == g_player_lo.load(std::memory_order_relaxed) && hi == g_player_hi.load(std::memory_order_relaxed);
+    // One of your stations that the plugin hasn't switched to yet (just after you change station): the game
+    // song underneath must not show, so the lines stay empty for that moment.
+    if ((lo | hi) && g_station_of) {
+        const uint32_t st = station_of(entity);
+        bool ours = st == kCustomHash;
+        for (int k = 0; k < kMaxExtraStations && !ours; ++k) ours = st == kExtraStationHash[k];
+        if (ours && st != g_song_station.load(std::memory_order_relaxed)) return 0;
+    }
     if (!(lo | hi) || !plays_custom(entity, r)) {
         return r;
     }
