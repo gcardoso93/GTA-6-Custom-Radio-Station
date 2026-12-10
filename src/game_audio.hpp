@@ -40,9 +40,6 @@ void game_feed_set_boost_db(float db);
 void game_feed_flush();
 // Custom is heard right now (your car on Custom, or a speaker near you): its DJ voice is silenced.
 void game_audio_set_custom_playing(bool on);
-// Research for a real station: logs where radio songs' packets come from and saves a few songs' raw
-// packets to `dir` (research-packets-N.bin).
-void game_audio_set_research(bool on, const std::wstring& dir);
 // True if a Custom stream got your music within the last `ms` milliseconds.
 bool game_audio_custom_heard(unsigned ms);
 // For the log: streams replaced and packets of Custom's song that went through unchanged.

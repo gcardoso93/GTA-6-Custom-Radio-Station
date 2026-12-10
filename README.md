@@ -88,6 +88,8 @@ The mod doesn't change any game files or saves; everything happens in memory whi
 - **Speakers in the world** tuned to Custom play your music too; see [Through the game's own sound](#through-the-games-own-sound).
 - **Your own logo** on the wheel: drop a `logo.png` in the mod's folder; see [Your own logo](#your-own-logo).
 - **PlayStation button names** on screen: see [PlayStation button names](#playstation-button-names).
+- **How often other cars play Custom:** change `world_share` in `radio.ini`; see [How often other cars play Custom](#how-often-other-cars-play-custom).
+- **Songs play at the same loudness:** quiet and loud songs are evened out; see [Song loudness](#song-loudness-replaygain).
 - **Turning the car radio off** silences Custom too, and its buttons stop working until the radio is on again.
 - After you **load a save**, the game usually puts your car back on Custom (or the station of yours
   you had) by itself. If it doesn't, pick it on the wheel again.
@@ -189,10 +191,16 @@ before.
 - **Speakers in the world** (portable speakers, stereos, parked cars): tune one to Custom and it plays
   your music. Its menu shows Custom's song, artist and logo, the progress bar and the controls box, and
   the song, pause and scrub controls work there too. Speakers can be tuned to your other stations as
-  well. A speaker more than 40 m away doesn't keep your music running.
-- **No DJ, ads or talk:** Custom plays songs only, and the DJ's lines over song intros and endings are
-  silenced by matching the DJ's recordings (`dj-index.lsix`). The silencer doesn't target dialogue or
-  phone calls; see [Known limitations](#known-limitations) for the shared Back Country recordings.
+  well. With `separate_stations=0`, the configured source button (Square / X by default) or Page Down /
+  Page Up switches Custom's source while the menu shows it. A speaker more than 40 m away doesn't keep
+  your music running.
+- **Cars and places in the world** can play Custom too: drivers and shops pick their station by genre,
+  and with `world_genre=any` (the default) `world_share` percent of them (10) play Custom whatever their
+  taste. Or give Custom one genre (`modern_hip_hop`, ...), or `none` for never. See
+  [How often other cars play Custom](#how-often-other-cars-play-custom).
+- **No DJ, ads or talk:** Custom plays songs only, and the DJ's lines at the end of songs are silenced by
+  matching the DJ's recordings (`dj-index.lsix`). Nothing else is: horns, alarms, sirens, dialogue and
+  phone calls play as usual. See [Known limitations](#known-limitations) for the shared Back Country recordings.
 
 ### YouTube and YouTube Music
 
@@ -294,6 +302,55 @@ Triangle = Y, L1 / R1 = LB / RB, L2 / R2 = LT / RT. You can also write the PlayS
 change buttons in `radio.ini`, for example `pad_next_track=R1+CROSS` (see
 [Controller](#controller-xbox-and-playstation)).
 
+### Song loudness (ReplayGain)
+
+Songs from different sources are often mastered at very different levels: one can be hard to hear while
+the next one blasts. Custom evens this out for your own music and YouTube songs, so every song plays at
+about the same loudness. (Spotify does this itself.)
+
+- If a song has a **ReplayGain tag** (for example from foobar2000, MusicBrainz Picard or Mp3tag), Custom
+  uses it right away.
+- Otherwise Custom **measures the song once**, the way ReplayGain does, on a low-priority thread in the
+  background: the song you're playing first, then the rest of your music folder and your downloaded
+  YouTube songs. The results are kept in `loudness.txt`, so later sessions don't measure again. A song
+  played before it's measured adjusts a moment after it starts.
+- A limiter keeps songs that are turned up from distorting.
+
+Settings in `radio.ini` (close the game, change them, start it again):
+
+- `level_songs=1`: on (the default). `0` = songs play at their own loudness.
+- `level_target=-12`: how loud songs are brought, in LUFS. Higher is louder (`-10`), lower is quieter
+  (`-16`). If Custom sounds quieter than you'd like overall, try `-10`.
+- `level_mode=track`: every song on its own. `album` = songs with album ReplayGain tags keep the loud and
+  quiet songs of their album as the artist made them.
+
+`radio.log` shows each song's loudness and the change, for example
+`level: Song: measured -7.7 LUFS, gain -4.3 dB`.
+
+### How often other cars play Custom
+
+With the in-game sound on (`game_sound=1`, the default), other drivers, shops, bars and parked cars
+sometimes pick Custom and play your music. By default that's about **1 in 10** of the stations they pick.
+To change it:
+
+1. Close the game.
+2. Open `plugins\gta6-custom-radio\radio.ini` in Notepad.
+3. Find the line `world_share=10` and change the number to the percent you want, for example:
+   - `world_share=5`: rarely (about 1 in 20)
+   - `world_share=10`: about 1 in 10 (default)
+   - `world_share=25`: about 1 in 4
+   - `world_share=50`: about half of them
+   - `world_share=100`: every car and place that picks a station
+4. Save the file and start the game.
+
+The change applies to cars and places as they pick a station, so ones already playing keep their station
+for now. Cars and places that are set to one fixed station never switch to Custom.
+
+- **To turn it off:** change `world_genre=any` to **`world_genre=none`**. Only you ever tune to Custom.
+- **To match a genre instead:** set `world_genre` to one of the game's genres, for example
+  `world_genre=modern_hip_hop`. Then only drivers and places that like that genre pick Custom, and
+  `world_share` isn't used. The genres are listed in `radio.ini` above `world_genre`.
+
 ---
 
 ## Settings (`plugins\gta6-custom-radio\radio.ini`)
@@ -319,7 +376,12 @@ with `;` are comments.
 | `button_names` | `auto` | Button names on screen: `auto` (from the controller you use), `playstation` or `xbox`. |
 | `separate_stations` | `1` | In wheel mode, `1` = each music source is its own station on the wheel (folders in `stations\`, Spotify, YouTube links); see [Your stations](#your-stations). `0` = only Custom on the wheel, as in 1.3.1: switch what it plays with X (Square) on the wheel or Page Down / Page Up. |
 | `game_sound` | `1` | In wheel mode, `1` = Custom is played by the game's own sound engine (car, speakers, outside); needs `custom-index.lsix`. `0` = the mod plays it itself (the settings for outside the car, world radios and 3D sound below apply then). |
+| `level_songs` | `1` | Even out how loud songs are (your music and YouTube): ReplayGain tags, otherwise measured once (see [Song loudness](#song-loudness-replaygain)). `0` = off. |
+| `level_target` | `-12` | Loudness songs are brought to, in LUFS. Higher = louder. |
+| `level_mode` | `track` | `track` = every song on its own. `album` = use album ReplayGain tags when a song has them. |
 | `music_boost` | `6` | Extra loudness in dB for Custom through the game's sound (`game_sound=1`), since the game plays radio quieter than the mod's own player. A limiter keeps loud songs from distorting. `0` = none. |
+| `world_genre` | `any` | With `game_sound=1`: passing cars and world radios (shops, bars, parked cars) play Custom too. `any` = whatever their taste, `world_share` percent of the time. A genre (e.g. `modern_hip_hop`) = only those whose taste suits it; `none` = never. The genres are listed in `radio.ini`. |
+| `world_share` | `10` | With `world_genre=any`: percent of the stations the game picks for cars and places that become Custom (0-100). Places and cars set to one fixed station keep it. |
 | `mute_game_radio` | `1` | With `game_sound=0`, `1` turns the car's radio volume down while Custom plays. |
 | `silence_clone` | `1` | With `game_sound=0`: `1` = Custom has no game songs of its own, so only your music plays. Leave on. (With `game_sound=1` the game plays the songs and your music replaces them.) |
 | `play_from_radios`, `radio_range`, `radio_volume` | `1`, `15`, `0.8` | With `game_sound=0`: world radios tuned to Custom play your music from where they stand (range in metres, level next to them). |
@@ -412,6 +474,8 @@ Values: buttons joined with `+`: `RB` `LB` `A` `B` `X` `Y` `UP` `DOWN` `LEFT` `R
 - `plugins\gta6-custom-radio\youtube.txt`: your YouTube links.
 - `plugins\gta6-custom-radio\tools\`: yt-dlp, deno and ffmpeg (only if you use YouTube).
 - `plugins\gta6-custom-radio\cache\`: YouTube songs kept after they play. Safe to delete at any time.
+- `plugins\gta6-custom-radio\loudness.txt`: how loud each song measured (song loudness). Safe to delete:
+  songs are measured again.
 
 `custom-index.lsix` and `dj-index.lsix` come with the mod (it only reads them): fingerprints of the game's
 radio songs and of the DJ's recordings, no audio.

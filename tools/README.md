@@ -11,8 +11,13 @@ Run these from the repository root with your own input paths:
 | Output | Command |
 | --- | --- |
 | Radio-item fingerprints (songs, talk, ads and jingles) | `python tools/make_song_index.py <audio.rpf> <catalog.json> package/plugins/gta6-custom-radio/custom-index.lsix` |
-| Back Country DJ intro and outro fingerprints | `python tools/make_dj_index.py <audio.rpf> package/plugins/gta6-custom-radio/dj-index.lsix` |
+| Back Country DJ end-of-song line fingerprints | `python tools/make_dj_index.py <audio.rpf> package/plugins/gta6-custom-radio/dj-index.lsix` |
 | Compiled station names, hashes and item lookup | `python tools/make_station_table.py <catalog.json> src/station_table.inc` |
+
+`make_dj_index.py` only reads Back Country's end-of-song lines. The area once used for song intros
+is the game's bank of vehicle horns and car alarms (steady tones, no speech), which made the mod mute
+horns and alarms on Custom. `tools/dj-not-dj.txt` and `drop_dj_runs.py` can still leave out any single
+recording that turns out not to be the DJ.
 
 Use matching `audio.rpf` and `catalog.json` files. The song-index generator also needs the
 research `song_index` module and its `native` helper on `PYTHONPATH`. The catalog and those

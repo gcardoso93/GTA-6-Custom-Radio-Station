@@ -6,7 +6,9 @@
 
 #include "tags.hpp"
 
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -155,6 +157,79 @@ std::string id3_text(const uint8_t* p, size_t n)
     return out;
 }
 
+// ---- ReplayGain values ---------------------------------------------------------------------
+bool upper_is(const std::string& s, const char* key)
+{
+    const size_t n = strlen(key);
+    if (s.size() != n) return false;
+    for (size_t i = 0; i < n; ++i) {
+        char c = s[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if (c != key[i]) return false;
+    }
+    return true;
+}
+
+// "-6.53 dB", "+2.1dB", "3,2 dB": the number at the start. NaN when there is none.
+float parse_db(const std::string& v)
+{
+    std::string s;
+    for (char c : v) s += c == ',' ? '.' : c;
+    const char* p = s.c_str();
+    while (*p == ' ') ++p;
+    char* end = nullptr;
+    const double d = strtod(p, &end);
+    if (end == p || !std::isfinite(d) || d < -60 || d > 60) return std::numeric_limits<float>::quiet_NaN();
+    return (float)d;
+}
+
+// Fills the ReplayGain fields from one key = value pair (Vorbis comment or ID3 TXXX). True if it was one.
+bool replaygain_value(const std::string& key, const std::string& value, TrackTags& t)
+{
+    if (upper_is(key, "REPLAYGAIN_TRACK_GAIN")) { if (std::isnan(t.rg_track)) t.rg_track = parse_db(value); return true; }
+    if (upper_is(key, "REPLAYGAIN_ALBUM_GAIN")) { if (std::isnan(t.rg_album)) t.rg_album = parse_db(value); return true; }
+    // Opus: Q7.8 fixed-point dB relative to -23 LUFS, i.e. 5 dB below ReplayGain's -18 LUFS reference.
+    const bool r128t = upper_is(key, "R128_TRACK_GAIN"), r128a = upper_is(key, "R128_ALBUM_GAIN");
+    if (r128t || r128a) {
+        char* end = nullptr;
+        const long q = strtol(value.c_str(), &end, 10);
+        if (end != value.c_str() && q >= -32768 && q <= 32767) {
+            const float db = (float)q / 256.0f + 5.0f;
+            float& dst = r128t ? t.rg_track : t.rg_album;
+            if (std::isnan(dst)) dst = db;
+        }
+        return true;
+    }
+    return false;
+}
+
+// TXXX body: encoding byte, description, value (each terminated in the frame's encoding).
+void id3_txxx(const uint8_t* p, size_t n, TrackTags& t)
+{
+    if (n < 2) return;
+    const uint8_t enc = p[0];
+    const uint8_t* s = p + 1;
+    const size_t m = n - 1;
+    size_t split = m, skip = 1;
+    if (enc == 0 || enc == 3) {
+        for (size_t i = 0; i < m; ++i)
+            if (s[i] == 0) { split = i; break; }
+    } else if (enc == 1 || enc == 2) {
+        skip = 2;
+        for (size_t i = 0; i + 1 < m; i += 2)
+            if (s[i] == 0 && s[i + 1] == 0) { split = i; break; }
+    } else {
+        return;
+    }
+    if (split >= m) return;
+    // Decode each part as a text frame of its own (encoding byte + text).
+    std::vector<uint8_t> a(1 + split), b(1 + (m - split - skip));
+    a[0] = b[0] = enc;
+    memcpy(a.data() + 1, s, split);
+    memcpy(b.data() + 1, s + split + skip, m - split - skip);
+    replaygain_value(id3_text(a.data(), a.size()), id3_text(b.data(), b.size()), t);
+}
+
 void id3_unsync(std::vector<uint8_t>& b)
 {
     size_t w = 0;
@@ -235,10 +310,12 @@ uint32_t parse_id3v2(FILE* f, long long at, TrackTags& t)
             if (!memcmp(fh, "TT2", 3)) want = "T";
             else if (!memcmp(fh, "TP1", 3)) want = "A";
             else if (!memcmp(fh, "TP2", 3)) want = "B";
+            else if (!memcmp(fh, "TXX", 3)) want = "X";
         } else {
             if (!memcmp(fh, "TIT2", 4)) want = "T";
             else if (!memcmp(fh, "TPE1", 4)) want = "A";
             else if (!memcmp(fh, "TPE2", 4)) want = "B";
+            else if (!memcmp(fh, "TXXX", 4)) want = "X";
         }
         if (!want || fsize == 0 || fsize > kMaxFrame) continue;
 
@@ -257,6 +334,7 @@ uint32_t parse_id3v2(FILE* f, long long at, TrackTags& t)
         std::vector<uint8_t> buf(fsize - skip);
         if (!b.read(data + skip, buf.data(), (uint32_t)buf.size())) continue;
         if (frame_unsync) id3_unsync(buf);
+        if (want[0] == 'X') { id3_txxx(buf.data(), buf.size(), t); continue; }
         const std::string v = id3_text(buf.data(), buf.size());
         if (want[0] == 'T' && t.title.empty()) t.title = v;
         else if (want[0] == 'A' && t.artist.empty()) t.artist = v;
@@ -317,6 +395,7 @@ void parse_vorbis_comments(const uint8_t* p, size_t n, TrackTags& t)
         if (key_is(c, eq, "TITLE")) add_value(title, v);
         else if (key_is(c, eq, "ARTIST")) add_value(artist, v);
         else if (key_is(c, eq, "ALBUMARTIST") || key_is(c, eq, "ALBUM ARTIST")) add_value(album_artist, v);
+        else replaygain_value(std::string((const char*)c, eq), v, t);
     }
     if (t.title.empty()) t.title = title;
     if (t.artist.empty()) t.artist = artist.empty() ? album_artist : artist;
