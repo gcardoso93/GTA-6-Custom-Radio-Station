@@ -148,6 +148,8 @@ struct Stream {
     uint32_t reject_logged = 0;      // the item whose "not Custom's" reason was logged
     bool provisional = false;        // taken as Custom's next song before it's recognized (see g_end)
     unsigned long long prov_ms = 0;
+    unsigned long long start_ms = 0; // its first packet
+    bool handed_over = false;        // Custom's stream that stopped: its place went to the next song
     uint64_t gap = 0;                // frames of silence in a row: your music wasn't there in time
     uint64_t gap_flush = 0;          // g_flush_at when the gap began (a new song or skip isn't a stutter)
 };
@@ -240,15 +242,18 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         return hr;
     }
     const unsigned long long now_ms = GetTickCount64();
-    // A new stream right after Custom's ended: the game's next song. Play your music on it at once, from
-    // where the last one stopped; it's checked below and given back if it isn't Custom's song.
-    if (s.packets == 0 && !s.custom) {
+    if (s.packets == 0) s.start_ms = now_ms;
+    // A new stream around when Custom's ended: the game's next song. Play your music on it at once, from
+    // where the last one stopped; it's checked below and given back if it isn't Custom's song. The game
+    // may start the next song a moment before the last one ends, so a stream up to 1 s old still counts.
+    if (!s.custom && !s.dj && !s.ever_item && !s.prov_ms && now_ms - s.start_ms < kEndWindowMs) {
         if (!g_end.valid) {
             // The game may not say a stream ended: a Custom stream that stopped getting packets counts too.
-            for (const auto& kv : g_streams)
-                if (kv.second.custom && !kv.second.provisional && kv.second.cursor_set &&
+            for (auto& kv : g_streams)
+                if (kv.second.custom && !kv.second.provisional && !kv.second.handed_over && kv.second.cursor_set &&
                     now_ms - kv.second.last_ms >= 150 && now_ms - kv.second.last_ms < kEndWindowMs) {
                     g_end = {true, kv.second.last_ms, kv.second.cursor};
+                    kv.second.handed_over = true;
                     break;
                 }
         }
@@ -298,6 +303,24 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 if (custom != was && g_log)
                     g_log("game-sound: a stream %s Custom's song (%s, %.1f s)", custom ? "plays" : "no longer plays",
                           kCatalog[item - 1].title, kCatalog[item - 1].seconds);
+                // Recognized as Custom's without being carried over: still go on from where Custom's last
+                // stream stopped, if that was just now, instead of a fresh place in your music.
+                if (custom && !was && !s.cursor_set && g_end.valid && now_ms - g_end.ms < kEndWindowMs) {
+                    s.cursor = g_end.cursor;
+                    s.cursor_set = true;
+                    g_end.valid = false;
+                    if (g_log && s_change_logs.fetch_sub(1) > 0)
+                        g_log("game-sound: the game moved to its next song (%s); recognized after %u packets, your music "
+                              "goes on from where it was", kCatalog[item - 1].title, s.packets);
+                } else if (custom && !was && g_log) {
+                    unsigned long long last = 0;   // Custom's other streams: when they last played
+                    for (const auto& kv : g_streams)
+                        if (&kv.second != &s && kv.second.custom && !kv.second.provisional) last = (std::max)(last, kv.second.last_ms);
+                    // Only right after Custom's last song (a song change), not when you tune in.
+                    if (last && now_ms - last < 2000 && s_change_logs.fetch_sub(1) > 0)
+                        g_log("game-sound: not carried over: %s recognized after %u packets (%llu ms); Custom's last stream "
+                              "played %llu ms ago", kCatalog[item - 1].title, s.packets, now_ms - s.start_ms, now_ms - last);
+                }
                 s.custom = custom;
                 s.item = item;
                 s.ever_item = true;
