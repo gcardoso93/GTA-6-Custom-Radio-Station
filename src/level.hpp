@@ -24,8 +24,13 @@ struct LevelConfig {
 };
 
 void level_start(LogFn log, const std::wstring& data_dir, const LevelConfig& cfg, std::vector<std::wstring> files);
+// Songs added to the music folder while the game runs: measured in the background like the others.
+void level_add_files(const std::vector<std::wstring>& files);
 void level_stop();
-bool level_on();
+// Publish without touching decoders/files. Each new song captures one coherent config, including
+// future gain polls for that song, so edits do not jump the volume mid-track.
+void level_configure(const LevelConfig& cfg);
+LevelConfig level_track_config();
 
 // Key of a song: "f:<path>" for a file, "yt:<id>" for a YouTube song.
 std::string level_key_file(const std::wstring& path);
@@ -33,7 +38,7 @@ std::string level_key_youtube(const std::string& id);
 
 // The gain for a song in dB, and a few words on where it comes from (for the log). False when it isn't
 // known yet: the song is then measured before any other (call again later). tags may be null (YouTube).
-bool level_gain(const std::string& key, const TrackTags* tags, float* db, std::string* why);
+bool level_gain(const LevelConfig& cfg, const std::string& key, const TrackTags* tags, float* db, std::string* why);
 
 // YouTube songs known to the player: the downloaded ones are measured in the background.
 void level_note_youtube(const std::vector<std::string>& ids);

@@ -509,6 +509,90 @@ void parse_wav(FILE* f, long long fsize, TrackTags& t)
     if (t.artist.empty()) t.artist = artist;
 }
 
+// ---- MP4 / M4A: moov > udta > meta > ilst (the iTunes-style tags every tagger writes) -----------------
+struct Mp4Box {
+    long long start = 0, body = 0, end = 0;   // box start, contents, end (file offsets)
+    char type[5] = {};
+};
+
+// Reads the box header at pos (inside a parent ending at limit). False at the end or when it's damaged.
+bool mp4_box(FILE* f, long long pos, long long limit, Mp4Box& b)
+{
+    uint8_t h[16];
+    if (pos + 8 > limit || !read_at(f, pos, h, 8)) return false;
+    unsigned long long size = be32(h);
+    long long body = pos + 8;
+    if (size == 1) {   // 64-bit size
+        if (pos + 16 > limit || !read_at(f, pos + 8, h + 8, 8)) return false;
+        size = (unsigned long long)be32(h + 8) << 32 | be32(h + 12);
+        body = pos + 16;
+    } else if (size == 0) {
+        size = (unsigned long long)(limit - pos);   // to the end of the parent
+    }
+    if (size < (unsigned long long)(body - pos) || pos + (long long)size > limit) return false;
+    b.start = pos;
+    b.body = body;
+    b.end = pos + (long long)size;
+    memcpy(b.type, h + 4, 4);
+    return true;
+}
+
+bool mp4_find(FILE* f, long long from, long long limit, const char* type, Mp4Box& out)
+{
+    Mp4Box b;
+    for (long long pos = from; mp4_box(f, pos, limit, b); pos = b.end) {
+        if (!memcmp(b.type, type, 4)) { out = b; return true; }
+        if (b.end <= pos) break;
+    }
+    return false;
+}
+
+// The text in a 'data' box: 4 bytes type (1 = UTF-8, 2 = UTF-16BE), 4 bytes locale, then the value.
+std::string mp4_data_text(FILE* f, const Mp4Box& data)
+{
+    const long long n = data.end - data.body;
+    if (n < 8 || n - 8 > (long long)kMaxFrame) return {};
+    std::vector<uint8_t> v((size_t)n);
+    if (!read_at(f, data.body, v.data(), (size_t)n)) return {};
+    const uint32_t type = be32(v.data()) & 0xFFFFFF;
+    if (type == 2) return from_utf16(v.data() + 8, (size_t)n - 8, true);
+    return from_8bit(v.data() + 8, (size_t)n - 8);
+}
+
+void parse_mp4(FILE* f, long long fsize, TrackTags& t)
+{
+    Mp4Box moov, udta, meta, ilst;
+    if (!mp4_find(f, 0, fsize, "moov", moov)) return;
+    if (!mp4_find(f, moov.body, moov.end, "udta", udta)) return;
+    if (!mp4_find(f, udta.body, udta.end, "meta", meta)) return;
+    // 'meta' is a "full box" (4 bytes of version and flags first) in MP4 files, a plain box in QuickTime ones.
+    if (!mp4_find(f, meta.body + 4, meta.end, "ilst", ilst) && !mp4_find(f, meta.body, meta.end, "ilst", ilst)) return;
+    std::string title, artist, album_artist;
+    Mp4Box item;
+    for (long long pos = ilst.body; mp4_box(f, pos, ilst.end, item); pos = item.end) {
+        const uint8_t* ty = reinterpret_cast<const uint8_t*>(item.type);
+        Mp4Box data;
+        if (!memcmp(item.type, "----", 4)) {
+            // Freeform: 'mean' (com.apple.iTunes), 'name' (e.g. replaygain_track_gain), 'data'.
+            Mp4Box name;
+            if (!mp4_find(f, item.body, item.end, "name", name) || !mp4_find(f, item.body, item.end, "data", data)) continue;
+            const long long nl = name.end - name.body;
+            if (nl < 4 || nl > 256) continue;
+            std::vector<uint8_t> nb((size_t)nl);
+            if (!read_at(f, name.body, nb.data(), (size_t)nl)) continue;
+            const std::string key((const char*)nb.data() + 4, (size_t)nl - 4);   // after version + flags
+            replaygain_value(key, mp4_data_text(f, data), t);
+            continue;
+        }
+        if (!mp4_find(f, item.body, item.end, "data", data)) continue;
+        if (ty[0] == 0xA9 && !memcmp(item.type + 1, "nam", 3)) add_value(title, mp4_data_text(f, data));
+        else if (ty[0] == 0xA9 && !memcmp(item.type + 1, "ART", 3)) add_value(artist, mp4_data_text(f, data));
+        else if (!memcmp(item.type, "aART", 4)) add_value(album_artist, mp4_data_text(f, data));
+    }
+    if (t.title.empty()) t.title = title;
+    if (t.artist.empty()) t.artist = artist.empty() ? album_artist : artist;
+}
+
 } // namespace
 
 bool read_tags(FILE* f, TrackTags& out)
@@ -523,6 +607,7 @@ bool read_tags(FILE* f, TrackTags& out)
     if (!memcmp(m, "fLaC", 4)) parse_flac(f, 0, fsize, out);
     else if (!memcmp(m, "OggS", 4)) parse_ogg(f, fsize, out);
     else if (!memcmp(m, "RIFF", 4) && !memcmp(m + 8, "WAVE", 4)) parse_wav(f, fsize, out);
+    else if (!memcmp(m + 4, "ftyp", 4)) parse_mp4(f, fsize, out);
     else {
         // MP3 (or a FLAC with an ID3v2 tag in front of it).
         const uint32_t len = parse_id3v2(f, 0, out);

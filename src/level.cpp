@@ -5,6 +5,7 @@
 #include "youtube.hpp"
 
 #include <windows.h>
+#include <objbase.h>
 
 #include <algorithm>
 #include <cmath>
@@ -53,6 +54,9 @@ struct Entry {
 };
 
 LogFn g_log = nullptr;
+// Separate from the work/cache lock: publishing menu settings never waits for file I/O.
+std::mutex g_cfg_mu;
+std::condition_variable g_cfg_cv;
 LevelConfig g_cfg;
 std::wstring g_cache_path;
 std::mutex g_mu;
@@ -64,8 +68,7 @@ std::set<std::string> g_queued;         // in either queue
 std::vector<std::string> g_waiting_yt;  // YouTube songs still downloading
 std::set<std::string> g_failed;         // couldn't be read: don't try again this session
 std::thread g_thread;
-std::atomic<bool> g_stop{false};
-std::atomic<bool> g_running{false};
+std::atomic<bool> g_stop{true};
 
 bool is_file_key(const std::string& k) { return k.rfind("f:", 0) == 0; }
 std::wstring key_path(const std::string& k) { return widen(k.substr(2)); }
@@ -113,7 +116,7 @@ void save_entry(const std::string& key, const Entry& e)
     }
 }
 
-float clamp_db(double db) { return (float)std::clamp(db, -24.0, (double)g_cfg.max_boost); }
+float clamp_db(double db, const LevelConfig& cfg) { return (float)std::clamp(db, -24.0, (double)cfg.max_boost); }
 
 void queue(const std::string& key, bool first)
 {
@@ -131,30 +134,21 @@ void queue(const std::string& key, bool first)
 void worker(std::vector<std::wstring> files)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
-    // Which songs need measuring: no ReplayGain tag, nothing measured (or the file changed since).
-    {
-        size_t tagged = 0, known = 0, todo = 0;
-        for (const std::wstring& f : files) {
-            if (g_stop) return;
-            TrackTags t;
-            if (FILE* fp = _wfopen(f.c_str(), L"rb")) { read_tags(fp, t); fclose(fp); }
-            const bool tag = !std::isnan(t.rg_track) || (g_cfg.album && !std::isnan(t.rg_album));
-            if (tag) { ++tagged; continue; }
-            const std::string key = level_key_file(f);
-            std::lock_guard<std::mutex> lk(g_mu);
-            if (cached(key)) { ++known; continue; }
-            queue(key, false);
-            ++todo;
-        }
-        if (g_log)
-            g_log("level: %zu music files: %zu with ReplayGain tags, %zu measured before, %zu to measure in the background",
-                  files.size(), tagged, known, todo);
-    }
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);   // MP4 files are decoded by Media Foundation (COM)
+    struct ComDone { ~ComDone() { CoUninitialize(); } } com_done;
+    level_add_files(files);
 
     size_t done = 0, failed = 0;
     unsigned long long started = 0, last_yt_check = 0;
     bool reported = true;
     while (!g_stop) {
+        bool album;
+        {
+            std::unique_lock<std::mutex> lk(g_cfg_mu);
+            g_cfg_cv.wait(lk, [] { return g_stop || g_cfg.on; });
+            if (g_stop) break;
+            album = g_cfg.album;
+        }
         std::string key;
         bool first = false;
         {
@@ -177,7 +171,9 @@ void worker(std::vector<std::wstring> files)
                           (GetTickCount64() - started) / 1000.0, failed ? " (some couldn't be read)" : "");
                     reported = true;
                 }
-                g_cv.wait_for(lk, std::chrono::seconds(5));
+                g_cv.wait_for(lk, std::chrono::seconds(5), [] {
+                    return g_stop || !g_first.empty() || !g_background.empty();
+                });
                 continue;
             }
             first = !g_first.empty();
@@ -185,6 +181,11 @@ void worker(std::vector<std::wstring> files)
             (first ? g_first : g_background).pop_front();
             g_queued.erase(key);
             if (cached(key)) continue;
+        }
+        if (!first && is_file_key(key)) {
+            TrackTags t;
+            if (FILE* fp = _wfopen(key_path(key).c_str(), L"rb")) { read_tags(fp, t); fclose(fp); }
+            if (!std::isnan(t.rg_track) || (album && !std::isnan(t.rg_album))) continue;
         }
         if (!first && reported) { reported = false; started = GetTickCount64(); done = 0; failed = 0; }
         // YouTube: only a downloaded song can be measured.
@@ -227,43 +228,73 @@ void worker(std::vector<std::wstring> files)
 std::string level_key_file(const std::wstring& path) { return "f:" + narrow(path); }
 std::string level_key_youtube(const std::string& id) { return "yt:" + id; }
 
-bool level_on() { return g_running.load(); }
+void level_configure(const LevelConfig& cfg)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mu);
+        g_cfg = cfg;
+    }
+    g_cfg_cv.notify_one();
+}
+
+LevelConfig level_track_config()
+{
+    std::lock_guard<std::mutex> lk(g_cfg_mu);
+    auto cfg = g_cfg;
+    if (g_stop) cfg.on = false;
+    return cfg;
+}
 
 void level_start(LogFn log, const std::wstring& data_dir, const LevelConfig& cfg, std::vector<std::wstring> files)
 {
     g_log = log;
-    g_cfg = cfg;
-    if (!cfg.on) {
-        if (log) log("level: off (level_songs=0): songs play at their own loudness");
-        return;
-    }
     g_cache_path = data_dir + L"\\loudness.txt";
-    load_cache();
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_cache.clear(); g_first.clear(); g_background.clear(); g_queued.clear();
+        g_waiting_yt.clear(); g_failed.clear();
+        load_cache();
+    }
+    level_configure(cfg);
     g_stop = false;
-    g_running = true;
-    if (log)
+    if (log && cfg.on)
         log("level: songs evened out to %.0f LUFS (%s gain first, at most +%.0f dB)", cfg.target,
             cfg.album ? "album" : "track", cfg.max_boost);
+    else if (log)
+        log("level: off (level_songs=0): songs play at their own loudness");
     g_thread = std::thread(worker, std::move(files));
+}
+
+void level_add_files(const std::vector<std::wstring>& files)
+{
+    for (const std::wstring& f : files) {
+        if (g_stop) return;
+        const auto key = level_key_file(f);
+        std::lock_guard<std::mutex> lk(g_mu);
+        queue(key, false);
+    }
 }
 
 void level_stop()
 {
-    g_stop = true;
+    {
+        std::scoped_lock lk(g_cfg_mu, g_mu);
+        g_stop = true;
+    }
+    g_cfg_cv.notify_all();
     g_cv.notify_all();
     if (g_thread.joinable()) g_thread.join();
-    g_running = false;
 }
 
-bool level_gain(const std::string& key, const TrackTags* tags, float* db, std::string* why)
+bool level_gain(const LevelConfig& cfg, const std::string& key, const TrackTags* tags, float* db, std::string* why)
 {
-    if (!g_running) return false;
+    if (!cfg.on || g_stop) return false;
     char buf[96];
     if (tags) {
-        const float rg = g_cfg.album && !std::isnan(tags->rg_album) ? tags->rg_album : tags->rg_track;
-        const bool album = g_cfg.album && !std::isnan(tags->rg_album);
+        const bool album = cfg.album && !std::isnan(tags->rg_album);
+        const float rg = album ? tags->rg_album : tags->rg_track;
         if (!std::isnan(rg)) {
-            *db = clamp_db(rg + (g_cfg.target - kReplayGainRef));
+            *db = clamp_db(rg + (cfg.target - kReplayGainRef), cfg);
             snprintf(buf, sizeof buf, "ReplayGain %s tag %+.1f dB", album ? "album" : "track", rg);
             *why = buf;
             return true;
@@ -271,7 +302,7 @@ bool level_gain(const std::string& key, const TrackTags* tags, float* db, std::s
     }
     std::lock_guard<std::mutex> lk(g_mu);
     if (const Entry* e = cached(key)) {
-        *db = e->lufs <= -70 ? 0.0f : clamp_db(g_cfg.target - e->lufs);
+        *db = e->lufs <= -70 ? 0.0f : clamp_db(cfg.target - e->lufs, cfg);
         snprintf(buf, sizeof buf, "measured %.1f LUFS", e->lufs);
         *why = buf;
         return true;
@@ -283,15 +314,11 @@ bool level_gain(const std::string& key, const TrackTags* tags, float* db, std::s
 
 void level_note_youtube(const std::vector<std::string>& ids)
 {
-    if (!g_running) return;
+    if (g_stop) return;
     std::lock_guard<std::mutex> lk(g_mu);
     for (const std::string& id : ids) {
         const std::string key = level_key_youtube(id);
-        if (cached(key)) continue;
-        std::wstring path;
-        if (yt_cached(id, path)) queue(key, false);
-        else if (std::find(g_waiting_yt.begin(), g_waiting_yt.end(), key) == g_waiting_yt.end())
-            g_waiting_yt.push_back(key);
+        if (!cached(key)) queue(key, false);
     }
 }
 

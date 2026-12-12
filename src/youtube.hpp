@@ -34,19 +34,32 @@ struct YtConfig {
 void yt_start(LogFn log, const YtConfig& cfg, std::vector<std::string> urls,
               std::function<void(int, std::vector<YtTrack>)> on_list);
 void yt_stop();
+bool yt_started();
+// Reads one more link after the ones above (e.g. added in game); done(tracks, name) runs on the
+// background thread when it's read: an empty list = it failed. name = the playlist's / video's title.
+// Needs yt_start first (an empty url list is fine).
+void yt_add(const std::string& url, std::function<void(std::vector<YtTrack>, std::string)> done, bool retry_tools=false);
 
+// Independent of the downloader: resizing an existing cache never starts a network job.
+void yt_cache_init(const std::wstring& dir,int mb);
+void yt_set_cache_limit(int mb);
+void yt_pin_cache(const std::string& id,bool pin);
 bool yt_tools_ready();
 // A finished cached copy of the song, if there is one.
 bool yt_cached(const std::string& id, std::wstring& path);
 // Queue songs for the disk cache (the current one first). Ignored when caching is off.
 void yt_prefetch(const std::vector<std::string>& ids);
+// True while the song is being downloaded to the cache, or waits its turn to be.
+bool yt_downloading(const std::string& id);
 
 // ffmpeg decoding a cached file, or a YouTube page (yt-dlp downloads it into ffmpeg), to 48 kHz
 // stereo s16 PCM on a pipe. YouTube refuses ffmpeg fetching the audio URL by itself (403).
 class PcmProcess {
 public:
     ~PcmProcess() { stop(); }
-    bool start(const std::string& input, double start_seconds, bool is_page);
+    // background: measuring, not playing; runs at the lowest priority so it never holds up the song
+    // that plays.
+    bool start(const std::string& input, double start_seconds, bool is_page, bool background = false);
     // False while a download is starting and there is no sound yet (read() would wait for it).
     bool ready();
     // Throws away up to `frames` frames that have already arrived, without waiting (counts them off).

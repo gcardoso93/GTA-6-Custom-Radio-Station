@@ -6,6 +6,7 @@
 #pragma once
 
 #include <string>
+#include "spotify_selection.hpp"
 
 namespace fm {
 
@@ -19,6 +20,7 @@ struct SpotifyConfig {
 };
 
 struct SpotifyState {
+    bool desktop_spotify = false;  // the selected SMTC session belongs to the capturable desktop app
     bool found = false;            // a player session is open
     bool playing = false;
     std::string title, artist;
@@ -29,6 +31,9 @@ struct SpotifyState {
 
 void spotify_start(LogFn log, const SpotifyConfig& cfg);
 void spotify_stop();
+void spotify_window_closed(); // ask the controller or helper to release its mixer leases
+void spotify_set_available(bool spotify, bool apple);
+void spotify_set_preferences(const std::string& player, bool launch);
 
 // Called by the engine while Spotify is Custom's source.
 // Which app is Custom's source: 0 = none (the last one is paused, volume restored), 1 = Spotify,

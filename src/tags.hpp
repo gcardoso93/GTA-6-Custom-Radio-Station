@@ -1,7 +1,8 @@
 // tags.hpp  --  read song title / artist from music file tags (no game code, no Windows code).
 //
 // Supported: MP3 (ID3v2.2/2.3/2.4, ID3v1), FLAC (Vorbis comment block), OGG Vorbis (comment
-// header), WAV (RIFF LIST/INFO and an embedded "id3 " chunk). Text comes back as UTF-8.
+// header), WAV (RIFF LIST/INFO and an embedded "id3 " chunk), MP4 / M4A (iTunes-style ilst tags).
+// Text comes back as UTF-8.
 // Also reads ReplayGain values from the same tags.
 #pragma once
 

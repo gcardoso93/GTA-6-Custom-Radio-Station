@@ -123,6 +123,53 @@ uint8_t* find_game_base()
 
 namespace {
 
+// Xbox 1.0.2.1 HUD layout (also used by LarpCity's mouse support).
+// The same read-only HUD table names the quick-select and pause components.
+// Never retain a component across ticks.
+WheelHud read_component(uintptr_t manager, uintptr_t state_method, uint32_t component)
+{
+    struct Entry { uint32_t name, unused; uintptr_t object; };
+    static_assert(sizeof(Entry)==16);
+    const auto entries=rq(manager+0x20);
+    const unsigned count=rd16(manager+0x28);
+    if(entries<0x10000 || !count || count>4096)return WheelHud::unknown;
+    unsigned first=0, end=count;
+    while(first<end){
+        const auto i=first+(end-first)/2;
+        Entry entry{};
+        if(!rd(entries+i*sizeof(Entry),&entry,sizeof(entry)))return WheelHud::unknown;
+        if(entry.name<component){first=i+1;continue;}
+        if(entry.name>component){end=i;continue;}
+        const auto methods=rq(entry.object);
+        if(!methods || rq(methods+0x28)!=state_method)return WheelHud::unknown;
+
+        // Flags, suppression count and lifecycle state must all be readable.
+        struct Display { uint32_t flags; uint16_t suppressed; uint8_t state, pad; } display{};
+        static_assert(sizeof(Display)==8);
+        if(!rd(entry.object+0x34,&display,sizeof(display)) ||
+           rq(manager+0x20)!=entries || rd16(manager+0x28)!=count)
+            return WheelHud::unknown;
+        const bool hidden=(display.flags & 3u)==1;
+        return display.state==2 && !display.suppressed && !hidden
+            ? WheelHud::shown : WheelHud::hidden;
+    }
+    return WheelHud::unknown;
+}
+} // namespace
+
+WheelHud hud_component(uint32_t component)
+{
+    // Use the already identified image; never start a scan during a frame.
+    const auto image=reinterpret_cast<uintptr_t>(g_base);
+    if(!image)return WheelHud::unknown;
+    const auto manager=rq(image+0x0999abd8);
+    if(!manager)return WheelHud::unknown;
+    return read_component(manager,image+0x04df8430,component);
+}
+WheelHud quick_select_hud(){return hud_component(0x2c790e9c);}
+bool pause_hud_visible(){return hud_component(0x01c46ad2)==WheelHud::shown;}
+
+namespace {
 struct Known {
     const std::vector<uint32_t>* hashes;
     uint32_t cur;

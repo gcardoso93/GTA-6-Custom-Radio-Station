@@ -33,6 +33,10 @@ constexpr unsigned kRate = 48000;                  // the game's decode rate
 constexpr size_t kRing = kRate * 4;                // 4 s of your music, stereo
 constexpr uint64_t kLead = kRate * 35 / 100;       // a new stream starts this far behind the newest sample
 constexpr uint64_t kTooOld = kRate * 2;            // a stream further behind than this jumps forward
+// Spotify through the game comes in live, exactly as fast as it plays, while the game decodes ahead of
+// what you hear: a live source starts further behind so the game never reads past the newest sample.
+constexpr uint64_t kLeadLive = kRate * 80 / 100;
+std::atomic<bool> g_live{false};
 constexpr float kSameLength = 0.2f;                // seconds
 constexpr uint8_t kCustomSource = 1;               // Custom's songs come from radio_back_country
 
@@ -111,8 +115,6 @@ std::atomic<float> g_station_len[kStations];
 
 std::atomic<unsigned long long> g_custom_song_ms{0};   // when Custom's current song started (tick time)
 std::atomic<bool> g_custom_playing{false};              // Custom is heard (your car or a speaker near you)
-std::atomic<unsigned long long> g_flush_ms{0};          // when the last new song / skip / station switch began
-std::atomic<int> g_our_cat{-1};                         // catalog station of the songs ours play (diagnostics)
 std::atomic<long long> g_dj_muted{0};
 
 // Test builds: every packet that matches the DJ list goes to dj-matches.txt, so recordings that aren't the
@@ -160,6 +162,7 @@ std::mutex g_ring_mu;
 std::vector<float> g_ring(kRing * 2);
 uint64_t g_written = 0;            // frames written so far
 uint64_t g_flush_at = 0;           // frame where the newest song / skip starts
+std::atomic<unsigned long long> g_quiet_until{0};   // a skip / source change: its short gap isn't noted
 unsigned g_in_rate = 0;
 double g_in_pos = 1.0;             // resampler read position in g_work
 std::vector<float> g_work;         // last 3 input frames, then the new ones (stereo)
@@ -177,29 +180,13 @@ struct Stream {
     bool dj_noted = false;           // "left alone" logged once
     unsigned long long last_ms = 0;  // last packet
     bool ever_item = false;
-    uint32_t reject_logged = 0;      // the item whose "not Custom's" reason was logged
-    bool provisional = false;        // taken as Custom's next song before it's recognized (see g_end)
-    unsigned long long prov_ms = 0;
-    unsigned long long start_ms = 0; // its first packet
-    bool handed_over = false;        // Custom's stream that stopped: its place went to the next song
-    uint64_t gap = 0;                // frames of silence in a row: your music wasn't there in time
-    uint64_t gap_flush = 0;          // g_flush_at when the gap began (a new song or skip isn't a stutter)
+    uint64_t short_frames = 0;       // frames in a row the music ran out (nothing new to play)
+    bool refill = false;             // ran out: silent until some music is buffered again
 };
+unsigned long long g_refill_note_ms = 0;
+unsigned g_refills = 0;
 std::mutex g_st_mu;
 std::unordered_map<uint64_t, Stream> g_streams;   // key: connection handle ^ stream id
-// Where Custom's last stream ended (under g_st_mu). Every few minutes the game moves on to its next song:
-// the new stream picks up your music right there, before it's recognized, so the music doesn't stutter.
-struct StreamEnd { bool valid = false; unsigned long long ms = 0; uint64_t cursor = 0; };
-StreamEnd g_end;
-// Diagnostics: when Custom's last stream stopped, and why (a song change that wasn't carried over).
-unsigned long long g_custom_stop_ms = 0;
-uint32_t g_custom_stop_item = 0;
-const char* g_custom_stop_how = "";
-constexpr unsigned long long kEndWindowMs = 1000;   // a new stream this soon after is taken as the next song
-// Not recognized as Custom's song by then: it isn't. The next song is usually recognized within 1-7 packets
-// (30 ms), sometimes only after about 25 (300 ms); a stream of another station (switching stations right
-// then) gets at most this much of your music.
-constexpr unsigned long long kProvisionalMs = 600;
 std::atomic<unsigned long long> g_last_heard{0};
 std::atomic<long long> g_replaced{0}, g_missed{0};
 
@@ -216,53 +203,55 @@ bool seh_zero(void* dst, size_t n)
 }
 
 // Writes `frames` of your music for this stream into the game's decoded buffer.
-// quiet: the stream is coming back after a pause, so falling behind is expected.
-void fill(Stream& s, float* out, uint32_t frames, uint32_t ch, bool quiet)
+void fill(Stream& s, float* out, uint32_t frames, uint32_t ch)
 {
     static thread_local std::vector<float> tmp;
     tmp.assign((size_t)frames * ch, 0.0f);
-    uint64_t ended_gap = 0, jumped = 0;
     {
         std::lock_guard<std::mutex> lk(g_ring_mu);
         const uint64_t w = g_written;
-        if (s.cursor_set && s.cursor + kTooOld < w && !quiet) jumped = w - s.cursor;
+        const uint64_t lead = g_live.load() ? kLeadLive : kLead;
         if (!s.cursor_set || s.cursor + kTooOld < w || s.cursor > w) {
-            s.cursor = w > kLead ? w - kLead : 0;
+            s.cursor = w > lead ? w - lead : 0;
             s.cursor_set = true;
+            s.refill = false;
         }
         if (s.cursor < g_flush_at) s.cursor = g_flush_at;   // skipped: the old audio is not played out
+        // After running out: stay silent until half the lead is buffered again. Reading each bit the moment
+        // it arrived kept the stream at the very edge, so it ran out again and again: heard as crackling.
+        if (s.refill && w - s.cursor >= lead / 2) s.refill = false;
         uint32_t i = 0;
-        for (; i < frames && s.cursor < w; ++i, ++s.cursor) {
+        for (; !s.refill && i < frames && s.cursor < w; ++i, ++s.cursor) {
             const size_t k = (size_t)(s.cursor % kRing) * 2;
             if (ch == 2) { tmp[i * 2] = g_ring[k]; tmp[i * 2 + 1] = g_ring[k + 1]; }
             else tmp[i] = 0.5f * (g_ring[k] + g_ring[k + 1]);
         }
-        // Diagnostics for stutters: a short run of silence in the middle of a song means your music
-        // wasn't there in time. Long gaps are pauses; a gap over a new song or skip is the song starting.
-        if (i < frames) {
-            // A gap that starts just after a new song, skip or station switch is the music starting.
-            if (s.gap == 0) s.gap_flush = GetTickCount64() - g_flush_ms.load() < 1500 ? ~0ull : g_flush_at;
-            s.gap += frames - i;
-        } else if (s.gap) {
-            if (s.gap_flush == g_flush_at && s.gap < kRate * 3) ended_gap = s.gap;
-            s.gap = 0;
+        // The music ran out while Custom plays (the player fell behind): note gaps you'd hear.
+        if (i < frames && g_custom_playing.load()) {
+            if (!s.refill) {
+                s.refill = true;
+                ++g_refills;
+                if (g_log && GetTickCount64() > g_quiet_until.load() && GetTickCount64() - g_refill_note_ms > 60000) {
+                    g_refill_note_ms = GetTickCount64();
+                    g_log("game-sound: Custom's sound ran short (%u time(s) so far)%s; a short gap while it buffers",
+                          g_refills, g_live.load() ? " on a live source" : "");
+                }
+            }
+            s.short_frames += frames - i;
+        } else if (i == frames && s.short_frames) {
+            if (s.short_frames > kRate * 3 / 10 && g_log && GetTickCount64() > g_quiet_until.load())
+                g_log("game-sound: Custom's sound ran out for %.1f s (the player fell behind)", s.short_frames / (double)kRate);
+            s.short_frames = 0;
         }
-    }
-    static std::atomic<int> s_gap_logs{40};
-    if ((ended_gap || jumped) && g_log && s_gap_logs.fetch_sub(1) > 0) {
-        if (ended_gap) g_log("game-sound: your music stuttered: %llu ms of silence (it wasn't ready in time)",
-                             (unsigned long long)(ended_gap * 1000 / kRate));
-        else g_log("game-sound: the game fell %llu ms behind your music and jumped ahead",
-                   (unsigned long long)(jumped * 1000 / kRate));
     }
     seh_copy(out, tmp.data(), tmp.size() * sizeof(float));
 }
 
-// A PROCESS command whose decoded sound is changed when the game dequeues its result (PR #12).
+// A PROCESS command whose decoded sound is changed when the game dequeues its result.
 struct Pending {
     uint64_t key = 0;        // stream_key(handle, stream)
     uint32_t stream = 0, sequence = 0;
-    bool custom = false, dj = false, quiet = false;
+    bool custom = false, dj = false;
     uintptr_t out = 0;
     uint32_t frames = 0, out_len = 0;
 };
@@ -270,98 +259,10 @@ std::unordered_map<void*, std::deque<Pending>> g_pending;   // by connection han
 constexpr size_t kMaxPending = 1024;                        // per connection; older ones are dropped
 std::atomic<long long> g_unmatched{0};
 
-// Changes one decoded packet: silence for the DJ, your music for Custom's song. Called with g_st_mu held.
-void apply(const Pending& p)
+// Fingerprints one packet (the packet is the game's input, readable before it is decoded) and decides
+// what happens to its decoded sound. Called with g_st_mu held.
+void analyse(Stream& s, uint64_t skey, const uint8_t* c, uint32_t frames, uint32_t in_len, uintptr_t in_ptr, uint32_t out_len)
 {
-    if (!p.out || !p.frames) return;
-    Stream& s = g_streams[p.key];
-    if (p.dj) {
-        const uint32_t ch = s.ch ? s.ch : 1;
-        seh_zero(reinterpret_cast<void*>(p.out), (std::min)(p.out_len, p.frames * 4u * ch));
-    }
-    if (p.custom) {
-        ++s.replaced;
-        const uint32_t ch = p.out_len / (4 * p.frames) >= 2 ? 2 : 1;
-        const uint32_t n = (std::min)(p.frames, p.out_len / (4 * ch));
-        fill(s, reinterpret_cast<float*>(p.out), n, ch, p.quiet);
-        g_last_heard = GetTickCount64();
-        ++g_replaced;
-    }
-}
-
-HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
-{
-    const EnqueueFn next = g_next.load();
-    uint8_t c[64];
-    if (!g_on.load() || !cmd || !seh_copy(c, cmd, sizeof c)) return next(h, cmd, total);
-    uint32_t kind, stream, sequence;
-    memcpy(&kind, c, 4);
-    memcpy(&stream, c + 4, 4);
-    memcpy(&sequence, c + 8, 4);
-    if (kind != kActivate && kind != kDeactivate && kind != kProcess) return next(h, cmd, total);
-
-    const uint64_t key = stream_key(h, stream);
-    static std::atomic<int> s_change_logs{100};
-    if (kind != kProcess) {
-        const HRESULT hr = next(h, cmd, total);
-        std::lock_guard<std::mutex> lk(g_st_mu);
-        Stream& s = g_streams[key];
-        if (s.custom && !s.provisional && s.cursor_set) {
-            g_end = {true, GetTickCount64(), s.cursor};
-            g_custom_stop_ms = g_end.ms;
-            g_custom_stop_item = s.item;
-            g_custom_stop_how = kind == kDeactivate ? "the game stopped it" : "the game restarted it";
-        }
-        s = Stream{};
-        return hr;
-    }
-
-    // Decide before the packet is queued: a runner that decodes on its own threads may hand the result
-    // to the game (on another thread) before XApuEnqueueCommand even returns.
-    bool queued = false;
-    uintptr_t queued_out = 0;
-    {
-    std::lock_guard<std::mutex> lk(g_st_mu);
-    Stream& s = g_streams[key];
-    const unsigned long long now_ms = GetTickCount64();
-    if (s.packets == 0) s.start_ms = now_ms;
-    // A new stream around when Custom's ended: the game's next song. Play your music on it at once, from
-    // where the last one stopped; it's checked below and given back if it isn't Custom's song. The game
-    // may start the next song a moment before the last one ends, so a stream up to 1 s old still counts.
-    if (!s.custom && !s.dj && !s.ever_item && !s.prov_ms && now_ms - s.start_ms < kEndWindowMs) {
-        if (!g_end.valid) {
-            // The game may not say a stream ended: a Custom stream that stopped getting packets counts too.
-            for (auto& kv : g_streams)
-                if (kv.second.custom && !kv.second.provisional && !kv.second.handed_over && kv.second.cursor_set &&
-                    now_ms - kv.second.last_ms >= 150 && now_ms - kv.second.last_ms < kEndWindowMs) {
-                    g_end = {true, kv.second.last_ms, kv.second.cursor};
-                    kv.second.handed_over = true;
-                    g_custom_stop_ms = kv.second.last_ms;
-                    g_custom_stop_item = kv.second.item;
-                    g_custom_stop_how = "it stopped getting sound";
-                    break;
-                }
-        }
-        if (g_end.valid && now_ms - g_end.ms < kEndWindowMs && g_custom_playing.load()) {
-            s.custom = s.provisional = true;
-            s.prov_ms = now_ms;
-            if (g_log && s_change_logs.fetch_sub(1) > 0)
-                g_log("game-sound: a new stream takes Custom's place (Custom's last stream ended %llu ms ago)", now_ms - g_end.ms);
-            s.cursor = g_end.cursor;
-            s.cursor_set = true;
-            g_end.valid = false;
-        }
-    }
-
-    // Process: { id[24], pitch_ramp, target_pitch, first_frame, frame_count, input_length, input*, output_length, output* }
-    uint32_t frames, in_len, out_len;
-    uintptr_t in_ptr, out_ptr;
-    memcpy(&frames, c + 36, 4);
-    memcpy(&in_len, c + 40, 4);
-    memcpy(&in_ptr, c + 44, 8);
-    memcpy(&out_len, c + 52, 4);
-    memcpy(&out_ptr, c + 56, 8);
-
     uint8_t pkt[4096];
     if (in_ptr && in_len >= 24 && in_len <= sizeof pkt && seh_copy(pkt, (const void*)in_ptr, in_len)) {
         const uint32_t crc = crc32(pkt, in_len);
@@ -371,17 +272,6 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 // When a real station plays the same song too, the first stream found is Custom's.
                 bool custom;
                 const int m = is_custom_song(kCatalog[item - 1].seconds);
-                const bool was = s.custom && !s.provisional;
-                if (s.provisional) {
-                    s.custom = false;   // decided now, like any new stream
-                    s.provisional = false;
-                    const bool yes = m == 1 || m == 2;
-                    if (!yes) g_end = {true, now_ms, s.cursor};   // not the next song: the next stream can still take over
-                    if (g_log && s_change_logs.fetch_sub(1) > 0)
-                        g_log(yes ? "game-sound: the game moved to its next song (%s); your music carried on (recognized after %u packets, %llu ms)"
-                                  : "game-sound: a new stream after Custom's song isn't Custom's (%s); given back after %u packets, %llu ms",
-                              kCatalog[item - 1].title, s.packets, now_ms - s.prov_ms);
-                }
                 if (s.custom && s.item == item) custom = true;
                 else if (m == 2) {
                     custom = true;
@@ -405,93 +295,24 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                         if (g_log) g_log("game-sound: recognized Custom's song by its station (the game's length for it lagged)");
                     }
                 }
-                if (custom != was && g_log)
+                if (custom != s.custom && g_log)
                     g_log("game-sound: a stream %s Custom's song (%s, %.1f s)", custom ? "plays" : "no longer plays",
                           kCatalog[item - 1].title, kCatalog[item - 1].seconds);
-                // Recognized as Custom's without being carried over: still go on from where Custom's last
-                // stream stopped, if that was just now, instead of a fresh place in your music.
-                // The game started another sound first and that one got the carry-over: this is the real next
-                // song, so it takes the other one's place in your music, and the other is given back.
-                // Given back too early (recognized late): it was the next song after all. It still has its place
-                // in your music; the carry-over it left for others is dropped.
-                if (custom && !was && s.prov_ms && s.cursor_set) {
-                    g_end.valid = false;
-                    if (g_log && s_change_logs.fetch_sub(1) > 0)
-                        g_log("game-sound: the game moved to its next song (%s), recognized late (%u packets, %llu ms); "
-                              "your music carried on", kCatalog[item - 1].title, s.packets, now_ms - s.prov_ms);
-                }
-                if (custom && !was && !s.cursor_set) {
-                    for (auto& kv : g_streams)
-                        if (&kv.second != &s && kv.second.provisional) {
-                            s.cursor = kv.second.cursor;
-                            s.cursor_set = true;
-                            kv.second.custom = kv.second.provisional = false;
-                            if (g_log && s_change_logs.fetch_sub(1) > 0)
-                                g_log("game-sound: the game moved to its next song (%s) on another stream; your music "
-                                      "carried on (recognized after %u packets)", kCatalog[item - 1].title, s.packets);
-                            break;
-                        }
-                }
-                if (custom && !was && !s.cursor_set && g_end.valid && now_ms - g_end.ms < kEndWindowMs) {
-                    s.cursor = g_end.cursor;
-                    s.cursor_set = true;
-                    g_end.valid = false;
-                    if (g_log && s_change_logs.fetch_sub(1) > 0)
-                        g_log("game-sound: the game moved to its next song (%s); recognized after %u packets, your music "
-                              "goes on from where it was", kCatalog[item - 1].title, s.packets);
-                } else if (custom && !was && g_log) {
-                    unsigned long long last = 0;   // Custom's other streams: when they last played
-                    for (const auto& kv : g_streams)
-                        if (&kv.second != &s && kv.second.custom && !kv.second.provisional) last = (std::max)(last, kv.second.last_ms);
-                    // Only right after Custom's last song (a song change), not when you tune in.
-                    if (last && now_ms - last < 2000 && s_change_logs.fetch_sub(1) > 0)
-                        g_log("game-sound: not carried over: %s recognized after %u packets (%llu ms); Custom's last stream "
-                              "played %llu ms ago", kCatalog[item - 1].title, s.packets, now_ms - s.start_ms, now_ms - last);
-                    else if (!(last && now_ms - last < 2000) && g_custom_stop_ms && now_ms - g_custom_stop_ms < 15000 &&
-                             s_change_logs.fetch_sub(1) > 0)
-                        g_log("game-sound: not carried over: %s recognized after %u packets (%llu ms); Custom's last song "
-                              "(%s) ended %llu ms before this stream began (%s)", kCatalog[item - 1].title, s.packets,
-                              now_ms - s.start_ms,
-                              g_custom_stop_item ? kCatalog[g_custom_stop_item - 1].title : "?",
-                              s.start_ms > g_custom_stop_ms ? s.start_ms - g_custom_stop_ms : 0ull, g_custom_stop_how);
-                }
                 s.custom = custom;
                 s.item = item;
                 s.ever_item = true;
                 ++s.matched;
-                // Diagnostics: a song of the station ours are copied from plays near you, but isn't taken as
-                // Custom's (then the real song is heard). Logged once per song, with what the match compared.
-                if (custom) g_our_cat = kCatalog[item - 1].station;
-                else if (g_custom_playing.load() && kCatalog[item - 1].station == g_our_cat.load() &&
-                         s.reject_logged != item && g_log) {
-                    s.reject_logged = item;
-                    const float c = g_custom_len.load(), len = kCatalog[item - 1].seconds;
-                    float other_len = 0;
-                    for (size_t k = 0; k < kStations; ++k) {
-                        const float v = g_station_len[k].load();
-                        if (v > 0 && std::fabs(v - len) <= std::fabs(c - len) + 0.001f) { other_len = v; break; }
-                    }
-                    g_log("game-sound: %s (%.1f s) plays near you but isn't taken as Custom's: the game says the song "
-                          "of the station you hear is %.1f s; a real station's song %.1f s (match %d)",
-                          kCatalog[item - 1].title, len, c, other_len, m);
-                }
             }
         }
         // Custom's DJ: one of the DJ's own recordings while Custom is near you. Nothing else can match:
         // dialogue, people and other stations are different recordings. (A real Back Country radio right
         // next to Custom loses its DJ lines too: they are the same recordings.)
-        if (s.have_prev && (!s.custom || s.provisional) && !s.ever_item && !g_dj_index.empty()) {
-            const uint64_t dkey = (uint64_t)s.prev_crc << 32 | crc;
-            if (const uint32_t which = index_find(g_dj_index, dkey)) {
+        if (s.have_prev && !s.custom && !s.ever_item && !g_dj_index.empty()) {
+            const uint64_t key = (uint64_t)s.prev_crc << 32 | crc;
+            if (const uint32_t which = index_find(g_dj_index, key)) {
                 const unsigned long long now = GetTickCount64();
                 const unsigned long long song_ms = g_custom_song_ms.load();
                 const double into = song_ms ? (now - song_ms) / 1000.0 : -1.0;
-                if (s.provisional) {   // the DJ's line, not the next song
-                    s.custom = s.provisional = false;
-                    g_end = {true, now, s.cursor};
-                    if (g_log && s_change_logs.fetch_sub(1) > 0)
-                        g_log("game-sound: a new stream after Custom's song is the DJ's; given back after %u packets", s.packets);
-                }
                 static std::atomic<int> s_dj_logs{300};
                 const char* action = s.dj ? "muted" : "left";
                 if (!s.dj) {
@@ -510,7 +331,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                         g_log("game-sound: the DJ's recording plays but Custom isn't near you; left alone");
                     }
                 }
-                match_note(key, dkey, which, into, action);
+                match_note(skey, key, which, into, action);
             }
         }
         s.prev_crc = crc;
@@ -519,24 +340,71 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         s.have_prev = false;
     }
 
-    const bool resumed = s.last_ms && now_ms - s.last_ms > 1000;   // no packets for a while: the game was paused
     s.last_ms = GetTickCount64();
     ++s.packets;
-    if (s.provisional && s.last_ms - s.prov_ms >= kProvisionalMs) {
-        s.custom = s.provisional = false;
-        g_end = {true, s.last_ms, s.cursor};   // not the next song: the next stream can still take over
-        if (g_log && s_change_logs.fetch_sub(1) > 0)
-            g_log("game-sound: a new stream after Custom's song wasn't recognized in %llu ms; given back (%u packets)",
-                  kProvisionalMs, s.packets);
-    }
     if (frames) s.ch = out_len / (4 * frames) >= 2 ? 2 : 1;
-    if ((s.custom || s.dj) && out_ptr && frames) {
-        auto& q = g_pending[h];
-        if (q.size() >= kMaxPending) q.pop_front();
-        q.push_back(Pending{key, stream, sequence, s.custom, s.dj, resumed, out_ptr, frames, out_len});
-        queued = true;
-        queued_out = out_ptr;
+}
+
+// Changes one decoded packet: silence for the DJ, your music for Custom's song. Called with g_st_mu held.
+void apply(const Pending& p)
+{
+    if (!p.out || !p.frames) return;
+    Stream& s = g_streams[p.key];
+    if (p.dj) {
+        const uint32_t ch = s.ch ? s.ch : 1;
+        seh_zero(reinterpret_cast<void*>(p.out), (std::min)(p.out_len, p.frames * 4u * ch));
     }
+    if (p.custom) {
+        ++s.replaced;
+        const uint32_t ch = p.out_len / (4 * p.frames) >= 2 ? 2 : 1;
+        const uint32_t n = (std::min)(p.frames, p.out_len / (4 * ch));
+        fill(s, reinterpret_cast<float*>(p.out), n, ch);
+        g_last_heard = GetTickCount64();
+        ++g_replaced;
+    }
+}
+
+HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
+{
+    const EnqueueFn next = g_next.load();
+    uint8_t c[64];
+    if (!g_on.load() || !cmd || !seh_copy(c, cmd, sizeof c)) return next(h, cmd, total);
+    uint32_t kind, stream, sequence;
+    memcpy(&kind, c, 4);
+    memcpy(&stream, c + 4, 4);
+    memcpy(&sequence, c + 8, 4);
+    if (kind != kActivate && kind != kDeactivate && kind != kProcess) return next(h, cmd, total);
+
+    const uint64_t key = stream_key(h, stream);
+    if (kind != kProcess) {
+        const HRESULT hr = next(h, cmd, total);
+        std::lock_guard<std::mutex> lk(g_st_mu);
+        g_streams[key] = Stream{};
+        return hr;
+    }
+
+    // Process: { id[24], pitch_ramp, target_pitch, first_frame, frame_count, input_length, input*, output_length, output* }
+    uint32_t frames, in_len, out_len;
+    uintptr_t in_ptr, out_ptr;
+    memcpy(&frames, c + 36, 4);
+    memcpy(&in_len, c + 40, 4);
+    memcpy(&in_ptr, c + 44, 8);
+    memcpy(&out_len, c + 52, 4);
+    memcpy(&out_ptr, c + 56, 8);
+
+    // Decide before the packet is queued: a runner that decodes on its own threads may hand the result
+    // to the game (on another thread) before XApuEnqueueCommand even returns.
+    bool queued = false;
+    {
+        std::lock_guard<std::mutex> lk(g_st_mu);
+        Stream& s = g_streams[key];
+        analyse(s, key, c, frames, in_len, in_ptr, out_len);
+        if ((s.custom || s.dj) && out_ptr && frames) {
+            auto& q = g_pending[h];
+            if (q.size() >= kMaxPending) q.pop_front();
+            q.push_back(Pending{key, stream, sequence, s.custom, s.dj, out_ptr, frames, out_len});
+            queued = true;
+        }
     }
     const HRESULT hr = next(h, cmd, total);
     if (FAILED(hr) && queued) {
@@ -545,7 +413,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         auto& q = g_pending[h];
         for (auto it = q.end(); it != q.begin();) {
             --it;
-            if (it->key == key && it->sequence == sequence && it->out == queued_out) { q.erase(it); break; }
+            if (it->key == key && it->sequence == sequence && it->out == out_ptr) { q.erase(it); break; }
         }
     }
     return hr;
@@ -752,11 +620,19 @@ void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain)
 
 void game_audio_set_custom_playing(bool on) { g_custom_playing = on; }
 
+void game_feed_set_live(bool on)
+{
+    if (g_live.exchange(on) == on) return;
+    // Switched between a live source and the others: streams take their place again at the new lead.
+    std::lock_guard<std::mutex> lk(g_st_mu);
+    for (auto& kv : g_streams) kv.second.cursor_set = false;
+}
+
 void game_feed_flush()
 {
     std::lock_guard<std::mutex> lk(g_ring_mu);
     g_flush_at = g_written;
-    g_flush_ms = GetTickCount64();
+    g_quiet_until = GetTickCount64() + 4000;
 }
 
 bool game_audio_custom_heard(unsigned ms)

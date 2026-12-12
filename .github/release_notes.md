@@ -1,5 +1,151 @@
 GTA6 Custom Radio adds your own **Custom** station to GTA VI's radio wheel (PC, game version 1.0.2.1, VISE).
-Play your own music (MP3, FLAC, WAV, OGG), YouTube / YouTube Music playlists, or Spotify on it.
+Play your own music (MP3, FLAC, WAV, OGG, MP4 / M4A / AAC, WMA), YouTube / YouTube Music playlists, your Plex server, or Spotify on it.
+
+### 1.7.2 — VISE compatibility, radio HUD and installer fixes
+
+**Choose whether to update VISE.** On standalone runners, close the game and select **[1] Install / Update**. After you pick the runner folder, setup asks what to install:
+
+- **[1] VISE and Custom Radio** checks for the latest VISE release. Choose this for a fresh setup.
+- **[2] Custom Radio only** leaves your VISE version, settings and input plugins alone. For command-line installs, add `/skipvise`.
+- **Enter** keeps VISE if setup finds any of its files. If setup warns that VISE is incomplete, don't rely on Enter. Install a compatible loader first. The radio was tested with **VISE 0.4.0**.
+
+On Frontier, leave the integrated host enabled and turn off the built-in radio before installing this one. There's no second VISE prompt.
+
+**Pause menu and radio display**
+
+- Custom Radio Settings can share the pause menu input handler with VISE 0.4.0. If another provider owns the settings screen, use the button at the lower left while paused.
+- Now Playing and the controls legend keep their usual size and lower-left position when there's room. They move up to clear the map and vehicle panel when needed.
+- The wheel display can switch to a separate window if VISE stops drawing it. If the display disappears, save the `radio HUD:` lines from `radio.log`. The mod now also keeps the previous non-empty session as `radio.log.1`.
+- YouTube Links now explains that videos and playlists must be **public or unlisted**, not private.
+
+**Updating:** Extract the whole ZIP outside your runner folder and run its installer, or use the standalone installer for the latest public release. Updates keep your settings, music and links. The new [installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.7.2/README.md#install-or-update) and the ZIP's `README.txt` cover both options.
+
+The build now checks pause-menu compatibility against the pinned VISE 0.4.0 source. This doesn't test future VISE versions. Audio cuts, crackling and Linux/Proton compatibility remain under investigation.
+
+<details>
+<summary>Previous releases (1.7.1 and 1.7.0)</summary>
+
+### 1.7.1 hotfix — Custom Radio not loading
+
+The 1.7.0 download was built with a development version of the VISE SDK. On stable VISE 0.4.0
+the station and settings could be missing, with no `radio.log` and an `abi_mismatch` in `vise.log`.
+
+**Close the game and run this release's installer → [1] Install / Update.** You can keep
+VISE 0.4.0, your settings and your music. If you use the ZIP, download the new one:
+the installer inside the old ZIP will reinstall 1.7.0.
+
+Builds now use the pinned stable SDK and test the plugin against VISE's 1.1 interface before publishing.
+
+### New in 1.7.0
+
+**Pause → Custom Radio Settings** is right below Settings. Change the volume, rename your station,
+rebind a control or manage your music without leaving the game. Back takes you to the same pause
+menu entry. If your runner already uses the settings screen, look for the button at the lower left
+while paused.
+
+- **Your library:** open Sources → Local Files to browse songs or open the music folder. Removing
+  a track moves it to `removed-music`; move it back to `music` to restore it. Under YouTube Links
+  you can add, retry and remove links without deleting cached songs.
+- **Your settings:** sliders and switches save automatically. Restore default resets one setting;
+  Restore all resets just the current tab. The [settings guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.7.1/SETTINGS.md)
+  lists all 51 in-game settings and the 36 options available only in `radio.ini`.
+- **Radio wheel and speakers:** on Custom, use D-pad Up / Down to skip songs. Hold U / O or
+  LT / RT (L2 / R2) to seek backward / forward on supported tracks. The controls panel shows your
+  bindings. The new HUD includes Cyrillic fonts and keyboard, mouse, Xbox and PlayStation icons.
+- **Volume and Spotify:** Custom and the game's stations remember their own volume after a restart.
+  On a normal exit or when you switch sources, the mod restores the Spotify mixer levels it changed,
+  without undoing later manual changes. Loading a save alone no longer starts Spotify.
+- **Playback:** Custom remembers the right playlist even if two have the same name. Adding or
+  removing music no longer reshuffles the remaining queue. Equivalent YouTube links count once.
+- **Fresh installs:** Radio Clock starts on, switching apps doesn't pause music by default, and
+  **- / =** adjust Custom volume. F8 and the anytime controller shortcuts start unassigned.
+  Your own logo takes priority over the bundled CUSTOM artwork.
+
+### Installing or updating
+
+Close the game. Download **Install-GTA6-Custom-Radio.cmd** from this release and choose
+**[1] Install / Update**, or extract the whole ZIP and run the installer inside it.
+The standalone installer fetches the latest release; the ZIP installs its own version.
+
+**Coming from 1.6.x?** Use the new installer, not an older copy or just the ASI. Older installers
+can miss the new fonts and icons. Updating keeps your settings, bindings, music, links and personal
+theme files. On Frontier, turn off the built-in radio first and leave the integrated host enabled.
+See the [installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.7.1/README.md#install).
+
+</details>
+
+<details>
+<summary>Previous releases (1.6.2 and earlier)</summary>
+
+### 1.6.2 (hotfix)
+
+- **No more crackling on Spotify.** Spotify's sound reaches the game live, as fast as it plays, while the
+  game reads its radio sound ahead of what you hear. When it read past what had arrived, the missing bits
+  became tiny gaps, again and again: crackling, worse on slower PCs. Spotify's sound now has more room
+  (it plays about half a second behind the Spotify app), and if Custom's sound ever runs short it waits a
+  moment to fill up again, so you hear at most one short gap instead of crackling. Issue #24, reported by
+  neuu0.
+
+**Updating from 1.6.1:** replace `gta6-custom-radio.asi`, or run the installer. Nothing else changes.
+
+### New in 1.6.1
+
+- **The "Now playing" card shows on every station, not just Custom.** It now also pops up when you turn the
+  car radio on (also when you get in a car with the radio playing), when you switch stations on the
+  radio wheel, and when you switch Custom's music source, with the song and artist of whatever plays:
+  Custom's song or the game station's. When a
+  game station is on talk, an ad or the DJ, no card shows. Skipping songs on Custom still shows it as in
+  1.6.0. `now_playing=0` in `radio.ini` turns it off.
+
+**Updating from 1.6.0:** replace `gta6-custom-radio.asi`, or run the installer.
+
+### New in 1.6.0
+
+- **Plex Media Server.** Your Plex music playlists (or your whole Plex music library) become music sources
+  on Custom, with each song's title and artist on the wheel. Songs come from your server in their own
+  format and play like your own files, with song loudness and the in-game sound. Start the game once, then
+  fill in `server=` and `token=` in the new `plex.txt` (it says how to find your token) and restart. See
+  "Plex" in `README.txt`. Issue #18, requested by Azzhoe.
+- **Spotify plays through the game again.** It was heard straight from Windows, at full volume, with no
+  muffling when the car door closes and no fading with distance. Spotify opens a new sound stream when it
+  starts playing, and the mod only turned down the one it found first; it now keeps every one of them
+  turned down, on every output device. Issue #22, reported by grayvoices.
+- **Add and remove music while you play.** Songs copied into the `music` folder join Custom a few seconds
+  later, and songs deleted from it drop out (the song that plays can be deleted too: it plays to its end).
+  Edits to `youtube.txt` count right away as well: a link you put in becomes a source, and a link you take
+  out leaves Custom. Thanks to Switchbladd (PR #20, PR #19).
+- **"Now playing" card.** When you skip to the next or previous song, the song and its artist show for a
+  few seconds at the bottom left, above the vehicle's name. `now_playing=2` shows it for every new song,
+  `0` turns it off.
+- **A louder, better volume range.** The default volume is now 90, about as loud as the game's own
+  stations (it was 35, far below them), and every step of the slider changes the loudness evenly. If your
+  `radio.ini` still says `volume=35`, change it to `volume=90`. Issue #21, reported by Switchbladd.
+- **Controllers on Larp 1.3.** Larp 1.3 reads controllers itself (through SDL3), so the mod's controller
+  buttons did nothing there; it now reads them the same way. Every connected Xbox controller counts too,
+  not only the first.
+- **WMA files, the Spotify web player, and the Radio clock** (thanks to Switchbladd, PR #19). WMA songs play
+  from the `music` folder; the Spotify web player is found reliably; and with `radio_clock=1`, Custom's
+  music "keeps playing" while you listen to something else, so coming back skips ahead like a real station.
+- **No more crash when Spotify or another player closes or changes song at a bad moment** (thanks to
+  Mbappinho, PR #23).
+- **YouTube songs start faster:** Custom downloads the next one ahead (thanks to Switchbladd, PR #20).
+
+**Updating from 1.5.x:** replace `gta6-custom-radio.asi`, or run the installer. The new settings are added
+to your `radio.ini` automatically. The add-link key (`key_add_youtube`) is gone: put links in `youtube.txt`
+instead, also while you play.
+
+### New in 1.5.1
+
+- **MP4, M4A and AAC music files** play on Custom: put them in your `music` folder like your other songs.
+  MP4 videos work too, Custom plays their sound. Title and artist come from the files' tags, and song
+  loudness (ReplayGain tags or measured) works for them as well. Windows decodes these files itself, so
+  nothing extra is downloaded (Windows "N" editions need Microsoft's free Media Feature Pack).
+- **An installer:** `Install-GTA6-Custom-Radio.cmd` (a separate download on this page, and in the zip).
+  Close the game, double-click it and pick your runner folder: it installs or updates VISE to its latest
+  version (with VISE's own installer) and installs or updates this mod. Your `radio.ini`, YouTube links,
+  music, logo and cache are kept. Run it again any time to update both.
+
+**Updating from 1.5.0:** replace `gta6-custom-radio.asi`, or run the installer.
 
 ### New in 1.5.0
 
@@ -165,3 +311,5 @@ The progress and volume bars need `enable_overlay = true` in `vise.ini` to appea
 (for Larp that's `Larp\bin\`). Full instructions and every setting are in `README.txt`.
 
 Built on [GTA6-FM](https://github.com/mastersword64/GTA6-FM) by mastersword64. Runs on [VISE](https://github.com/letilav0/VISE).
+
+</details>

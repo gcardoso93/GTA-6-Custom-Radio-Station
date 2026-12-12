@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "spotify_capture.hpp"
+#include "spotify.hpp"
 
 #include "game_audio.hpp"
 
@@ -71,45 +72,55 @@ DWORD spotify_root()
     return 0;
 }
 
-// Spotify's current mixer volume on the default output (the loudest of its sessions; 0 when muted).
-// With set >= 0, sets every Spotify session to that volume instead.
-float spotify_mixer_volume(float set = -1.f)
+// Capture is read-only. The player controller is the single owner of mixer changes.
+// Every device counts: Windows can send Spotify to a device of its own, not the default one.
+// Spotify's volume in the mixer (0 when muted, -1 = no Spotify sound session). With several sessions
+// (a stream opened later, another output device), the loudest one that is playing counts; with none
+// playing, the loudest one.
+float spotify_mixer_volume()
 {
-    float best = -1.f;
+    float best = -1.f, best_active = -1.f;
     ComPtr<IMMDeviceEnumerator> en;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return best;
-    ComPtr<IMMDevice> dev;
-    if (FAILED(en->GetDefaultAudioEndpoint(eRender, eMultimedia, &dev))) return best;
-    ComPtr<IAudioSessionManager2> mgr;
-    if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, &mgr))) return best;
-    ComPtr<IAudioSessionEnumerator> list;
-    if (FAILED(mgr->GetSessionEnumerator(&list))) return best;
-    int n = 0;
-    list->GetCount(&n);
-    for (int i = 0; i < n; ++i) {
-        ComPtr<IAudioSessionControl> c;
-        ComPtr<IAudioSessionControl2> c2;
-        if (FAILED(list->GetSession(i, &c)) || FAILED(c.As(&c2))) continue;
-        DWORD pid = 0;
-        c2->GetProcessId(&pid);
-        wchar_t path[MAX_PATH] = {};
-        if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
-            DWORD len = MAX_PATH;
-            QueryFullProcessImageNameW(h, 0, path, &len);
-            CloseHandle(h);
+    ComPtr<IMMDeviceCollection> devs;
+    if (FAILED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &devs))) return best;
+    UINT ndev = 0;
+    devs->GetCount(&ndev);
+    for (UINT d = 0; d < ndev; ++d) {
+        ComPtr<IMMDevice> dev;
+        if (FAILED(devs->Item(d, &dev))) continue;
+        ComPtr<IAudioSessionManager2> mgr;
+        if (FAILED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, &mgr))) continue;
+        ComPtr<IAudioSessionEnumerator> list;
+        if (FAILED(mgr->GetSessionEnumerator(&list))) continue;
+        int n = 0;
+        list->GetCount(&n);
+        for (int i = 0; i < n; ++i) {
+            ComPtr<IAudioSessionControl> c;
+            ComPtr<IAudioSessionControl2> c2;
+            if (FAILED(list->GetSession(i, &c)) || FAILED(c.As(&c2))) continue;
+            DWORD pid = 0;
+            c2->GetProcessId(&pid);
+            wchar_t path[MAX_PATH] = {};
+            if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+                DWORD len = MAX_PATH;
+                QueryFullProcessImageNameW(h, 0, path, &len);
+                CloseHandle(h);
+            }
+            const wchar_t* name = wcsrchr(path, L'\\');
+            if (!name || _wcsicmp(name + 1, L"Spotify.exe")) continue;
+            ComPtr<ISimpleAudioVolume> vol;
+            if (FAILED(c.As(&vol))) continue;
+            float v = 0.f;
+            BOOL mute = FALSE;
+            vol->GetMasterVolume(&v);
+            vol->GetMute(&mute);
+            best = std::max(best, mute ? 0.f : v);
+            AudioSessionState state = AudioSessionStateInactive;
+            if (SUCCEEDED(c->GetState(&state)) && state == AudioSessionStateActive) best_active = std::max(best_active, mute ? 0.f : v);
         }
-        const wchar_t* name = wcsrchr(path, L'\\');
-        if (!name || _wcsicmp(name + 1, L"Spotify.exe")) continue;
-        ComPtr<ISimpleAudioVolume> vol;
-        if (FAILED(c.As(&vol))) continue;
-        if (set >= 0.f) vol->SetMasterVolume(set, nullptr);
-        float v = 0.f;
-        BOOL mute = FALSE;
-        vol->GetMasterVolume(&v);
-        vol->GetMute(&mute);
-        best = std::max(best, mute ? 0.f : v);
     }
-    return best;
+    return best_active >= 0.f ? best_active : best;
 }
 
 ComPtr<IAudioClient> open_capture(DWORD pid, HRESULT* why)
@@ -165,18 +176,11 @@ void run()
     DWORD pid = 0;
     ULONGLONG retry_at = 0, vol_at = 0;
     float vol = -1.f;
-    bool told_fail = false, told_ok = false;
+    bool told_fail = false, told_ok = false, told_lost = false, told_loud = false;
+    ULONGLONG lost_since = 0, loud_since = 0;
     std::vector<int16_t> pcm;
     double lvl_ms = -1.0;   // Spotify's recent loudness (mean square), -1 = not measured yet
     double agc = 4.0;       // gain towards a normal music level (starts at +12 dB)
-    // Left turned down by a game that crashed while recording Spotify: give it its volume back.
-    {
-        const float v = spotify_mixer_volume();
-        if (v > 0.f && v <= kSpotifyQuietVolume * 1.5f) {
-            spotify_mixer_volume(1.0f);
-            if (g_log) g_log("spotify: Spotify's volume was still turned down from last time; put back to full");
-        }
-    }
     auto close = [&] {
         if (client) client->Stop();
         cap.Reset();
@@ -195,9 +199,7 @@ void run()
             else if (!IsWindow(game) && !closing) {
                 closing = true;
                 g_on = false;
-                const float v = spotify_mixer_volume();
-                if (v >= 0.f && v < 0.999f) spotify_mixer_volume(1.0f);
-                if (g_log) g_log("spotify: the game is closing; Spotify's volume is back to full");
+                spotify_window_closed();
             }
         }
         if (closing) { if (client) close(); Sleep(50); continue; }
@@ -230,7 +232,31 @@ void run()
         }
         // Spotify's actual mixer volume: the recording is turned back up by it. Only while it really is
         // turned down (never a loud burst while the volume changes).
-        if (now >= vol_at) { vol_at = now + 200; vol = spotify_mixer_volume(); }
+        if (now >= vol_at) {
+            vol_at = now + 200;
+            vol = spotify_mixer_volume();
+            // Recording, but no Spotify sound anywhere for a while: say so once (it plays nowhere the mod can see).
+            if (vol >= 0.f) { lost_since = 0; told_lost = false; }
+            else if (!lost_since) lost_since = now;
+            else if (!told_lost && now - lost_since > 8000 && g_log) {
+                g_log("spotify: Spotify has no sound on any output device the mod can see (is it playing? a "
+                      "device of its own in Windows' volume mixer?)");
+                told_lost = true;
+            }
+            // Playing, but not turned down: it's heard directly (and the game gets silence). The media
+            // helper turns it down within a moment; say so if that doesn't happen.
+            if (vol > 0.02f) {
+                if (!loud_since) loud_since = now;
+                else if (!told_loud && now - loud_since > 3000 && g_log) {
+                    g_log("spotify: Spotify plays at its own volume (%.0f%%), so it's heard directly; the mod "
+                          "couldn't turn it down", vol * 100.0f);
+                    told_loud = true;
+                }
+            } else {
+                loud_since = 0;
+                if (told_loud && vol > 0.f && g_log) { g_log("spotify: Spotify is turned down again; its sound goes through the game"); told_loud = false; }
+            }
+        }
         Sleep(10);
         UINT32 pkt = 0;
         while (SUCCEEDED(cap->GetNextPacketSize(&pkt)) && pkt) {
@@ -295,11 +321,6 @@ void spotcap_stop()
 {
     if (!g_run.exchange(false)) return;
     if (g_thread.joinable()) g_thread.join();
-    // The game is closing: if Spotify is still turned down for the recording, give it its volume back.
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    const float v = spotify_mixer_volume();
-    if (v > 0.f && v <= kSpotifyQuietVolume * 1.5f) spotify_mixer_volume(1.0f);
-    CoUninitialize();
 }
 
 void spotcap_set(bool on, float gain)

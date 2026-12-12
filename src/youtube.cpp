@@ -1,5 +1,7 @@
 // youtube.cpp  --  YouTube / YouTube Music playlists for the Custom station (see youtube.hpp).
 #include "youtube.hpp"
+#include "json_lite.hpp"
+#include "plex.hpp"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -19,6 +21,9 @@
 namespace fm {
 namespace {
 
+using json::Json;
+using json::JsonParser;
+
 LogFn g_log = nullptr;
 YtConfig g_cfg;
 std::wstring g_tools, g_cache;
@@ -27,7 +32,21 @@ std::atomic<bool> g_quit{false};
 std::thread g_setup, g_cacher;
 std::mutex g_mu;
 std::condition_variable g_cv;
+int g_cache_mb=2048; // cache policy, pins and queues are protected by g_mu
+bool g_prune=false, g_deferred_prune=false;
+std::map<std::string,int> g_pinned;
 std::deque<std::string> g_queue;              // songs waiting to be cached
+std::string g_downloading;                    // the song being cached right now
+// Links added while running (yt_add), read by the setup thread after the ones from youtube.txt.
+struct AddJob {
+    std::string url;
+    std::function<void(std::vector<YtTrack>, std::string)> done;
+    bool retry_tools=false;
+};
+std::mutex g_add_mu;
+std::condition_variable g_add_cv;
+std::deque<AddJob> g_add;
+std::atomic<bool> g_started{false};
 
 #define L(...) do { if (g_log) g_log(__VA_ARGS__); } while (0)
 
@@ -64,7 +83,8 @@ HANDLE open_nul()
 // Starts cmd hidden with the given standard handles (inheritable ones). Only these handles are
 // passed on, so two tools started at the same time never hold each other's pipes open. With a job,
 // the process (and what it starts) joins it before it runs.
-HANDLE start_hidden(const std::wstring& cmd, HANDLE in, HANDLE out, HANDLE err, HANDLE job = nullptr)
+HANDLE start_hidden(const std::wstring& cmd, HANDLE in, HANDLE out, HANDLE err, HANDLE job = nullptr,
+                    DWORD priority = BELOW_NORMAL_PRIORITY_CLASS)
 {
     HANDLE list[3];
     DWORD n = 0;
@@ -86,7 +106,7 @@ HANDLE start_hidden(const std::wstring& cmd, HANDLE in, HANDLE out, HANDLE err, 
     PROCESS_INFORMATION pi{};
     std::wstring c = cmd;
     const BOOL ok = CreateProcessW(nullptr, c.data(), nullptr, nullptr, n ? TRUE : FALSE,
-                                   CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED |
+                                   CREATE_NO_WINDOW | priority | CREATE_SUSPENDED |
                                        EXTENDED_STARTUPINFO_PRESENT,
                                    nullptr, g_tools.c_str(), &si.StartupInfo, &pi);
     DeleteProcThreadAttributeList(attrs);
@@ -293,117 +313,6 @@ bool ensure_tools()
     return ok;
 }
 
-// ---- a small JSON reader (enough for yt-dlp's output) ---------------------------------------
-struct Json {
-    enum Kind { Null, Bool, Num, Str, Arr, Obj } kind = Null;
-    double num = 0;
-    std::string str;
-    std::vector<Json> arr;
-    std::vector<std::pair<std::string, Json>> obj;
-    const Json* get(const char* k) const
-    {
-        for (auto& [key, v] : obj) if (key == k) return &v;
-        return nullptr;
-    }
-    std::string s(const char* k) const { const Json* v = get(k); return v && v->kind == Str ? v->str : std::string(); }
-    double n(const char* k) const { const Json* v = get(k); return v && v->kind == Num ? v->num : 0; }
-};
-
-struct JsonParser {
-    const char* p;
-    const char* e;
-    int depth = 0;
-    void ws() { while (p < e && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) ++p; }
-    bool str(std::string& out)
-    {
-        if (p >= e || *p != '"') return false;
-        ++p;
-        while (p < e && *p != '"') {
-            if (*p == '\\' && p + 1 < e) {
-                ++p;
-                switch (*p) {
-                case 'n': out += '\n'; break;
-                case 't': out += '\t'; break;
-                case 'r': case 'b': case 'f': break;
-                case 'u': {
-                    if (e - p < 5) return false;
-                    unsigned cp = strtoul(std::string(p + 1, 4).c_str(), nullptr, 16);
-                    p += 4;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && e - p >= 7 && p[1] == '\\' && p[2] == 'u') {
-                        const unsigned lo = strtoul(std::string(p + 3, 4).c_str(), nullptr, 16);
-                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
-                        p += 6;
-                    }
-                    if (cp < 0x80) out += (char)cp;
-                    else if (cp < 0x800) { out += (char)(0xC0 | cp >> 6); out += (char)(0x80 | (cp & 63)); }
-                    else if (cp < 0x10000) { out += (char)(0xE0 | cp >> 12); out += (char)(0x80 | (cp >> 6 & 63)); out += (char)(0x80 | (cp & 63)); }
-                    else { out += (char)(0xF0 | cp >> 18); out += (char)(0x80 | (cp >> 12 & 63)); out += (char)(0x80 | (cp >> 6 & 63)); out += (char)(0x80 | (cp & 63)); }
-                    break;
-                }
-                default: out += *p;
-                }
-                ++p;
-            } else {
-                out += *p++;
-            }
-        }
-        if (p >= e) return false;
-        ++p;
-        return true;
-    }
-    bool value(Json& v)
-    {
-        if (++depth > 64) return false;
-        ws();
-        if (p >= e) return false;
-        bool ok = true;
-        if (*p == '{') {
-            v.kind = Json::Obj;
-            ++p; ws();
-            if (p < e && *p == '}') { ++p; }
-            else for (;;) {
-                std::string k;
-                ws();
-                if (!str(k)) { ok = false; break; }
-                ws();
-                if (p >= e || *p != ':') { ok = false; break; }
-                ++p;
-                v.obj.emplace_back(std::move(k), Json{});
-                if (!value(v.obj.back().second)) { ok = false; break; }
-                ws();
-                if (p < e && *p == ',') { ++p; continue; }
-                if (p < e && *p == '}') { ++p; break; }
-                ok = false; break;
-            }
-        } else if (*p == '[') {
-            v.kind = Json::Arr;
-            ++p; ws();
-            if (p < e && *p == ']') { ++p; }
-            else for (;;) {
-                v.arr.emplace_back();
-                if (!value(v.arr.back())) { ok = false; break; }
-                ws();
-                if (p < e && *p == ',') { ++p; continue; }
-                if (p < e && *p == ']') { ++p; break; }
-                ok = false; break;
-            }
-        } else if (*p == '"') {
-            v.kind = Json::Str;
-            ok = str(v.str);
-        } else if (!strncmp(p, "true", std::min<size_t>(4, e - p)) && e - p >= 4) { v.kind = Json::Bool; v.num = 1; p += 4; }
-        else if (e - p >= 5 && !strncmp(p, "false", 5)) { v.kind = Json::Bool; p += 5; }
-        else if (e - p >= 4 && !strncmp(p, "null", 4)) { p += 4; }
-        else {
-            char* end = nullptr;
-            v.num = strtod(p, &end);
-            if (end == p) ok = false;
-            else { v.kind = Json::Num; p = end; }
-        }
-        --depth;
-        return ok;
-    }
-};
-
 YtTrack track_from(const Json& j)
 {
     YtTrack t;
@@ -428,7 +337,7 @@ YtTrack track_from(const Json& j)
     return t;
 }
 
-std::vector<YtTrack> list(const std::string& url)
+std::vector<YtTrack> list(const std::string& url, std::string* name = nullptr)
 {
     std::vector<YtTrack> out;
     std::string json;
@@ -437,6 +346,7 @@ std::vector<YtTrack> list(const std::string& url)
     Json root;
     JsonParser ps{json.data(), json.data() + json.size()};
     if (json.empty() || !ps.value(root) || root.kind != Json::Obj) return out;
+    if (name) *name = root.s("title");
     if (const Json* entries = root.get("entries"); entries && entries->kind == Json::Arr) {
         for (const Json& e : entries->arr) {
             if (e.kind != Json::Obj) continue;
@@ -454,23 +364,29 @@ std::vector<YtTrack> list(const std::string& url)
 // ---- disk cache -----------------------------------------------------------------------------
 void prune_cache()
 {
-    struct F { std::wstring path; unsigned long long size; FILETIME used; };
+    struct F { std::wstring path; std::string id; unsigned long long size; FILETIME used; };
     std::vector<F> files;
     unsigned long long total = 0;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((g_cache + L"\\*").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        const auto n=narrow(fd.cFileName);
+        // Delete only completed YouTube audio, never partial downloads or unrelated user files.
+        if (n.size()<13 || n[11]!='.' || n.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")!=11) continue;
+        const auto ext=n.substr(12);
+        if (ext!="webm" && ext!="m4a" && ext!="mp4" && ext!="opus" && ext!="ogg" && ext!="mp3" && ext!="aac") continue;
         const unsigned long long sz = (unsigned long long)fd.nFileSizeHigh << 32 | fd.nFileSizeLow;
-        files.push_back({g_cache + L"\\" + fd.cFileName, sz, fd.ftLastWriteTime});
+        files.push_back({g_cache + L"\\" + fd.cFileName, n.substr(0,11), sz, fd.ftLastWriteTime});
         total += sz;
     } while (FindNextFileW(h, &fd));
     FindClose(h);
-    const unsigned long long limit = (unsigned long long)std::max(0, g_cfg.cache_mb) << 20;
     std::sort(files.begin(), files.end(), [](const F& a, const F& b) { return CompareFileTime(&a.used, &b.used) < 0; });
     for (const F& f : files) {
-        if (total <= limit) break;
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_quit || !g_cache_mb || total <= ((unsigned long long)g_cache_mb << 20)) break;
+        if (g_pinned.count(f.id)) { g_deferred_prune=true; continue; }
         if (DeleteFileW(f.path.c_str())) total -= f.size;
     }
 }
@@ -481,11 +397,17 @@ void cacher()
         std::string id;
         {
             std::unique_lock<std::mutex> lk(g_mu);
-            g_cv.wait(lk, [] { return g_quit || !g_queue.empty(); });
+            g_cv.wait(lk, [] { return g_quit || g_prune || !g_queue.empty(); });
             if (g_quit) return;
+            if (g_prune) {
+                g_prune=false; g_deferred_prune=false;
+                lk.unlock(); prune_cache(); continue;
+            }
             id = g_queue.front();
             g_queue.pop_front();
+            g_downloading = id;
         }
+        struct Done { ~Done() { std::lock_guard<std::mutex> lk(g_mu); g_downloading.clear(); } } done;
         std::wstring have;
         if (yt_cached(id, have)) continue;
         std::string out;
@@ -497,24 +419,95 @@ void cacher()
     }
 }
 
+// The video id of a link to one video (watch?v=..., youtu.be/..., /shorts/...); empty for a playlist.
+std::string single_video_id(const std::string& url)
+{
+    if (url.find("list=") != std::string::npos) return {};
+    size_t at = std::string::npos;
+    for (const char* k : {"?v=", "&v=", "youtu.be/", "/shorts/"})
+        if (const size_t p = url.find(k); p != std::string::npos) { at = p + strlen(k); break; }
+    if (at == std::string::npos || at + 11 > url.size()) return {};
+    const std::string id = url.substr(at, 11);
+    for (char c : id)
+        if (!isalnum((unsigned char)c) && c != '-' && c != '_') return {};
+    return id;
+}
+
 void setup(std::vector<std::string> urls, std::function<void(int, std::vector<YtTrack>)> on_list)
 {
-    if (!ensure_tools()) {
+    auto activate_tools=[] {
+        if (!ensure_tools()) return false;
+        g_ready=true;
+        return true;
+    };
+    bool tools=activate_tools();
+    if (!tools) {
         L("youtube: the tools aren't available, so the YouTube playlists can't play (see the lines above)");
         for (size_t i = 0; i < urls.size(); ++i) on_list((int)i, {});
-        return;
+    } else {
+        for (size_t i = 0; i < urls.size() && !g_quit; ++i) {
+            L("youtube: reading %s", urls[i].c_str());
+            auto tracks = list(urls[i]);
+            L("youtube: %zu song(s) in %s", tracks.size(), urls[i].c_str());
+            on_list((int)i, std::move(tracks));
+        }
     }
-    g_ready = true;
-    if (g_cfg.cache_mb > 0) g_cacher = std::thread(cacher);
-    for (size_t i = 0; i < urls.size() && !g_quit; ++i) {
-        L("youtube: reading %s", urls[i].c_str());
-        auto tracks = list(urls[i]);
-        L("youtube: %zu song(s) in %s", tracks.size(), urls[i].c_str());
-        on_list((int)i, std::move(tracks));
+    // Then the links added while the game runs.
+    for (;;) {
+        AddJob job;
+        {
+            std::unique_lock<std::mutex> lk(g_add_mu);
+            g_add_cv.wait(lk, [] { return g_quit || !g_add.empty(); });
+            if (g_quit) return;
+            job = std::move(g_add.front());
+            g_add.pop_front();
+        }
+        std::string name;
+        std::vector<YtTrack> tracks;
+        if (!tools && job.retry_tools) tools=activate_tools(); // only on an explicit retry
+        if (tools) {
+            // A link to one video: start downloading it now, while the link is read (YouTube makes every
+            // download wait a few seconds first), so it's ready sooner when you switch to it.
+            if (const std::string id = single_video_id(job.url); !id.empty()) yt_prefetch({id});
+            L("youtube: reading added link %s", job.url.c_str());
+            tracks = list(job.url, &name);
+            L("youtube: %zu song(s) in %s", tracks.size(), job.url.c_str());
+        }
+        job.done(std::move(tracks), std::move(name));
     }
 }
 
 } // namespace
+
+void yt_cache_init(const std::wstring& dir,int mb)
+{
+    if (g_cacher.joinable()) return; // called on the game thread
+    g_cache=dir+L"\\cache";
+    g_cache_mb=std::max(0,mb);
+    g_quit=false;
+    g_cacher=std::thread(cacher);
+}
+
+void yt_set_cache_limit(int mb)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    mb=std::max(0,mb);
+    if (mb==g_cache_mb) return;
+    g_cache_mb=mb;
+    g_prune=mb>0; // Off stops new caching; keep finished files and let the current transfer finish.
+    if (!mb) g_queue.clear();
+    g_cv.notify_all();
+}
+
+void yt_pin_cache(const std::string& id,bool pin)
+{
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (pin) ++g_pinned[id];
+    else if (auto it=g_pinned.find(id);it!=g_pinned.end() && --it->second==0) {
+        g_pinned.erase(it);
+        if (g_deferred_prune && g_cache_mb) { g_prune=true; g_cv.notify_one(); }
+    }
+}
 
 void yt_start(LogFn log, const YtConfig& cfg, std::vector<std::string> urls,
               std::function<void(int, std::vector<YtTrack>)> on_list)
@@ -522,24 +515,45 @@ void yt_start(LogFn log, const YtConfig& cfg, std::vector<std::string> urls,
     g_log = log;
     g_cfg = cfg;
     g_tools = cfg.dir + L"\\tools";
-    g_cache = cfg.dir + L"\\cache";
+    yt_cache_init(cfg.dir,cfg.cache_mb);
     CreateDirectoryW(g_cache.c_str(), nullptr);
     g_quit = false;
+    g_started = true;
     g_setup = std::thread(setup, std::move(urls), std::move(on_list));
+}
+
+bool yt_started() { return g_started; }
+
+void yt_add(const std::string& url, std::function<void(std::vector<YtTrack>, std::string)> done, bool retry_tools)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_add_mu);
+        g_add.push_back({url,std::move(done),retry_tools});
+    }
+    g_add_cv.notify_all();
 }
 
 void yt_stop()
 {
-    g_quit = true;
+    { std::lock_guard<std::mutex> lk(g_mu); g_quit=true; }
     g_cv.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(g_add_mu);   // wake the setup thread waiting for added links
+    }
+    g_add_cv.notify_all();
     if (g_setup.joinable()) g_setup.join();
     if (g_cacher.joinable()) g_cacher.join();
+    g_ready=false;
+    g_started=false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    g_queue.clear(); g_prune=g_deferred_prune=false;
 }
 
 bool yt_tools_ready() { return g_ready; }
 
 bool yt_cached(const std::string& id, std::wstring& path)
 {
+    if (plex_track(id)) return plex_cached(id, path);
     if (id.empty() || g_cache.empty()) return false;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((g_cache + L"\\" + widen(id) + L".*").c_str(), &fd);
@@ -558,17 +572,30 @@ bool yt_cached(const std::string& id, std::wstring& path)
     return ok;
 }
 
+bool yt_downloading(const std::string& id)
+{
+    if (plex_track(id)) return plex_downloading(id);
+    if (id.empty() || !g_ready) return false;
+    std::lock_guard<std::mutex> lk(g_mu);
+    return g_downloading == id || std::find(g_queue.begin(), g_queue.end(), id) != g_queue.end();
+}
+
 void yt_prefetch(const std::vector<std::string>& ids)
 {
-    if (g_cfg.cache_mb <= 0 || !g_ready) return;
-    std::lock_guard<std::mutex> lk(g_mu);
+    std::vector<std::string> plex;
     for (const auto& id : ids)
-        if (!id.empty() && std::find(g_queue.begin(), g_queue.end(), id) == g_queue.end()) g_queue.push_back(id);
+        if (plex_track(id)) plex.push_back(id);
+    if (!plex.empty()) { plex_prefetch(plex); if (plex.size() == ids.size()) return; }
+    if (!g_ready) return;
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_cache_mb || g_quit) return;
+    for (const auto& id : ids)
+        if (!id.empty() && !plex_track(id) && std::find(g_queue.begin(), g_queue.end(), id) == g_queue.end()) g_queue.push_back(id);
     while (g_queue.size() > 4) g_queue.pop_front();
     g_cv.notify_all();
 }
 
-bool PcmProcess::start(const std::string& input, double start_seconds, bool is_page)
+bool PcmProcess::start(const std::string& input, double start_seconds, bool is_page, bool background)
 {
     stop();
     // A job ends yt-dlp, ffmpeg and anything they started together when the song stops.
@@ -608,7 +635,8 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
         cmd += L" -i " + q(widen(input));
     }
     cmd += L" -vn -f s16le -ac 2 -ar 48000 pipe:1";
-    const HANDLE ff = start_hidden(cmd, is_page ? in_rd : nul, out_wr, nul, job);
+    const HANDLE ff = start_hidden(cmd, is_page ? in_rd : nul, out_wr, nul, job,
+                                   background ? IDLE_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS);
     cleanup();
     if (!ff) {
         if (job) { TerminateJobObject(job, 1); CloseHandle(job); }

@@ -29,20 +29,12 @@ constexpr uint32_t kTypeRadioStationSettings = 0x36;
 using MetaLookupFn = void*(__fastcall*)(void* store, uint32_t hash, uint32_t type);
 MetaLookupFn g_orig = nullptr;
 std::atomic<void*> g_custom_settings{nullptr};
-std::atomic<void*> g_extra_settings[kMaxExtraStations] = {};
 bool g_installed = false;
 
 void* __fastcall detour(void* store, uint32_t hash, uint32_t type)
 {
     if (hash == kCustomHash && type == kTypeRadioStationSettings) {
         if (void* s = g_custom_settings.load()) return s;
-    }
-    if (type == kTypeRadioStationSettings) {
-        for (int i = 0; i < kMaxExtraStations; ++i)
-            if (hash == kExtraStationHash[i]) {
-                if (void* s = g_extra_settings[i].load()) return s;
-                break;
-            }
     }
     return g_orig(store, hash, type);
 }
@@ -93,10 +85,5 @@ bool meta_hook_install(LogFn L)
 }
 
 void meta_hook_set_custom_settings(void* settings) { g_custom_settings = settings; }
-
-void meta_hook_set_extra_settings(int i, void* settings)
-{
-    if (i >= 0 && i < kMaxExtraStations) g_extra_settings[i] = settings;
-}
 
 } // namespace fm

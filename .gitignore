@@ -1,3 +1,5 @@
 build/
 vise-sdk-src/
 dist/
+/third_party/radio-native/target/
+/package/plugins/gta6-custom-radio/radio-menu-theme/

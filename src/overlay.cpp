@@ -5,6 +5,8 @@
 // Its own thread draws; the game tick only hands over the numbers with overlay_update().
 
 #include "overlay.hpp"
+#include "radio_hud.hpp"
+#include "menu_stock_assets.hpp"
 
 #include <windows.h>
 
@@ -22,6 +24,7 @@
 #include <psapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#undef small // RPC headers define this as char; the menu uses Face::small.
 
 void gta6cr_uninstall_size_watch();   // below: the swap chain size watch
 
@@ -30,6 +33,7 @@ namespace {
 
 std::mutex g_mu;
 OverlayState g_state;
+uint64_t g_update_ms=0; // protected by g_mu
 std::thread g_thread;
 std::atomic<bool> g_quit{false};
 LogFn g_log = nullptr;
@@ -48,7 +52,8 @@ struct UiBridge {
     void* push_color; void* pop_color;
     void(__cdecl* draw_rect)(void*, float, float, float, float, float, float, float, float, float);
     void(__cdecl* draw_text)(void*, float, float, const char*, float, float, float, float);
-    void* draw_line; void* draw_image;
+    void(__cdecl* draw_line)(void*, float, float, float, float, float, float, float, float, float);
+    int(__cdecl* draw_image)(void*, const char*, float, float, float, float, float, float, float, float);
     uint32_t(__cdecl* load_font)(void*, const char*, float);
     void* push_font; void* pop_font;
     void(__cdecl* measure_text)(void*, const char*, uint32_t, float*, float*);
@@ -59,6 +64,7 @@ using DispatchFn = int(__cdecl*)(int);
 
 std::atomic<const UiBridge*> g_bridge{nullptr};
 std::atomic<unsigned long long> g_bridge_frame_ms{0};   // last frame drawn through the bridge
+std::atomic<bool> g_reload_fonts{false};
 thread_local int g_depth = 0;                           // re-entry through another forwarding plugin
 
 // Other loaded plugins exporting both bridge functions, in load order (never this one).
@@ -80,19 +86,27 @@ int next_plugins(SetBridgeFn* sets, DispatchFn* dispatches, int max)
     return n;
 }
 
-BOOL CALLBACK find_game_window(HWND w, LPARAM out)
+bool game_candidate(HWND w)
 {
+    if(!w || !IsWindow(w) || !IsWindowVisible(w) || GetWindow(w,GW_OWNER))return false;
     DWORD pid = 0;
     GetWindowThreadProcessId(w, &pid);
-    if (pid != GetCurrentProcessId() || !IsWindowVisible(w) || GetWindow(w, GW_OWNER)) return TRUE;
+    if(pid!=GetCurrentProcessId() || (GetWindowLongPtrW(w,GWL_EXSTYLE)&WS_EX_NOACTIVATE))return false;
     wchar_t cls[64] = {};
     GetClassNameW(w, cls, 64);
-    if (!wcscmp(cls, L"GTA6CR_Overlay")) return TRUE;
+    if(!wcscmp(cls,L"GTA6CR_Overlay"))return false;
     RECT r{};
-    GetClientRect(w, &r);
-    if (r.right - r.left < 320) return TRUE;
-    *reinterpret_cast<HWND*>(out) = w;
-    return FALSE;
+    return GetClientRect(w,&r) && r.right>=320 && r.bottom>=180;
+}
+
+BOOL CALLBACK find_game_window(HWND w, LPARAM out)
+{
+    if(!game_candidate(w))return TRUE;
+    auto& best=*reinterpret_cast<HWND*>(out);
+    RECT a{},b{};
+    GetClientRect(w,&a);
+    if(!best || !GetClientRect(best,&b) || a.right*a.bottom>b.right*b.bottom)best=w;
+    return TRUE;
 }
 
 std::string mmss(double t)
@@ -112,9 +126,10 @@ struct Canvas {
     HBITMAP mbmp = nullptr, mold = nullptr;
     uint32_t* mask = nullptr;
 
-    void resize(int nw, int nh)
+    bool resize(int nw, int nh)
     {
-        if (nw == w && nh == h) return;
+        if(nw<=0 || nh<=0)return false;
+        if (nw == w && nh == h) return true;
         free();
         w = nw;
         h = nh;
@@ -132,11 +147,16 @@ struct Canvas {
         mbmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, reinterpret_cast<void**>(&mask), nullptr, 0);
         mold = (HBITMAP)SelectObject(mdc, mbmp);
         ReleaseDC(nullptr, screen);
+        if(!px || !mask || !old || !mold){free();return false;}
+        return true;
     }
     void free()
     {
-        if (dc) { SelectObject(dc, old); DeleteObject(bmp); DeleteDC(dc); }
-        if (mdc) { SelectObject(mdc, mold); DeleteObject(mbmp); DeleteDC(mdc); }
+        if (dc) { if(old)SelectObject(dc, old); DeleteDC(dc); }
+        if (mdc) { if(mold)SelectObject(mdc, mold); DeleteDC(mdc); }
+        if(bmp)DeleteObject(bmp);
+        if(mbmp)DeleteObject(mbmp);
+        bmp=mbmp=old=mold=nullptr;
         dc = mdc = nullptr;
         px = mask = nullptr;
         w = h = 0;
@@ -166,13 +186,19 @@ void fill_rect(Canvas& c, float x, float y, float w, float h, float r, float g, 
         for (int xx = x0; xx < x1; ++xx) blend(c.px[yy * c.w + xx], r, g, b, a);
 }
 
+std::wstring hud_text(const std::string& s){
+    std::wstring w(s.size(),0);
+    if(!s.empty())w.resize(MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),w.data(),int(w.size())));
+    return w;
+}
 // Text size with a font, measured on a scratch DC.
 SIZE text_extent(HFONT font, const std::string& t)
 {
     SIZE sz{};
     HDC dc = CreateCompatibleDC(nullptr);
     HGDIOBJ of = SelectObject(dc, font);
-    GetTextExtentPoint32A(dc, t.c_str(), (int)t.size(), &sz);
+    const auto str=hud_text(t);
+    GetTextExtentPoint32W(dc,str.data(),int(str.size()),&sz);
     SelectObject(dc, of);
     DeleteDC(dc);
     return sz;
@@ -185,32 +211,23 @@ HWND make_layer_window(const wchar_t* cls)
                            WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
 }
 
-void present(HWND wnd, Canvas& c, int x, int y)
+bool present(HWND wnd, Canvas& c, int x, int y, BYTE opacity=255)
 {
     POINT dst{x, y}, src{0, 0};
     SIZE size{c.w, c.h};
-    BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, opacity, AC_SRC_ALPHA};
     HDC screen = GetDC(nullptr);
-    UpdateLayeredWindow(wnd, screen, &dst, &size, c.dc, &src, 0, &bf, ULW_ALPHA);
+    const bool ok=UpdateLayeredWindow(wnd,screen,&dst,&size,c.dc,&src,0,&bf,ULW_ALPHA)!=FALSE;
+    const auto error=ok?0:GetLastError();
     ReleaseDC(nullptr, screen);
-}
-
-// Anti-aliased capsule (rounded bar) along the segment (ax,ay)-(bx,by), radius rad, faded by k.
-void capsule(Canvas& c, float ax, float ay, float bx, float by, float rad, const uint8_t col[4], float k = 1.f)
-{
-    const float r = col[0] / 255.f, g = col[1] / 255.f, b = col[2] / 255.f, a = col[3] / 255.f * k;
-    const int ya = std::max(0, (int)(std::min(ay, by) - rad - 1)), yb = std::min(c.h - 1, (int)(std::max(ay, by) + rad + 1));
-    const int xa = std::max(0, (int)(std::min(ax, bx) - rad - 1)), xb = std::min(c.w - 1, (int)(std::max(ax, bx) + rad + 1));
-    const float dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
-    for (int y = ya; y <= yb; ++y) {
-        for (int x = xa; x <= xb; ++x) {
-            const float fx = x + 0.5f, fy = y + 0.5f;
-            const float t = len2 > 0 ? std::clamp(((fx - ax) * dx + (fy - ay) * dy) / len2, 0.f, 1.f) : 0.f;
-            const float d = std::hypot(fx - (ax + t * dx), fy - (ay + t * dy));
-            const float cov = std::clamp(rad + 0.5f - d, 0.f, 1.f);
-            if (cov > 0) blend(c.px[y * c.w + x], r, g, b, a * cov);
+    if(!ok && g_log){
+        static uint64_t retry_log=0;
+        if(GetTickCount64()>=retry_log){
+            retry_log=GetTickCount64()+10000;
+            g_log("radio HUD: window update failed (%lu); retrying",error);
         }
     }
+    return ok;
 }
 
 // Draws text through a grayscale mask (GDI can't write alpha): soft shadow, then white
@@ -223,11 +240,12 @@ void text(Canvas& c, HFONT font, const std::string& s, int x, int y, int align, 
     SetBkMode(c.mdc, TRANSPARENT);
     SetTextColor(c.mdc, RGB(255, 255, 255));
     SIZE sz{};
-    GetTextExtentPoint32A(c.mdc, s.c_str(), (int)s.size(), &sz);
+    const auto str=hud_text(s);
+    GetTextExtentPoint32W(c.mdc,str.data(),int(str.size()),&sz);
     const int tw = (int)sz.cx, th = (int)sz.cy;
     const int tx = align == 1 ? x - tw : align == 2 ? x - tw / 2 : x;
     const int ty = y - th / 2;
-    TextOutA(c.mdc, tx, ty, s.c_str(), (int)s.size());
+    TextOutW(c.mdc,tx,ty,str.data(),int(str.size()));
     SelectObject(c.mdc, of);
     const int sh = std::max(1, th / 14);   // shadow offset
     for (int pass = shadow ? 0 : 1; pass < 2; ++pass) {
@@ -245,6 +263,35 @@ void text(Canvas& c, HFONT font, const std::string& s, int x, int y, int align, 
             }
         }
     }
+}
+
+const menu::StockFaces& hud_assets()
+{
+    static const menu::StockFaces assets(menu::stock_local_theme(true));
+    return assets;
+}
+
+void draw_glyph(Canvas& canvas,HFONT font,const hud::Glyph& g)
+{
+    const auto& icons=hud_assets();
+    if(g.image && icons.draw_prompt(canvas.dc,int(g.x+(g.w-g.h)*.5f+.5f),int(g.y+.5f),int(g.h+.5f),g.image,3,255)){
+        GdiFlush();
+        return;
+    }
+    hud::keycap(g,[&](float x,float y,float w,float h,float shade,float radius){
+        if(radius<=0){fill_rect(canvas,x,y,w,h,shade,shade,shade,1);return;}
+        const float r=std::min({radius,w*.5f,h*.5f});
+        for(int j=std::max(0,int(y));j<std::min(canvas.h,int(std::ceil(y+h)));++j){
+            const float dy=std::max(0.f,std::abs(j+.5f-y-h*.5f)-h*.5f+r);
+            for(int i=std::max(0,int(x));i<std::min(canvas.w,int(std::ceil(x+w)));++i){
+                const float dx=std::max(0.f,std::abs(i+.5f-x-w*.5f)-w*.5f+r);
+                const float alpha=std::clamp(r+.5f-std::sqrt(dx*dx+dy*dy),0.f,1.f);
+                blend(canvas.px[j*canvas.w+i],shade,shade,shade,alpha);
+            }
+        }
+    },[&](float x,float y,const std::string& label){
+        text(canvas,font,label,int(x+.5f),int(y+g.th*.5f+.5f),0,1,.08f,false);
+    });
 }
 
 LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
@@ -265,21 +312,15 @@ void run()
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"GTA6CR_Overlay";
     RegisterClassW(&wc);
-    HWND wnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                               wc.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, wc.hInstance, nullptr);
-    if (!wnd) {
-        if (g_log) g_log("bar: could not create the overlay window (%lu)", GetLastError());
-        return;
-    }
-    if (g_log) g_log("bar: overlay ready");
-    // Two more windows: the controls box (bottom-left, while the wheel or a speaker menu is open) and the
-    // "Source:" note above the song bar after a source change.
-    HWND pnl = make_layer_window(wc.lpszClassName), srcw = make_layer_window(wc.lpszClassName);
-    Canvas pcanvas, scanvas;
-    HFONT pfont = nullptr;
+    HWND wnd=nullptr, pnl=nullptr, srcw=nullptr, npw=nullptr;
+    uint64_t repair_at=0;
+    hud::Route last_route=hud::Route::waiting;
+    uint64_t report_at=0;
+    Canvas pcanvas, scanvas, ncanvas;
+    HFONT pfont = nullptr, tfont = nullptr, hfont = nullptr, label_font = nullptr;
     int pfont_px = 0;
-    bool pvis = false, svis = false;
-    std::string pkey, skey;
+    bool pvis = false, svis = false, nvis = false;
+    std::string pkey, skey, nkey;
 
     Canvas canvas;
     HFONT font = nullptr;
@@ -294,14 +335,34 @@ void run()
         Sleep(16);
 
         OverlayState s;
+        uint64_t tick;
         {
             std::lock_guard<std::mutex> lk(g_mu);
             s = g_state;
+            tick=g_update_ms;
         }
-        if (!game || !IsWindow(game)) {
-            game = nullptr;
-            EnumWindows(find_game_window, reinterpret_cast<LPARAM>(&game));
+        const auto now=GetTickCount64();
+        if(now>=repair_at || (!game && now+1800>=repair_at)){
+            // A runner can recreate its top-level window during a mode switch.
+            const auto next=static_cast<HWND>(overlay_game_window());
+            if(game!=next){
+                game=next;
+                pkey.clear();nkey.clear();skey.clear();last_key.clear();
+            }
+            auto repair=[&](HWND& window,bool& shown,std::string& key){
+                if(window && GetWindowThreadProcessId(window,nullptr)==GetCurrentThreadId())return;
+                window=make_layer_window(wc.lpszClassName);
+                shown=false;
+                key.clear();
+            };
+            repair(wnd,visible,last_key);repair(pnl,pvis,pkey);
+            repair(srcw,svis,skey);repair(npw,nvis,nkey);
+            if(g_log && (!repair_at || !wnd || !pnl || !srcw || !npw))
+                g_log("radio HUD: overlay windows bar=%d controls=%d note=%d track=%d",
+                      !!wnd,!!pnl,!!srcw,!!npw);
+            repair_at=now+2000;
         }
+        if(game && !game_candidate(game))game=nullptr;
         DWORD fg_pid = 0;
         GetWindowThreadProcessId(GetForegroundWindow(), &fg_pid);
         RECT rc{};
@@ -313,62 +374,89 @@ void run()
             const float age = (GetTickCount64() - s.vol_ms) / 1000.f;
             vol_k = age < s.vol_hold_s ? 1.f : std::max(0.f, 1.f - (age - s.vol_hold_s) / 0.5f);
         }
+        const float reveal=s.wheel_fade.sample(GetTickCount64());
+        const BYTE opacity=BYTE(std::lround(reveal*255.f));
         const bool song = s.show && s.len_s > 0;
-        // Drawn in-game instead. Once VISE's overlay has drawn, this window stays off for the session:
-        // a pause in its frames means the game itself stopped drawing (a hitch, a freeze), and drawing
-        // here then put a second copy over the frozen picture.
-        const bool bridged = g_bridge_frame_ms.load() != 0;
-        const bool ingame = !bridged && have && !IsIconic(game) && fg_pid == GetCurrentProcessId();
-        const bool show = ingame && (song || vol_k > 0);
+        const auto drawn=g_bridge_frame_ms.load();
+        const auto route=hud::route(now,drawn,tick);
+        if(route!=last_route && g_log && now>=report_at){
+            g_log("radio HUD: renderer=%s%s",route==hud::Route::bridge?"VISE":
+                  route==hud::Route::waiting?"waiting for game":"window",
+                  drawn && route==hud::Route::layers?" (VISE frames stopped)":"");
+            last_route=route;
+            report_at=now+1000;
+        }
+        const bool ingame=route==hud::Route::layers && have && !IsIconic(game) && fg_pid==GetCurrentProcessId();
+        const bool show = ingame && wnd && opacity && (song || vol_k > 0);
 
         // Font for the controls box and the source note, sized to the window.
         if (have) {
-            const int cpx = std::max(12, (int)std::lround(rc.bottom * 0.0200f));
-            if (cpx != pfont_px) {
+            const int cpx = hud::card_px(float(rc.right),float(rc.bottom));
+            if (cpx != pfont_px || !pfont || !tfont) {
                 if (pfont) DeleteObject(pfont);
                 pfont = CreateFontW(-cpx, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                    ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift SemiBold Condensed");
+                                    ANTIALIASED_QUALITY, DEFAULT_PITCH, hud_assets().face(1)?hud_assets().face(1):L"Segoe UI Semibold");
+                // The theme heading face is already bold. Keep keycap text
+                // separate so changing the captions never changes its metrics.
+                const auto face=hud_assets().face(2);
+                auto condensed=[&](HFONT& handle,float scale){
+                    if(handle)DeleteObject(handle);
+                    handle=CreateFontW(-int(std::lround(cpx*scale)),0,0,0,face && !hud_assets().bundled[1]?FW_NORMAL:FW_BOLD,0,0,0,
+                        DEFAULT_CHARSET,OUT_TT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,
+                        face?face:L"Bahnschrift Condensed");
+                };
+                condensed(label_font,1.15f);
+                condensed(hfont,1.28f);
+                condensed(tfont,1.38f);
                 pfont_px = cpx;
                 pkey.clear();
                 skey.clear();
+                nkey.clear();
             }
         }
-        // Controls box.
-        const bool ctl = ingame && pnl && pfont && s.wheel_open && !s.controls.empty();
+        // "Now playing" card: np_hold_s, then a 0.5 s fade.
+        float np_k = 0.f;
+        if (s.np_ms && !s.np_title.empty()) {
+            const float age = (GetTickCount64() - s.np_ms) / 1000.f;
+            np_k = age < s.np_hold_s ? 1.f : std::max(0.f, 1.f - (age - s.np_hold_s) / 0.5f);
+        }
+        const bool ctl=ingame && pnl && pfont && opacity && s.wheel_open && !s.controls.empty();
+        const bool playing=ingame && npw && np_k>0 && pfont && tfont;
+        HFONT faces[]={label_font?label_font:pfont,tfont,hfont?hfont:tfont,pfont};
+        auto cards=hud::layout(s,float(rc.right),float(rc.bottom),ctl,playing,
+            [&](hud::Face face,const std::string& t){
+                const SIZE sz=text_extent(faces[face],t);
+                return hud::Size{float(sz.cx),float(sz.cy)};
+            });
+        auto panel=[&](HWND wnd,Canvas& canvas,const hud::Card& card,std::string& last,float fade){
+            const int x=org.x+int(card.x), y=org.y+int(card.y);
+            std::string key=std::to_string(x)+","+std::to_string(y)+","+std::to_string(card.w)+","+
+                            std::to_string(card.h)+","+std::to_string(int(std::lround(fade*255)));
+            for(const auto& t:card.labels)key+="|"+t.text;
+            for(const auto& g:card.glyphs)key+="|"+g.key+(g.image?g.image:"");
+            if(key==last)return;
+            last.clear();
+            if(!canvas.resize(int(card.w),int(card.h)))return;
+            memset(canvas.px,0,size_t(canvas.w)*canvas.h*4);
+            for(const auto& b:card.boxes)fill_rect(canvas,b.x,b.y,b.w,b.h,b.r,b.g,b.b,b.a);
+            for(const auto& t:card.labels)
+                text(canvas,faces[t.face],t.text,int(t.x+.5f),int(t.y+t.height*.5f+.5f),0,1.f,t.shade,false);
+            for(const auto& glyph:card.glyphs)draw_glyph(canvas,pfont,glyph);
+            if(present(wnd,canvas,x,y,BYTE(std::lround(fade*255))))last=key;
+        };
+        if (!playing) {
+            if (nvis) { ShowWindow(npw, SW_HIDE); nvis = false; nkey.clear(); }
+        } else {
+            panel(npw,ncanvas,cards.track,nkey,np_k);
+            if (!nvis) {
+                SetWindowPos(npw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                nvis = true;
+            }
+        }
         if (!ctl) {
             if (pvis) { ShowWindow(pnl, SW_HIDE); pvis = false; pkey.clear(); }
         } else {
-            float aw = 0, bw2 = 0, lh = 0;
-            for (auto& [act, btn] : s.controls) {
-                const SIZE a = text_extent(pfont, act), b = text_extent(pfont, btn);
-                aw = std::max(aw, (float)a.cx); bw2 = std::max(bw2, (float)b.cx);
-                lh = std::max({lh, (float)a.cy, (float)b.cy});
-            }
-            const SIZE ts = text_extent(pfont, s.controls_title);
-            const float pad = lh * 0.75f, gap = lh * 1.6f, row = lh * 1.35f;
-            const int w = (int)std::ceil(std::max(aw + gap + bw2, (float)ts.cx) + pad * 2);
-            const int h = (int)std::ceil(pad * 2 + ts.cy + lh * 0.55f + row * (float)s.controls.size() - (row - lh));
-            const int x = org.x + (int)(rc.right * 0.025f), y = org.y + (int)(rc.bottom * 0.955f) - h;
-            std::string key = s.controls_title + "|" + std::to_string(x) + "," + std::to_string(y);
-            for (auto& [act, btn] : s.controls) key += "|" + act + "=" + btn;
-            key += "|" + std::to_string(*reinterpret_cast<const uint32_t*>(s.fill));
-            if (key != pkey) {
-                pkey = key;
-                pcanvas.resize(w, h);
-                memset(pcanvas.px, 0, (size_t)w * h * 4);
-                const float fr = s.fill[0] / 255.f, fg = s.fill[1] / 255.f, fb = s.fill[2] / 255.f;
-                fill_rect(pcanvas, 0, 0, (float)w, (float)h, 0.02f, 0.02f, 0.03f, 0.62f);
-                fill_rect(pcanvas, 0, 0, std::max(2.f, lh * 0.18f), (float)h, fr, fg, fb, 0.95f);   // accent edge
-                text(pcanvas, pfont, s.controls_title, (int)pad, (int)(pad + ts.cy / 2.f), 0);
-                float ry = pad + ts.cy + lh * 0.55f;
-                fill_rect(pcanvas, pad, ry - lh * 0.32f, w - pad * 2, std::max(1.f, lh * 0.06f), 1, 1, 1, 0.18f);
-                for (auto& [act, btn] : s.controls) {
-                    text(pcanvas, pfont, act, (int)pad, (int)(ry + lh / 2.f), 0);
-                    text(pcanvas, pfont, btn, (int)(w - pad), (int)(ry + lh / 2.f), 1);
-                    ry += row;
-                }
-                present(pnl, pcanvas, x, y);
-            }
+            panel(pnl,pcanvas,cards.controls,pkey,reveal);
             if (!pvis) {
                 SetWindowPos(pnl, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 pvis = true;
@@ -381,23 +469,23 @@ void run()
             const float age = (GetTickCount64() - s.source_ms) / 1000.f;
             src_k = age < 2.5f ? 1.f : std::max(0.f, 1.f - (age - 2.5f) / 0.5f);
         }
+        if(s.wheel_source)src_k*=reveal;
         if (!(ingame && srcw && src_k > 0 && pfont)) {
             if (svis) { ShowWindow(srcw, SW_HIDE); svis = false; skey.clear(); }
         } else {
-            const std::string t = "Source: " + s.source;
+            const std::string& t = s.source;
             const SIZE ts = text_extent(pfont, t);
             const int w = ts.cx + (int)(ts.cy * 1.2f), h = (int)(ts.cy * 1.5f);
             const float bxs = s.x * rc.right, bws = s.w * rc.right, bys = s.y * rc.bottom;
             const int x = org.x + (int)(bxs + bws / 2 - w / 2.f), y = org.y + (int)(bys - ts.cy * 2.6f);
             const int k = (int)(src_k * 32);
             const std::string key = t + "|" + std::to_string(x) + "," + std::to_string(y) + "|" + std::to_string(k);
-            if (key != skey) {
-                skey = key;
-                scanvas.resize(w, h);
+            if (key != skey && scanvas.resize(w,h)) {
                 memset(scanvas.px, 0, (size_t)w * h * 4);
                 fill_rect(scanvas, 0, 0, (float)w, (float)h, 0, 0, 0, 0.55f * src_k);
                 text(scanvas, pfont, t, (int)(ts.cy * 0.6f), h / 2, 0, src_k);
-                present(srcw, scanvas, x, y);
+                if(present(srcw,scanvas,x,y))skey=key;
+                else skey.clear();
             }
             if (!svis) {
                 SetWindowPos(srcw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -412,10 +500,10 @@ void run()
         const int sw = rc.right, sh = rc.bottom;
         const float bx = s.x * sw, by = s.y * sh, bw = s.w * sw, bh = std::max(3.f, s.h * sh);
         const int fpx = std::max(12, (int)std::lround(sh * s.text_size));
-        if (fpx != font_px) {
+        if (fpx != font_px || !font) {
             if (font) DeleteObject(font);
             font = CreateFontW(-fpx, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
-                               ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Bahnschrift SemiBold Condensed");
+                               ANTIALIASED_QUALITY, DEFAULT_PITCH, hud_assets().face(1)?hud_assets().face(1):L"Segoe UI Semibold");
             font_px = fpx;
         }
         const float vh = std::max(40.f, s.vol_h * sh), vw = std::max(4.f, bh * 1.6f);
@@ -431,49 +519,38 @@ void run()
         const int fill_px = song ? (int)std::lround(bw * pos / s.len_s) : 0;
         const int vol_a = (int)(vol_k * 32);
         char key[200];
-        snprintf(key, sizeof key, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%08x%08x,%d", wx, wy, ww, wh, song, fill_px, (int)pos,
+        snprintf(key, sizeof key, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%08x%08x,%d,%d", wx, wy, ww, wh, song, fill_px, (int)pos,
                  (int)s.len_s, s.vol, vol_a, *reinterpret_cast<const uint32_t*>(s.fill),
-                 *reinterpret_cast<const uint32_t*>(s.back), (int)s.xbox_names);
-        if (key != last_key) {
-            last_key = key;
-            canvas.resize(ww, wh);
+                 *reinterpret_cast<const uint32_t*>(s.back), (int)s.xbox_names, (int)s.seek_prompts);
+        // Alpha changes even while the song position rounds to the same pixel.
+        const std::string frame_key=std::string(key)+","+std::to_string(opacity);
+        if (frame_key != last_key) {
+            last_key.clear();
+            if(!canvas.resize(ww,wh))continue;
             memset(canvas.px, 0, (size_t)ww * wh * 4);
-            const float x0 = (float)pad, cy = top + bh / 2.f, rad = bh / 2.f;
+            const float x0 = (float)pad, cy = top + bh / 2.f;
+            auto paint=[&](const hud::Box& b){fill_rect(canvas,b.x,b.y,b.w,b.h,b.r,b.g,b.b,b.a);};
             if (song) {
-                capsule(canvas, x0 + rad, cy, x0 + bw - rad, cy, rad, s.back);
-                if (fill_px > 0) capsule(canvas, x0 + rad, cy, x0 + std::max((float)fill_px, bh) - rad, cy, rad, s.fill);
+                hud::meter(s,false,x0,float(top),bw,bh,float(pos/s.len_s),1,paint);
                 const int gap = std::max(6, fpx / 2);
                 const std::string lt = mmss(pos), rt = mmss(s.len_s);
                 text(canvas, font, lt, (int)x0 - gap, (int)cy, 1);
                 text(canvas, font, rt, (int)(x0 + bw) + gap, (int)cy, 0);
-                // Scrub buttons, like the wheel's LB / RB prompts: LT left of the time, RT right of the length.
-                static const uint8_t kPill[4] = {238, 238, 238, 242}, kEdge[4] = {0, 0, 0, 115};
-                auto pill = [&](float edge, const char* t, bool right) {
-                    const SIZE ts = text_extent(font, t);
-                    const float th = (float)ts.cy, pw = ts.cx + th * 0.7f, ph = th * 1.05f, r = ph / 2;
-                    const float px = right ? edge : edge - pw;
-                    capsule(canvas, px + r, cy, px + pw - r, cy, r + 1.5f, kEdge);
-                    capsule(canvas, px + r, cy, px + pw - r, cy, r, kPill);
-                    text(canvas, font, t, (int)(px + pw / 2), (int)cy, 2, 1.f, 0.08f, false);
-                };
-                pill(x0 - gap - text_extent(font, lt).cx - gap, s.xbox_names ? "LT" : "L2", false);
-                pill(x0 + bw + gap + text_extent(font, rt).cx + gap, s.xbox_names ? "RT" : "R2", true);
+                if(s.seek_prompts && pfont)hud::triggers(s.xbox_names,
+                    x0-2*gap-text_extent(font,lt).cx,x0+bw+2*gap+text_extent(font,rt).cx,cy,
+                    [&](const std::string& t){
+                        const auto sz=text_extent(pfont,t);
+                        return hud::Size{float(sz.cx),float(sz.cy)};
+                    },[&](const hud::Glyph& g){draw_glyph(canvas,pfont,g);});
             }
             if (vol_a > 0) {
-                const float k = vol_a / 32.f, vr = vw / 2.f;
+                const float k = vol_a / 32.f;
                 const float vx = x0 + bw / 2.f, vtop = top + bh + vgap, vbot = vtop + vh;
-                capsule(canvas, vx, vtop + vr, vx, vbot - vr, vr, s.back, k);
-                const float fh = vh * std::clamp(s.vol, 0, 100) / 100.f;
-                if (fh > 0) capsule(canvas, vx, vbot - std::max(fh, vw) + vr, vx, vbot - vr, vr, s.fill, k);
+                hud::meter(s,true,vx-vw*.5f,vtop,vw,vh,s.vol/100.f,k,paint);
                 text(canvas, font, std::to_string(s.vol), (int)vx, (int)(vbot + fpx * 0.9f), 2, k);
             }
 
-            POINT dst{wx, wy}, src{0, 0};
-            SIZE size{ww, wh};
-            BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-            HDC screen = GetDC(nullptr);
-            UpdateLayeredWindow(wnd, screen, &dst, &size, canvas.dc, &src, 0, &bf, ULW_ALPHA);
-            ReleaseDC(nullptr, screen);
+            if(present(wnd,canvas,wx,wy,opacity))last_key=frame_key;
         }
         if (!visible) {
             SetWindowPos(wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -483,10 +560,15 @@ void run()
     canvas.free();
     pcanvas.free();
     scanvas.free();
+    ncanvas.free();
     if (font) DeleteObject(font);
     if (pfont) DeleteObject(pfont);
+    if (hfont) DeleteObject(hfont);
+    if (label_font) DeleteObject(label_font);
+    if (tfont) DeleteObject(tfont);
     if (pnl) DestroyWindow(pnl);
     if (srcw) DestroyWindow(srcw);
+    if (npw) DestroyWindow(npw);
     DestroyWindow(wnd);
 }
 
@@ -518,6 +600,7 @@ void overlay_update(const OverlayState& s)
 {
     std::lock_guard<std::mutex> lk(g_mu);
     g_state = s;
+    g_update_ms=GetTickCount64();
 }
 
 } // namespace fm
@@ -534,8 +617,8 @@ std::string mmss2(double t)
 }
 
 HWND g_bridge_game = nullptr;
-uint32_t g_font_times = 0, g_font_ctl = 0;   // 0 = the overlay's default font
-int g_font_times_px = 0, g_font_ctl_px = 0;
+uint32_t g_font_times = 0, g_font_ctl = 0, g_font_np = 0, g_font_head = 0, g_font_labels = 0;   // 0 = the overlay's default font
+int g_font_times_px = 0, g_font_ctl_px = 0, g_font_np_px = 0;
 
 // ---- the size VISE's overlay draws at ----------------------------------------------------------
 // VISE's overlay draws on the game's swap chain, in its pixels. That isn't always the window's size:
@@ -615,9 +698,13 @@ void install_size_watch()
 }
 
 // A clean condensed font from Windows (falls back to the overlay's default font).
-uint32_t load_ui_font(const fm::UiBridge* b, int px)
+uint32_t load_ui_font(const fm::UiBridge* b, int px,const char* theme=nullptr)
 {
     if (b->size < offsetof(fm::UiBridge, draw_text_ex) + sizeof(void*) || !b->load_font || !b->draw_text_ex) return 0;
+    if(theme)if(const auto id=b->load_font(b->ctx,theme,float(px)))return id;
+    const auto fallback=theme && std::string_view(theme).ends_with("heading.ttf")
+        ? "fonts/BarlowCondensed-Bold.ttf" : "fonts/Barlow-SemiBold.ttf";
+    if(const auto id=b->load_font(b->ctx,fallback,float(px)))return id;
     for (const char* f : {"C:\\Windows\\Fonts\\bahnschrift.ttf", "C:\\Windows\\Fonts\\segoeuib.ttf"}) {
         if (GetFileAttributesA(f) == INVALID_FILE_ATTRIBUTES) continue;
         if (const uint32_t id = b->load_font(b->ctx, f, (float)px)) return id;
@@ -625,35 +712,48 @@ uint32_t load_ui_font(const fm::UiBridge* b, int px)
     return 0;
 }
 
-void bridge_draw(const fm::UiBridge* b)
+bool bridge_draw(const fm::UiBridge* b)
 {
     fm::OverlayState s;
     {
         std::lock_guard<std::mutex> lk(fm::g_mu);
         s = fm::g_state;
     }
-    if (!b->draw_rect) return;
-    if (!g_bridge_game || !IsWindow(g_bridge_game)) {
+    if(!b->draw_rect || (!b->draw_text &&
+       (b->size<offsetof(fm::UiBridge,draw_text_ex)+sizeof(void*) || !b->draw_text_ex)))return false;
+    if(fm::g_reload_fonts.exchange(false)){
+        g_font_times_px=g_font_ctl_px=g_font_np_px=0;
+        g_bridge_game=nullptr;
+        g_sc_ms=0;
+    }
+    if (!fm::game_candidate(g_bridge_game)) {
         g_bridge_game = nullptr;
         EnumWindows(fm::find_game_window, reinterpret_cast<LPARAM>(&g_bridge_game));
     }
     RECT rc{};
-    if (!g_bridge_game || !GetClientRect(g_bridge_game, &rc) || rc.right <= 0 || rc.bottom <= 0) return;
-    fm::g_bridge_frame_ms = GetTickCount64();
+    if (!g_bridge_game || !GetClientRect(g_bridge_game, &rc) || rc.right <= 0 || rc.bottom <= 0) return false;
 
     float vol_k = 0.f;
     if (s.vol_ms) {
         const float age = (GetTickCount64() - s.vol_ms) / 1000.f;
         vol_k = age < s.vol_hold_s ? 1.f : std::max(0.f, 1.f - (age - s.vol_hold_s) / 0.5f);
     }
-    const bool song = s.show && s.len_s > 0;
+    const float reveal=s.wheel_fade.sample(GetTickCount64());
+    vol_k*=reveal;
+    const bool song = reveal>0 && s.show && s.len_s > 0;
     float src_k = 0.f;
     if (s.source_ms && !s.source.empty()) {
         const float age = (GetTickCount64() - s.source_ms) / 1000.f;
         src_k = age < 2.5f ? 1.f : std::max(0.f, 1.f - (age - 2.5f) / 0.5f);
     }
-    const bool ctl = s.wheel_open && !s.controls.empty();
-    if (!song && vol_k <= 0 && src_k <= 0 && !ctl) return;
+    if(s.wheel_source)src_k*=reveal;
+    const bool ctl=reveal>0.f && s.wheel_open && !s.controls.empty();
+    float np_k = 0.f;
+    if (s.np_ms && !s.np_title.empty()) {
+        const float age = (GetTickCount64() - s.np_ms) / 1000.f;
+        np_k = age < s.np_hold_s ? 1.f : std::max(0.f, 1.f - (age - s.np_hold_s) / 0.5f);
+    }
+    if (!song && vol_k <= 0 && src_k <= 0 && !ctl && np_k <= 0) return true;
 
     // VISE's overlay draws in the swap chain's pixels (see install_size_watch); the window when unknown.
     g_sc_game = g_bridge_game;
@@ -672,15 +772,23 @@ void bridge_draw(const fm::UiBridge* b)
         }
     }
     const float bx = s.x * sw, by = s.y * sh, bw = s.w * sw, bh = std::max(3.f, s.h * sh);
-    const float fr = s.fill[0] / 255.f, fg = s.fill[1] / 255.f, fb = s.fill[2] / 255.f, fa = s.fill[3] / 255.f;
-    const float br = s.back[0] / 255.f, bg = s.back[1] / 255.f, bb = s.back[2] / 255.f, ba = s.back[3] / 255.f;
+    auto paint=[&](const fm::hud::Box& v){
+        b->draw_rect(b->ctx,v.x,v.y,v.w,v.h,v.r,v.g,v.b,v.a,v.radius);
+    };
     const bool can_measure = b->size >= offsetof(fm::UiBridge, measure_text) + sizeof(void*) && b->measure_text;
     const bool has_ex = b->size >= offsetof(fm::UiBridge, draw_text_ex) + sizeof(void*) && b->draw_text_ex;
     // Fonts sized to the window (loaded once per size; usable from the next frame).
     const int times_px = std::max(12, (int)std::lround(sh * s.text_size));
-    const int ctl_px = std::max(12, (int)std::lround(sh * 0.0200f));
+    const int ctl_px = fm::hud::card_px(sw,sh);
     if (times_px != g_font_times_px) { g_font_times_px = times_px; g_font_times = load_ui_font(b, times_px); }
-    if (ctl_px != g_font_ctl_px) { g_font_ctl_px = ctl_px; g_font_ctl = load_ui_font(b, ctl_px); }
+    if (ctl_px != g_font_ctl_px) {
+        g_font_ctl_px = ctl_px;
+        g_font_ctl = load_ui_font(b,ctl_px,"radio-menu-theme/body.ttf");
+        g_font_labels = load_ui_font(b,int(std::lround(ctl_px*1.15f)),"radio-menu-theme/heading.ttf");
+        g_font_head = load_ui_font(b,int(std::lround(ctl_px*1.28f)),"radio-menu-theme/heading.ttf");
+    }
+    const int np_px = std::max(14, (int)std::lround(ctl_px * 1.38f));
+    if (np_px != g_font_np_px) { g_font_np_px = np_px; g_font_np = load_ui_font(b,np_px,"radio-menu-theme/heading.ttf"); }
     uint32_t font = g_font_times;
     auto text_size = [&](const std::string& t, float& w, float& h) {
         w = 8.f * (float)t.size();
@@ -688,7 +796,7 @@ void bridge_draw(const fm::UiBridge* b)
         if (can_measure) b->measure_text(b->ctx, t.c_str(), font, &w, &h);
     };
     auto put_text = [&](float x, float y, const std::string& t, float r, float g, float bl, float a) {
-        if (has_ex && font) b->draw_text_ex(b->ctx, x, y, t.c_str(), r, g, bl, a, font);
+        if (has_ex && (font || !b->draw_text)) b->draw_text_ex(b->ctx, x, y, t.c_str(), r, g, bl, a, font);
         else if (b->draw_text) b->draw_text(b->ctx, x, y, t.c_str(), r, g, bl, a);
     };
     auto shadow_text = [&](float x, float y, const std::string& t, float a) {
@@ -696,60 +804,64 @@ void bridge_draw(const fm::UiBridge* b)
         put_text(x, y, t, 1, 1, 1, a);
     };
 
+    auto glyph=[&](const fm::hud::Glyph& g,float left,float top,float fade){
+        if(g.image && b->size>=offsetof(fm::UiBridge,draw_image)+sizeof(void*) && b->draw_image){
+            const auto path=std::string("radio-menu-theme/prompts/")+g.image+".png";
+            if(b->draw_image(b->ctx,path.c_str(),left+g.x+(g.w-g.h)*.5f,top+g.y,g.h,g.h,1,1,1,fade))return;
+        }
+        fm::hud::keycap(g,[&](float x,float y,float w,float h,float shade,float radius){
+            b->draw_rect(b->ctx,left+x,top+y,w,h,shade,shade,shade,fade,radius);
+        },[&](float x,float y,const std::string& label){
+            put_text(left+x,top+y,label,.08f,.08f,.12f,fade);
+        });
+    };
     if (song) {
         const double pos = std::clamp(s.pos_s, 0.0, s.len_s);
-        const float fill = (float)(bw * pos / s.len_s);
-        b->draw_rect(b->ctx, bx, by, bw, bh, br, bg, bb, ba, bh / 2);
-        if (fill > 0) b->draw_rect(b->ctx, bx, by, std::max(fill, bh), bh, fr, fg, fb, fa, bh / 2);
+        fm::hud::meter(s,false,bx,by,bw,bh,float(pos/s.len_s),reveal,paint);
         const std::string l = mmss2(pos), r = mmss2(s.len_s);
         float lw, lh, rw, rh;
         text_size(l, lw, lh);
         text_size(r, rw, rh);
         const float gap = std::max(8.f, lh * 0.5f), cy = by + bh / 2;
-        shadow_text(bx - gap - lw, cy - lh / 2, l, 1.f);
-        shadow_text(bx + bw + gap, cy - rh / 2, r, 1.f);
-        // Scrub buttons, styled like the wheel's LB / RB prompts: LT left of the time, RT right of the length.
-        auto pill = [&](float x_left, float x_right, const char* t, bool right) {
-            float tw, th;
-            text_size(t, tw, th);
-            const float pw = tw + th * 0.7f, ph = th * 1.05f;
-            const float px = right ? x_left : x_right - pw, py = cy - ph / 2;
-            b->draw_rect(b->ctx, px - 1.5f, py - 1.5f, pw + 3, ph + 3, 0, 0, 0, 0.45f, ph / 2 + 1.5f);
-            b->draw_rect(b->ctx, px, py, pw, ph, 0.93f, 0.93f, 0.93f, 0.95f, ph / 2);
-            if (b->draw_text) b->draw_text(b->ctx, px + (pw - tw) / 2, py + (ph - th) / 2, t, 0.08f, 0.08f, 0.08f, 1);
-        };
-        pill(0, bx - gap - lw - gap, s.xbox_names ? "LT" : "L2", false);
-        pill(bx + bw + gap + rw + gap, 0, s.xbox_names ? "RT" : "R2", true);
+        shadow_text(bx - gap - lw, cy - lh / 2, l, reveal);
+        shadow_text(bx + bw + gap, cy - rh / 2, r, reveal);
+        if(s.seek_prompts){
+            font=g_font_ctl;
+            fm::hud::triggers(s.xbox_names,bx-2*gap-lw,bx+bw+2*gap+rw,cy,
+                [&](const std::string& t){
+                    float w,h;
+                    text_size(t,w,h);
+                    return fm::hud::Size{w,h};
+                },[&](const fm::hud::Glyph& g){glyph(g,0,0,reveal);});
+            font=g_font_times;
+        }
     }
-    if (ctl) {
-        // Bottom-left controls box: title, a thin accent line, then "action ... buttons" rows.
-        font = g_font_ctl;
-        float aw = 0, bw2 = 0, lh = 0, tw, th;
-        for (auto& [act, btn] : s.controls) {
-            text_size(act, tw, th); aw = std::max(aw, tw); lh = std::max(lh, th);
-            text_size(btn, tw, th); bw2 = std::max(bw2, tw);
-        }
-        float hw, hh;
-        text_size(s.controls_title, hw, hh);
-        const float pad = lh * 0.75f, gap = lh * 1.6f, row = lh * 1.35f;
-        const float w = std::max(aw + gap + bw2, hw) + pad * 2;
-        const float h = pad * 2 + hh + lh * 0.55f + row * (float)s.controls.size() - (row - lh);
-        const float x = sw * 0.025f, y = sh * 0.955f - h;
-        b->draw_rect(b->ctx, x, y, w, h, 0.02f, 0.02f, 0.03f, 0.62f, lh * 0.35f);
-        b->draw_rect(b->ctx, x, y, lh * 0.18f, h, fr, fg, fb, 0.95f, lh * 0.09f);   // accent edge
-        put_text(x + pad, y + pad, s.controls_title, fr, fg, fb, 1);
-        float ry = y + pad + hh + lh * 0.55f;
-        b->draw_rect(b->ctx, x + pad, ry - lh * 0.32f, w - pad * 2, std::max(1.f, lh * 0.06f), 1, 1, 1, 0.18f, 0);
-        for (auto& [act, btn] : s.controls) {
-            put_text(x + pad, ry, act, 0.92f, 0.92f, 0.92f, 1);
-            text_size(btn, tw, th);
-            put_text(x + w - pad - tw, ry, btn, 1, 1, 1, 1);
-            ry += row;
-        }
-        font = g_font_times;
+    if(ctl || np_k>0){
+        const uint32_t faces[]={g_font_labels?g_font_labels:g_font_ctl,g_font_np?g_font_np:g_font_ctl,
+                                g_font_head?g_font_head:g_font_ctl,g_font_ctl};
+        auto cards=fm::hud::layout(s,sw,sh,ctl,np_k>0,
+            [&](fm::hud::Face face,const std::string& t){
+                font=faces[face];
+                float w,h;
+                text_size(t,w,h);
+                return fm::hud::Size{w,h};
+            });
+        auto panel=[&](const fm::hud::Card& card,float fade){
+            for(const auto& box:card.boxes)
+                b->draw_rect(b->ctx,card.x+box.x,card.y+box.y,box.w,box.h,box.r,box.g,box.b,box.a*fade,box.radius);
+            for(const auto& t:card.labels){
+                font=faces[t.face];
+                put_text(card.x+t.x,card.y+t.y,t.text,t.shade,t.shade,t.shade,fade);
+            }
+            font=g_font_ctl;
+            for(const auto& g:card.glyphs)glyph(g,card.x,card.y,fade);
+        };
+        if(ctl)panel(cards.controls,reveal);
+        if(np_k>0)panel(cards.track,np_k);
+        font=g_font_times;
     }
     if (src_k > 0) {
-        const std::string t = "Source: " + s.source;
+        const std::string& t = s.source;
         float w, h;
         text_size(t, w, h);
         const float px = bx + bw / 2 - w / 2 - h * 0.6f, py = by - h * 2.6f;
@@ -761,14 +873,13 @@ void bridge_draw(const fm::UiBridge* b)
         text_size("100", tw, th);
         const float vh = std::max(40.f, s.vol_h * sh), vw = std::max(4.f, bh * 1.6f);
         const float vx = bx + bw / 2 - vw / 2, vtop = by + bh + th * 0.9f;
-        b->draw_rect(b->ctx, vx, vtop, vw, vh, br, bg, bb, ba * vol_k, vw / 2);
-        const float f = vh * std::clamp(s.vol, 0, 100) / 100.f;
-        if (f > 0) b->draw_rect(b->ctx, vx, vtop + vh - std::max(f, vw), vw, std::max(f, vw), fr, fg, fb, fa * vol_k, vw / 2);
+        fm::hud::meter(s,true,vx,vtop,vw,vh,s.vol/100.f,vol_k,paint);
         const std::string v = std::to_string(s.vol);
         float w, h;
         text_size(v, w, h);
         shadow_text(vx + vw / 2 - w / 2, vtop + vh + th * 0.3f, v, vol_k);
     }
+    return true;
 }
 
 } // namespace
@@ -793,7 +904,9 @@ extern "C" __declspec(dllexport) int __cdecl vise_luau_set_ui_bridge(const fm::U
     if (d == 0) {
         if (bridge && bridge->size < offsetof(fm::UiBridge, draw_line)) return 1;   // too old to use
         fm::g_bridge = bridge;
-        if (fm::g_log) fm::g_log("bar: VISE overlay %s; the bars draw inside the game", bridge ? "bound" : "cleared");
+        fm::g_reload_fonts=true;
+        fm::g_bridge_frame_ms=0;
+        if (fm::g_log) fm::g_log("radio HUD: VISE overlay %s", bridge ? "bound" : "cleared");
         static std::atomic<bool> watching{false};
         if (bridge && !watching.exchange(true)) std::thread(install_size_watch).detach();
     }
@@ -814,8 +927,13 @@ extern "C" __declspec(dllexport) int __cdecl vise_luau_dispatch_ui(int overlay_o
     const int d = fm::g_depth;
     if (d == 0) {
         if (const fm::UiBridge* b = fm::g_bridge.load()) {
-            __try { bridge_draw(b); }
-            __except (EXCEPTION_EXECUTE_HANDLER) {}
+            __try {
+                const bool ok=bridge_draw(b);
+                if(fm::g_bridge.load()==b)fm::g_bridge_frame_ms=ok?GetTickCount64():0;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {
+                fm::g_bridge_frame_ms=0;
+            }
         }
     }
     static fm::SetBridgeFn sets[8];

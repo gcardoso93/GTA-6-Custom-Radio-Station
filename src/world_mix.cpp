@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <intrin.h>
 
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -50,8 +51,8 @@ PickListFn g_orig_list = nullptr;
 ByHashFn g_orig_hash = nullptr;
 
 enum class Mode { genre, none, any };
-volatile Mode g_mode = Mode::genre;
-volatile int g_share = 10;
+std::atomic<Mode> g_mode{Mode::genre};
+std::atomic<int> g_share{10};
 
 struct Hook {
     uint8_t* target = nullptr;
@@ -97,10 +98,8 @@ uint64_t apply(uint64_t st, Again again, uint64_t who, uint64_t what)
     if (mode == Mode::genre) return st;
     const uint64_t custom = (uint64_t)wheel_clone();
     if (!custom) return st;
-    // Our other stations too: a world radio on one would play its hidden game song, not your music.
-    auto ours = [&](uint64_t s) { return s == custom || wheel_is_extra((uintptr_t)s); };
-    for (int i = 0; i < 8 && ours(st); ++i) st = again();
-    if (ours(st)) st = 0;   // nothing but our stations came up: no station, like an empty pick
+    for (int i = 0; i < 8 && st == custom; ++i) st = again();
+    if (st == custom) st = 0;   // nothing but Custom came up: no station, like an empty pick
     // Hand the game Custom only while it is really in the station list (it can drop out until re-added).
     if (mode == Mode::any && st && roll(mix64(who * 31 + mix64(what) + mix64(st))) && wheel_custom_on_wheel())
         st = custom;
@@ -260,7 +259,7 @@ void world_mix_set_policy(LogFn L, const char* world_genre, int share, bool hook
         L("world mix: never: a car or place whose pick lands on Custom picks again (world_genre=none)");
     else if (mode == Mode::any)
         L("world mix: any genre: about %d%% of the stations picked for cars and places become Custom "
-          "(world_genre=any, world_share=%d; fixed stations stay)", (int)g_share, (int)g_share);
+          "(world_genre=any, world_share=%d; fixed stations stay)", g_share.load(), g_share.load());
 }
 
 void world_mix_uninstall()

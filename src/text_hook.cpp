@@ -13,7 +13,7 @@
 // function, so no station's text is modified.
 
 #include "text_hook.hpp"
-#include "wheel_inject.hpp"
+#include <vise_game.hpp>
 #include "wheel_probe.hpp"
 
 #include <windows.h>
@@ -57,10 +57,6 @@ struct SongText {
 };
 SongText g_song[2] = {{0x20, {0x2000, 0x2400}, 0, {0}}, {0x30, {0x2800, 0x2C00}, 0, {0}}};   // title, artist
 std::atomic<bool> g_song_ready{false};
-
-// Extra stations' names: {vtable, text} objects at +0x10*i, 0x400-byte text buffers from +0x100.
-uint8_t* g_extra_mem = nullptr;
-std::atomic<void*> g_extra_obj[kMaxExtraStations] = {};
 uint32_t g_song_n = 0;
 
 // Writes text into a 0x400-byte buffer in the template's encoding. Returns false if it can't be encoded.
@@ -90,21 +86,33 @@ bool write_text(uint8_t* str, const std::string& text)
 constexpr uint32_t kWheelOpenLabel = 0x6CE078BDu;
 std::atomic<unsigned long long> g_open_ms{0};
 
+// Dictionaries the game has looked text up in (text_hook_lookup tries them for a label).
+constexpr int kDicts = 8;
+std::atomic<uint32_t> g_dicts[kDicts];
+std::atomic<int> g_ndicts{0};
+
+std::atomic<bool> menu_dictionary{false};
+void* menu_label(uint32_t dict,uint32_t hash);
 void* __fastcall detour(uint32_t dict, uint32_t hash)
 {
+    {
+        const int n = g_ndicts.load(std::memory_order_relaxed);
+        bool seen = false;
+        for (int i = 0; i < n && !seen; ++i) seen = g_dicts[i].load(std::memory_order_relaxed) == dict;
+        if (!seen && n < kDicts) { g_dicts[n].store(dict, std::memory_order_relaxed); g_ndicts.store(n + 1, std::memory_order_release); }
+    }
     if (hash == kWheelOpenLabel) g_open_ms.store(GetTickCount64(), std::memory_order_relaxed);
     if (hash == kCustomLabel) {
         if (void* f = g_fake.load()) return f;
     }
-    for (int i = 0; i < kMaxExtraStations; ++i)
-        if (hash == kExtraStationHash[i]) {
-            if (void* o = g_extra_obj[i].load()) return o;
-            break;
-        }
     if (g_song_ready.load(std::memory_order_acquire)) {
         for (const SongText& s : g_song) {
             if (hash && hash == s.label.load(std::memory_order_acquire)) return g_mem + s.obj;
         }
+    }
+    if(((hash & 0xfffff000u)==0xc6ad0000u || hash==0x7021d371u) &&
+       menu_dictionary.load(std::memory_order_acquire)){
+        if(auto label=menu_label(dict,hash))return label;
     }
     void* r = g_orig(dict, hash);
     if (r && hash == g_template_label && !g_template.load()) g_template = r;
@@ -156,7 +164,72 @@ int text_kind(uintptr_t p, char* preview, size_t pn)
     return 0;
 }
 
+void* safe_lookup(uint32_t dict, uint32_t hash)
+{
+    __try { return g_orig(dict, hash); } __except (EXCEPTION_EXECUTE_HANDLER) { return nullptr; }
+}
+
+extern "C" const char* cr_radio_label(uint32_t hash);
+void* menu_label(uint32_t dict,uint32_t hash){
+    // Borrow the Settings label type, not the station-name buffers. The Rust
+    // side owns the UTF-8 text rings. Keep stable objects for both generations.
+    const char* text=cr_radio_label(hash);
+    if(!text)return nullptr;
+    struct Label { std::atomic<uintptr_t> type{}; std::atomic<const char*> text{}; };
+    static_assert(sizeof(Label)==16);
+    static Label labels[4097];
+    static std::atomic<uintptr_t> type{};
+    auto vt=type.load(std::memory_order_acquire);
+    if(!vt){
+        constexpr uint32_t settings=0x2226fb22u;
+        auto source=safe_lookup(dict,settings);
+        if(!source)source=safe_lookup(0xffffffffu,settings);
+        uintptr_t object[2]{};
+        if(!source || !rd(uintptr_t(source),object,sizeof(object)))return nullptr;
+        auto base=uintptr_t(find_game_base());
+        if(!base || object[0]<base || object[0]>=base+0x10000000u)return nullptr;
+        char sample[8]{};
+        if(text_kind(object[1],sample,sizeof(sample))!=1)return nullptr;
+        vt=object[0];
+        type.store(vt,std::memory_order_release);
+    }
+    auto& slot=labels[hash==0x7021d371u?4096u:hash&4095u];
+    slot.type.store(vt,std::memory_order_relaxed);
+    slot.text.store(text,std::memory_order_release);
+    return &slot;
+}
 } // namespace
+
+bool radio_menu_dictionary(bool enable){
+    menu_dictionary.store(enable && g_installed,std::memory_order_release);
+    return g_installed;
+}
+
+std::string text_hook_lookup(uint32_t hash)
+{
+    if (!g_orig || !hash || !g_kind) return {};
+    void* obj = safe_lookup(0xFFFFFFFFu, hash);   // all dictionaries
+    for (int i = 0, n = g_ndicts.load(std::memory_order_acquire); !obj && i < n; ++i)
+        obj = safe_lookup(g_dicts[i].load(std::memory_order_relaxed), hash);
+    if (!obj) return {};
+    uint64_t p = 0;
+    if (!rd((uintptr_t)obj + 8, &p, 8) || p < 0x10000 || p > 0x7FFFFFFFFFFFull) return {};
+    uint8_t b[512] = {};
+    if (!rd((uintptr_t)p, b, sizeof b - 2)) return {};
+    if (g_kind == 1) {
+        size_t n = 0;
+        while (n < sizeof b - 2 && b[n]) ++n;
+        return std::string(reinterpret_cast<char*>(b), n);
+    }
+    const wchar_t* w = reinterpret_cast<const wchar_t*>(b);
+    size_t n = 0;
+    while (n < (sizeof b - 2) / 2 && w[n]) ++n;
+    if (!n) return {};
+    const int m = WideCharToMultiByte(CP_UTF8, 0, w, (int)n, nullptr, 0, nullptr, nullptr);
+    std::string out(m > 0 ? m : 0, '\0');
+    if (m > 0) WideCharToMultiByte(CP_UTF8, 0, w, (int)n, out.data(), m, nullptr, nullptr);
+    return out;
+}
 
 bool text_hook_install(LogFn L, uint32_t template_label)
 {
@@ -204,7 +277,6 @@ void text_hook_disable()
 {
     g_song_ready = false;
     g_fake = nullptr;
-    for (auto& o : g_extra_obj) o = nullptr;
 }
 
 bool text_hook_build(LogFn L, const std::string& name)
@@ -251,26 +323,6 @@ bool text_hook_build(LogFn L, const std::string& name)
     g_song_ready.store(true, std::memory_order_release);
     g_fake = fake;
     L("text: Custom label %08X now reads \"%s\"", kCustomLabel, name.c_str());
-    return true;
-}
-
-bool text_hook_set_extra_name(int i, const std::string& name)
-{
-    if (i < 0 || i >= kMaxExtraStations || name.empty()) return false;
-    if (!g_fake.load() || !g_kind) return false;
-    if (g_extra_obj[i].load()) return true;
-    if (!g_extra_mem) {
-        g_extra_mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x100 + 0x400 * kMaxExtraStations,
-                                                         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        if (!g_extra_mem) return false;
-    }
-    uint8_t* obj = g_extra_mem + 0x10 * i;
-    uint8_t* buf = g_extra_mem + 0x100 + 0x400 * i;
-    if (!write_text(buf, name)) return false;
-    memcpy(obj, g_mem, 8);   // the same vtable as Custom's name object
-    const uint64_t bp = (uint64_t)(uintptr_t)buf;
-    memcpy(obj + 8, &bp, 8);
-    g_extra_obj[i] = obj;
     return true;
 }
 
