@@ -100,7 +100,7 @@ struct Config {
     bool wheel_mode = true;          // mode=wheel: Custom station on the radio wheel
     std::string station_name = "Custom";
     bool silence_clone = true;
-    bool separate_stations = true;   // wheel: each music source is its own station (no source button)
+    bool long_track = true;                           // experiment: force a 2-hour track on our hidden stations   // wheel: each music source is its own station (no source button)
     bool custom_text = true;
     int  station_icon = 0;
     std::string custom_logo = "logo.png";   // picture in the data folder; shown as Custom's logo if it exists
@@ -524,7 +524,7 @@ Config load_config(const std::wstring& path)
         else if (k == "STATION_NAME") c.station_name = v;
         else if (k == "CUSTOM_TEXT") c.custom_text = atoi(v.c_str()) != 0;
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
-        else if (k == "SEPARATE_STATIONS") c.separate_stations = atoi(v.c_str()) != 0;
+        else if (k == "LONG_TRACK") c.long_track = atoi(v.c_str()) != 0; c.separate_stations = atoi(v.c_str()) != 0;
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
         else if (k == "CUSTOM_LOGO") c.custom_logo = v;
         else if (k == "MUTE_GAME_RADIO") c.mute_game_radio = atoi(v.c_str()) != 0;
@@ -1671,13 +1671,82 @@ void VISE_CALL on_tick(void*, double dt)
                                    lens, n);
         g_engine.set_game_feed(true);
         // Custom: songs only, no DJ or ads (the copied station has its own). Repeated in case the game resets it.
+        static bool s_long_talk = false;   // experiment: songs-only turned off so a long show can play
         if ((g_music_only_timer -= dt) <= 0.0) {
             g_music_only_timer = 5.0;
-            inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, fm::kCustomHash, true);
+            inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, fm::kCustomHash, !s_long_talk);
             for (size_t i = 1; g_multi && i < g_wstations.size(); ++i)
-                inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, g_wstations[i].hash, true);
+                inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, g_wstations[i].hash, !s_long_talk);
             static bool s_logged = false;
             if (!s_logged) { s_logged = true; logf("game-sound: Custom set to songs only (no ads or talk segments)"); }
+        }
+        // Experiment (long_track): the stutters come from the hidden station changing songs every few
+        // minutes. Find one of the game's very long tracks (talk shows of 50 min to 2 h on WWFM, The Vault,
+        // On U) and force it on our stations, so the hidden song almost never changes.
+        static double s_long_timer = 3.0;
+        if (g_cfg.long_track && (s_long_timer -= dt) <= 0.0) {
+            s_long_timer = 1.0;
+            static const uint32_t kLong[] = {0xACBC6409u /* WWFM */, 0x914C61B6u /* The Vault */, 0x2D31AB60u /* On U */};
+            static uint32_t s_seen[3] = {};
+            static int s_skips[3] = {};
+            static int s_phase = 0, s_logs = 120;
+            static uint32_t s_hash = 0;
+            static float s_len = 0;
+            auto L = [&](const char* f, auto... a) { if (s_logs-- > 0) logf(f, a...); };
+            if (s_phase == 0) {
+                bool more = false;
+                for (int k = 0; k < 3 && !s_hash; ++k) {
+                    const float len = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, kLong[k]);
+                    const uint32_t h = inv.call<uint32_t>(N::AUDIO::GET_CURRENT_TRACK_SOUND_NAME, kLong[k]);
+                    if (h != s_seen[k]) {
+                        s_seen[k] = h;
+                        L("long-track: station %08X plays track %08X (%.1f s)", kLong[k], h, len);
+                        if (len >= 1500.f && h) { s_hash = h; s_len = len; break; }
+                        // Not a long one: skip that station on to its next track (it isn't the one you hear).
+                        if (len > 5.f && s_skips[k] < 30) {
+                            ++s_skips[k];
+                            inv.call<int32_t>(N::AUDIO::_SKIP_RADIO_CURRENT_TRACK_TO_TIME, kLong[k], len - 0.5f);
+                        }
+                    }
+                    more = more || s_skips[k] < 30;
+                }
+                if (s_hash) { s_phase = 1; L("long-track: found track %08X, %.0f min", s_hash, s_len / 60.f); }
+                else if (!more) { s_phase = 9; L("long-track: no long track found; gave up"); }
+            }
+            if (s_phase >= 1 && s_phase < 9) {
+                // Our stations: force the long track; if it isn't taken, end the current song so the forced
+                // one comes next, and as a last try let the station play talk.
+                static int s_tries = 0;
+                std::vector<uint32_t> ours{fm::kCustomHash};
+                for (size_t i = 1; g_multi && i < g_wstations.size(); ++i) ours.push_back(g_wstations[i].hash);
+                bool all = true;
+                for (uint32_t st : ours) {
+                    const uint32_t h = inv.call<uint32_t>(N::AUDIO::GET_CURRENT_TRACK_SOUND_NAME, st);
+                    const float len = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, st);
+                    if (h == s_hash) continue;
+                    all = false;
+                    if (s_tries % 5 == 0) {
+                        inv.call<void>(N::AUDIO::_FORCE_RADIO_STATION_TRACK, st, s_hash);
+                        L("long-track: forced %08X on station %08X (it plays %08X, %.1f s)", s_hash, st, h, len);
+                    }
+                    if (s_tries == 4 || s_tries == 14) {
+                        const int32_t ok = inv.call<int32_t>(N::AUDIO::_SKIP_RADIO_CURRENT_TRACK_TO_TIME, st, len - 0.5f);
+                        L("long-track: station %08X: ended its song so the forced one comes next (%s)", st, ok ? "ok" : "refused");
+                    }
+                }
+                if (s_tries == 10 && !all && !s_long_talk) {
+                    s_long_talk = true;
+                    g_music_only_timer = 0.0;
+                    L("long-track: not taken with songs only; letting our stations play talk to try again");
+                }
+                if (all && s_phase != 2) {
+                    s_phase = 2;
+                    L("long-track: all our stations play the long track (%.0f min)", s_len / 60.f);
+                } else if (!all) {
+                    if (s_phase == 2) { s_phase = 1; s_tries = 0; L("long-track: a station left the long track; forcing again"); }
+                    else if (++s_tries == 25) { s_phase = 9; L("long-track: the long track wasn't taken; gave up"); }
+                }
+            }
         }
     }
     const bool heard = g_game_sound && (fm::game_audio_custom_heard(1500) || (g_custom_speaker_near && !in_vehicle));
