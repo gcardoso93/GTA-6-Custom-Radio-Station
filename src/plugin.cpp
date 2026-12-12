@@ -100,7 +100,8 @@ struct Config {
     bool wheel_mode = true;          // mode=wheel: Custom station on the radio wheel
     std::string station_name = "Custom";
     bool silence_clone = true;
-    bool long_track = true;                           // experiment: force a 2-hour track on our hidden stations   // wheel: each music source is its own station (no source button)
+    bool long_track = true;                           // experiment: force a 2-hour track on our hidden stations
+    bool separate_stations = true;   // wheel: each music source is its own station (no source button)
     bool custom_text = true;
     int  station_icon = 0;
     std::string custom_logo = "logo.png";   // picture in the data folder; shown as Custom's logo if it exists
@@ -524,7 +525,8 @@ Config load_config(const std::wstring& path)
         else if (k == "STATION_NAME") c.station_name = v;
         else if (k == "CUSTOM_TEXT") c.custom_text = atoi(v.c_str()) != 0;
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
-        else if (k == "LONG_TRACK") c.long_track = atoi(v.c_str()) != 0; c.separate_stations = atoi(v.c_str()) != 0;
+        else if (k == "LONG_TRACK") c.long_track = atoi(v.c_str()) != 0;
+        else if (k == "SEPARATE_STATIONS") c.separate_stations = atoi(v.c_str()) != 0;
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
         else if (k == "CUSTOM_LOGO") c.custom_logo = v;
         else if (k == "MUTE_GAME_RADIO") c.mute_game_radio = atoi(v.c_str()) != 0;
