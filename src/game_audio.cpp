@@ -210,6 +210,7 @@ std::atomic<long long> g_replaced{0}, g_missed{0};
 
 // Custom's current stream (under g_st_mu): its key, connection, last packet and position in your music.
 uint64_t g_cur_key = 0;
+uint64_t g_next_key = 0;     // the stream taken as Custom's next song (0: none)
 void* g_cur_h = nullptr;
 uint64_t g_cur_last_us = 0;
 uint64_t g_cur_cursor = 0;
@@ -657,6 +658,17 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         const bool silent = in_len < kSilentPacket;
         if (!silent) s.silent_only = false;
         if (s.custom) {
+            // The old song played on after all (a stall, not its end): the stream taken as its next song
+            // goes back to the game.
+            if (g_next_key && g_next_key != key) {
+                const auto nx = g_streams.find(g_next_key);
+                if (nx != g_streams.end() && nx->second.next) {
+                    nx->second.next = false;
+                    if (g_log) g_log("game-sound: Custom's song went on; the stream taken as its next song is given back");
+                    if (research) rlog("next: stream %08X given back: Custom's stream %08X played on", nx->second.stream_id, s.stream_id);
+                }
+            }
+            g_next_key = 0;
             g_cur_key = key;
             g_cur_h = h;
             g_cur_last_us = now_us;
@@ -672,19 +684,22 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         } else if (silent && s.silent_only && s.activated_us && g_cur_key && key != g_cur_key && h == g_cur_h &&
                    g_custom_playing.load()) {
             // Custom's stream has gone quiet (no packet for 25 ms: it plays one every 20 ms) at the end of
-            // its song, and this stream was started in the 10 s before: it is Custom's next song.
+            // its song, and this stream was started 2-8 s before (the game starts the next song about 4.8 s
+            // early; a stream started just now is some other sound): it is Custom's next song.
             const unsigned long long ms = GetTickCount64();
             const float left = g_custom_left.load();
             const bool song_end = (left >= 0.0f && left < 2.5f && ms - g_custom_left_ms.load() < 1500) ||
                                   ms - g_custom_change_ms.load() < 1500;
             const auto cur = g_streams.find(g_cur_key);
             const bool cur_done = cur == g_streams.end() || !cur->second.custom || now_us - g_cur_last_us > 25000;
-            if (song_end && cur_done && now_us - g_cur_last_us < 2000000 && s.activated_us + 10000000 > g_cur_last_us) {
+            const uint64_t age = now_us - s.activated_us;
+            if (song_end && cur_done && now_us - g_cur_last_us < 2000000 && age >= 2000000 && age <= 8000000) {
                 bool other = false;   // only one such stream, or it isn't clear which one is Custom's
                 for (const auto& kv : g_streams)
                     if (kv.first != key && kv.second.next) { other = true; break; }
                 if (!other) {
                     s.next = true;
+                    g_next_key = key;
                     s.cursor = g_cur_cursor;
                     s.cursor_set = g_cur_cursor_set;
                     if (g_log) g_log("game-sound: Custom's next song started; your music carries on in it (%.0f ms after the last one's sound)",
