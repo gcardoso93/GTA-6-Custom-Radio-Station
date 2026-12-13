@@ -34,6 +34,7 @@
 #include "radio_volume_hook.hpp"
 #include "radio_objects.hpp"
 #include "game_audio.hpp"
+#include "research.hpp"
 #include "ds_pad.hpp"
 #include "spotify_capture.hpp"
 #include "youtube.hpp"
@@ -126,7 +127,8 @@ struct Config {
     bool wheel_mode = true;          // mode=wheel: Custom station on the radio wheel
     std::string station_name = "Custom";
     bool silence_clone = true;
-    bool long_track = true;          // experiment: force a 2-hour track on Custom's hidden station
+    bool long_track = false;         // experiment: force a 2-hour track on Custom's hidden station
+    bool research = true;            // research build: record how the game plays Custom (research folder)
     bool custom_text = true;
     int  station_icon = -1;
     std::string custom_logo = "logo.png";   // picture in the data folder; shown as Custom's logo if it exists
@@ -565,6 +567,7 @@ Config parse_config(const std::string& text)
         else if (k == "CUSTOM_TEXT") c.custom_text = atoi(v.c_str()) != 0;
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
         else if (k == "LONG_TRACK") c.long_track = atoi(v.c_str()) != 0;
+        else if (k == "RESEARCH") c.research = atoi(v.c_str()) != 0;
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
         else if (k == "CUSTOM_LOGO") c.custom_logo = v;
         else if (k == "MUTE_GAME_RADIO") c.mute_game_radio = atoi(v.c_str()) != 0;
@@ -2436,6 +2439,28 @@ void VISE_CALL on_tick(void*, double dt)
         const size_t n = std::min<size_t>(fm::game_audio_station_count(), 32);
         for (size_t i = 0; i < n; ++i) lens[i] = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::game_audio_station_hash(i));
         fm::game_audio_set_lengths(inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash), lens, n);
+        // Research: the game's own view of Custom's hidden song, and Custom's station object, 10 times a second.
+        static double s_research_timer = 0.0;
+        if (fm::research_on() && (s_research_timer -= dt) <= 0.0) {
+            s_research_timer = 0.1;
+            fm::ResearchNatives rn;
+            rn.custom_track = inv.call<uint32_t>(N::AUDIO::GET_CURRENT_TRACK_SOUND_NAME, fm::kCustomHash);
+            rn.custom_len = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash);
+            rn.custom_left = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, fm::kCustomHash);
+            rn.custom_time = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME, fm::kCustomHash);
+            rn.custom_time_i = inv.call<int32_t>(N::AUDIO::_GET_CURRENT_TRACK_TIME, fm::kCustomHash);
+            rn.player_station = inv.call<uint32_t>(N::AUDIO::_GET_PLAYER_RADIO_STATION_HASH);
+            if (rn.player_station && rn.player_station != fm::kCustomHash) {
+                rn.heard_track = inv.call<uint32_t>(N::AUDIO::GET_CURRENT_TRACK_SOUND_NAME, rn.player_station);
+                rn.heard_len = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, rn.player_station);
+                rn.heard_left = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, rn.player_station);
+            }
+            rn.custom_here = g_custom_here;
+            rn.in_vehicle = in_vehicle;
+            rn.custom_heard = fm::game_audio_custom_heard(1500);
+            fm::research_natives(rn);
+            fm::research_station_tick();
+        }
         g_engine.set_game_feed(true);
         // Custom: songs only, no DJ or ads (the copied station has its own). Repeated in case the game resets it.
         static bool s_long_talk = false;   // experiment: songs-only turned off so a long show can play
@@ -2703,6 +2728,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     // decoded sound is then replaced with yours (game_audio.cpp). Without it, the copy stays silent.
     g_game_sound = g_cfg.wheel_mode && g_cfg.game_sound && fm::game_audio_install(&logf, dir + L"\\custom-index.lsix");
     g_game_sound_tries = (g_cfg.wheel_mode && g_cfg.game_sound && !g_game_sound) ? 30 : 0;   // retried once a second
+    if (g_cfg.research) fm::research_start(&logf, dir);
     fm::wheel_set_silence(g_cfg.silence_clone && !g_game_sound);
     fm::wheel_set_world_genre(g_game_sound ? g_cfg.world_genre.c_str() : "none");
     fm::world_mix_set_policy(&logf, g_game_sound ? g_cfg.world_genre.c_str() : "none", g_cfg.world_share,
@@ -2907,6 +2933,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
     fm::custom_logo_stop();
     fm::radio_objects_uninstall();
     fm::world_mix_uninstall();
+    fm::research_stop();
     fm::game_audio_uninstall();
     fm::ds_pad_stop();
     if (g_watch.joinable()) {   // before level_stop: the watch hands new songs to it
