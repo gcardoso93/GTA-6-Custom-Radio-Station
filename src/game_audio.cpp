@@ -201,6 +201,7 @@ struct Stream {
     uint8_t act[128] = {};
     void* act_frames[24] = {};
     unsigned short act_nframes = 0;
+    uint64_t last_in = 0;            // research: its latest packet's address
 };
 unsigned long long g_refill_note_ms = 0;
 unsigned g_refills = 0;
@@ -661,6 +662,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         std::lock_guard<std::mutex> lk(g_st_mu);
         Stream& s = g_streams[key];
         if (research && !s.stream_id) { s.stream_id = stream; s.handle = h; }
+        if (research) s.last_in = in_ptr;
         analyse(s, key, c, frames, in_len, in_ptr, out_len);
         const uint64_t now_us = clock_us();
         const bool silent = in_len < kSilentPacket;
@@ -1017,6 +1019,26 @@ void research_mark(const char* why)
     if (strstr(why, "became") || strstr(why, "stopped") || strstr(why, "track changed")) research_xaudio_mark(now);
     if (n) rlog("mark: %s (trace %d%s)", why, n, fresh ? ", new" : "");
     else rlog("mark: %s (no more traces are saved this session)", why);
+}
+
+void game_audio_research_streams(std::vector<ResearchStream>& out, uint64_t since_us)
+{
+    out.clear();
+    std::lock_guard<std::mutex> lk(g_st_mu);
+    for (const auto& kv : g_streams) {
+        const Stream& s = kv.second;
+        if (!(s.custom || s.next || (s.act_us && s.act_us >= since_us))) continue;
+        ResearchStream r;
+        r.id = s.stream_id;
+        r.handle = (uint64_t)(uintptr_t)s.handle;
+        if (s.has_act) { memcpy(&r.act40, s.act + 0x40, 8); memcpy(&r.act48, s.act + 0x48, 8); }
+        r.last_in = s.last_in;
+        r.activated_us = s.act_us;
+        r.custom = s.custom;
+        r.next = s.next;
+        r.item = s.item;
+        out.push_back(r);
+    }
 }
 
 void game_audio_research_flush(bool final)
