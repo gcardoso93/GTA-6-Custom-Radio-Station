@@ -191,6 +191,7 @@ struct Stream {
     bool silent_only = true;         // every packet so far was one of those tiny silent ones
     bool next = false;               // taken as Custom's next song before its music could be recognized
     uint32_t next_real = 0;          // real packets since then that weren't recognized
+    uint32_t next_wrong = 0;         // packets since then that matched another song than Custom's
     // Research: when the stream was activated and how, its first and last packet, when it became Custom's.
     uint32_t stream_id = 0;
     void* handle = nullptr;
@@ -484,12 +485,19 @@ void analyse(Stream& s, uint64_t skey, const uint8_t* c, uint32_t frames, uint32
                     g_log("game-sound: a stream %s Custom's song (%s, %.1f s)", custom ? "plays" : "no longer plays",
                           kCatalog[item - 1].title, kCatalog[item - 1].seconds);
                 const bool became = custom && !s.custom;
+                // A stream taken as Custom's next song is given back only when several packets agree it is
+                // another song: one packet pair can match another song by chance (seen at a song's start).
                 if (s.next) {
-                    if (!custom && g_log)
-                        g_log("game-sound: the stream taken as Custom's next song plays %s instead; given back", kCatalog[item - 1].title);
-                    if (research_on()) rlog("next: stream %08X recognized: %s (%s)", s.stream_id, kCatalog[item - 1].title,
-                                            custom ? "Custom's, as expected" : "NOT Custom's: given back");
-                    s.next = false;
+                    if (custom) {
+                        if (research_on()) rlog("next: stream %08X recognized: %s (Custom's, as expected)", s.stream_id, kCatalog[item - 1].title);
+                        s.next = false;
+                    } else if (++s.next_wrong >= 5) {
+                        if (g_log) g_log("game-sound: the stream taken as Custom's next song plays %s instead; given back", kCatalog[item - 1].title);
+                        if (research_on()) rlog("next: stream %08X plays %s: NOT Custom's, given back", s.stream_id, kCatalog[item - 1].title);
+                        s.next = false;
+                    } else if (research_on()) {
+                        rlog("next: stream %08X matched %s once (%u); kept for now", s.stream_id, kCatalog[item - 1].title, s.next_wrong);
+                    }
                 }
                 s.custom = custom;
                 s.item = item;
