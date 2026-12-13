@@ -2439,6 +2439,7 @@ void VISE_CALL on_tick(void*, double dt)
         const size_t n = std::min<size_t>(fm::game_audio_station_count(), 32);
         for (size_t i = 0; i < n; ++i) lens[i] = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::game_audio_station_hash(i));
         fm::game_audio_set_lengths(inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash), lens, n);
+        fm::game_audio_set_custom_left(inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, fm::kCustomHash));
         // Research: the game's own view of Custom's hidden song, and Custom's station object, 10 times a second.
         static double s_research_timer = 0.0;
         if (fm::research_on() && (s_research_timer -= dt) <= 0.0) {
