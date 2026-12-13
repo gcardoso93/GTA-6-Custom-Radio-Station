@@ -44,6 +44,8 @@ void game_feed_set_live(bool on);
 void game_audio_set_custom_playing(bool on);
 // True if a Custom stream got your music within the last `ms` milliseconds.
 bool game_audio_custom_heard(unsigned ms);
+// Research (research.cpp's writer thread): saves a finished trace capture, and the command counts.
+void game_audio_research_flush(bool final = false);
 // For the log: streams replaced and packets of Custom's song that went through unchanged.
 void game_audio_stats(long long* replaced, long long* missed);
 
