@@ -8,6 +8,8 @@
 
 #include <windows.h>
 #include <xaudio2.h>
+#include <mmdeviceapi.h>
+#include <audioclient.h>
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +18,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -50,7 +53,8 @@ DetailsFn o_details = nullptr;
 CreateVoiceFn o_create = nullptr;
 std::atomic<bool> g_on{false};
 
-enum : uint32_t { kEvSubmit = 1, kEvStart = 2, kEvStop = 3, kEvFlush = 4, kEvVolume = 5, kEvDestroy = 6, kEvCreate = 7 };
+enum : uint32_t { kEvSubmit = 1, kEvStart = 2, kEvStop = 3, kEvFlush = 4, kEvVolume = 5, kEvDestroy = 6, kEvCreate = 7,
+                  kEvWasapi = 8, kEvWStart = 9, kEvWStop = 10 };
 struct XEv {
     uint64_t us, voice;
     uint32_t kind, bytes, tid, flags;
@@ -209,10 +213,161 @@ bool set_entry(void** vt, int i, void* fn, void** old)
     return true;
 }
 
+// ---- WASAPI: the sound the game (or its runner) hands to Windows, after all mixing ----
+// IAudioRenderClient: 3 GetBuffer, 4 ReleaseBuffer. IAudioClient: 3 Initialize, 10 Start, 11 Stop, 14 GetService.
+using GetBufFn = HRESULT(STDMETHODCALLTYPE*)(IAudioRenderClient*, UINT32, BYTE**);
+using RelBufFn = HRESULT(STDMETHODCALLTYPE*)(IAudioRenderClient*, UINT32, DWORD);
+using InitFn = HRESULT(STDMETHODCALLTYPE*)(IAudioClient*, AUDCLNT_SHAREMODE, DWORD, REFERENCE_TIME, REFERENCE_TIME,
+                                           const WAVEFORMATEX*, LPCGUID);
+using ClientFn = HRESULT(STDMETHODCALLTYPE*)(IAudioClient*);
+using ServiceFn = HRESULT(STDMETHODCALLTYPE*)(IAudioClient*, REFIID, void**);
+void** g_rvt = nullptr;   // render client vtable
+void** g_cvt = nullptr;   // audio client vtable
+GetBufFn o_getbuf = nullptr;
+RelBufFn o_relbuf = nullptr;
+InitFn o_init = nullptr;
+ClientFn o_cstart = nullptr, o_cstop = nullptr;
+ServiceFn o_service = nullptr;
+std::atomic<bool> g_won{false};
+struct Fmt { uint32_t tag = 0, ch = 0, rate = 0, bits = 0, block = 0; };
+Fmt g_mix;                                            // the device's mix format (clients made before the hook)
+std::unordered_map<uint64_t, Fmt> g_client_fmt;       // IAudioClient -> its format (under g_mu)
+std::unordered_map<uint64_t, uint64_t> g_render_client;   // IAudioRenderClient -> IAudioClient
+std::unordered_map<uint64_t, BYTE*> g_wbuf;            // IAudioRenderClient -> buffer from GetBuffer
+
+Fmt fmt_of(const WAVEFORMATEX* f)
+{
+    Fmt r;
+    if (!f) return r;
+    r.tag = f->wFormatTag;
+    if (f->wFormatTag == WAVE_FORMAT_EXTENSIBLE && f->cbSize >= 22)
+        r.tag = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(f)->SubFormat.Data1;   // 1 = PCM, 3 = float
+    r.ch = f->nChannels;
+    r.rate = f->nSamplesPerSec;
+    r.bits = f->wBitsPerSample;
+    r.block = f->nBlockAlign;
+    return r;
+}
+
+HRESULT STDMETHODCALLTYPE h_getbuf(IAudioRenderClient* rc, UINT32 frames, BYTE** data)
+{
+    const HRESULT hr = o_getbuf(rc, frames, data);
+    if (g_won.load() && SUCCEEDED(hr) && data) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_wbuf[(uint64_t)(uintptr_t)rc] = *data;
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE h_relbuf(IAudioRenderClient* rc, UINT32 frames, DWORD flags)
+{
+    if (g_won.load() && frames) {
+        BYTE* p = nullptr;
+        uint32_t block = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            const uint64_t k = (uint64_t)(uintptr_t)rc;
+            p = g_wbuf[k];
+            Fmt f = g_mix;
+            if (auto c = g_render_client.find(k); c != g_render_client.end())
+                if (auto cf = g_client_fmt.find(c->second); cf != g_client_fmt.end()) f = cf->second;
+            block = f.block;
+            Voice& v = g_voices[k];
+            if (!v.rate) { v.tag = f.tag; v.ch = f.ch; v.rate = f.rate; v.bits = f.bits; v.dch = f.block; v.drate = 2; }
+            ++v.submits;
+            v.bytes += (uint64_t)frames * block;
+        }
+        const bool silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+        push(kEvWasapi, reinterpret_cast<IXAudio2SourceVoice*>(rc), frames * block, flags, (float)frames,
+             silent || !block ? nullptr : p);
+    }
+    return o_relbuf(rc, frames, flags);
+}
+
+HRESULT STDMETHODCALLTYPE h_init(IAudioClient* c, AUDCLNT_SHAREMODE mode, DWORD sflags, REFERENCE_TIME dur, REFERENCE_TIME per,
+                                 const WAVEFORMATEX* f, LPCGUID guid)
+{
+    const HRESULT hr = o_init(c, mode, sflags, dur, per, f, guid);
+    if (g_won.load() && SUCCEEDED(hr) && f) {
+        const Fmt x = fmt_of(f);
+        {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_client_fmt[(uint64_t)(uintptr_t)c] = x;
+        }
+        rlog("wasapi: audio client %p initialized: mode %d, flags %lX, buffer %.1f ms, format %u, %u ch, %u Hz, %u bits; from %s",
+             (void*)c, (int)mode, sflags, dur / 10000.0, x.tag, x.ch, x.rate, x.bits, research_stack(2).c_str());
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE h_service(IAudioClient* c, REFIID iid, void** out)
+{
+    const HRESULT hr = o_service(c, iid, out);
+    if (g_won.load() && SUCCEEDED(hr) && out && *out && iid == __uuidof(IAudioRenderClient)) {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_render_client[(uint64_t)(uintptr_t)*out] = (uint64_t)(uintptr_t)c;
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE h_cstart(IAudioClient* c)
+{
+    if (g_won.load()) { push(kEvWStart, reinterpret_cast<IXAudio2SourceVoice*>(c), 0, 0, 0, nullptr); rlog("wasapi: client %p start; from %s", (void*)c, research_stack(2).c_str()); }
+    return o_cstart(c);
+}
+HRESULT STDMETHODCALLTYPE h_cstop(IAudioClient* c)
+{
+    if (g_won.load()) { push(kEvWStop, reinterpret_cast<IXAudio2SourceVoice*>(c), 0, 0, 0, nullptr); rlog("wasapi: client %p stop; from %s", (void*)c, research_stack(2).c_str()); }
+    return o_cstop(c);
+}
+
+// Finds the vtables with an audio client of our own (on its own thread, for COM), then wraps them.
+void wasapi_setup()
+{
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator* en = nullptr;
+    IMMDevice* dev = nullptr;
+    IAudioClient* ac = nullptr;
+    IAudioRenderClient* rc = nullptr;
+    WAVEFORMATEX* mix = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en);
+    if (SUCCEEDED(hr)) hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+    if (SUCCEEDED(hr)) hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ac);
+    if (SUCCEEDED(hr)) hr = ac->GetMixFormat(&mix);
+    if (SUCCEEDED(hr)) hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1000000, 0, mix, nullptr);
+    if (SUCCEEDED(hr)) hr = ac->GetService(__uuidof(IAudioRenderClient), (void**)&rc);
+    if (SUCCEEDED(hr) && rc && ac) {
+        g_mix = fmt_of(mix);
+        g_rvt = *reinterpret_cast<void***>(rc);
+        g_cvt = *reinterpret_cast<void***>(ac);
+        void* old = nullptr;
+        bool ok = set_entry(g_rvt, 3, (void*)&h_getbuf, &old); if (ok) o_getbuf = (GetBufFn)old;
+        ok = ok && set_entry(g_rvt, 4, (void*)&h_relbuf, &old); if (ok) o_relbuf = (RelBufFn)old;
+        ok = ok && set_entry(g_cvt, 3, (void*)&h_init, &old); if (ok) o_init = (InitFn)old;
+        ok = ok && set_entry(g_cvt, 10, (void*)&h_cstart, &old); if (ok) o_cstart = (ClientFn)old;
+        ok = ok && set_entry(g_cvt, 11, (void*)&h_cstop, &old); if (ok) o_cstop = (ClientFn)old;
+        ok = ok && set_entry(g_cvt, 14, (void*)&h_service, &old); if (ok) o_service = (ServiceFn)old;
+        g_won = ok;
+        rlog("wasapi: %s (render client vtable %s, client vtable %s); mix format %u, %u ch, %u Hz, %u bits",
+             ok ? "watching what every audio client sends to Windows" : "could not wrap the audio client functions",
+             research_where(g_rvt).c_str(), research_where(g_cvt).c_str(), g_mix.tag, g_mix.ch, g_mix.rate, g_mix.bits);
+    } else {
+        rlog("wasapi: own audio client failed (%08lX); not watched", (unsigned long)hr);
+    }
+    // Our own client is released before the hooks see any use of it (it never started).
+    if (rc) rc->Release();
+    if (ac) ac->Release();
+    if (mix) CoTaskMemFree(mix);
+    if (dev) dev->Release();
+    if (en) en->Release();
+    if (SUCCEEDED(co)) CoUninitialize();
+}
+
 } // namespace
 
 void research_xaudio_start()
 {
+    std::thread(wasapi_setup).join();
     HMODULE m = GetModuleHandleW(L"xaudio2_9.dll");
     if (!m) { rlog("xaudio: xaudio2_9.dll is not loaded in the game; not watched"); return; }
     auto create = reinterpret_cast<CreateFn>(GetProcAddress(m, "XAudio2Create"));
@@ -254,6 +409,17 @@ void research_xaudio_start()
 
 void research_xaudio_stop()
 {
+    if (g_rvt) {
+        g_won = false;
+        void* old = nullptr;
+        if (o_getbuf) set_entry(g_rvt, 3, (void*)o_getbuf, &old);
+        if (o_relbuf) set_entry(g_rvt, 4, (void*)o_relbuf, &old);
+        if (o_init) set_entry(g_cvt, 3, (void*)o_init, &old);
+        if (o_cstart) set_entry(g_cvt, 10, (void*)o_cstart, &old);
+        if (o_cstop) set_entry(g_cvt, 11, (void*)o_cstop, &old);
+        if (o_service) set_entry(g_cvt, 14, (void*)o_service, &old);
+        g_rvt = nullptr;
+    }
     if (!g_vt) return;
     g_on = false;
     void* old = nullptr;
@@ -269,7 +435,7 @@ void research_xaudio_stop()
 
 void research_xaudio_mark(uint64_t now)
 {
-    if (!g_on.load()) return;
+    if (!g_on.load() && !g_won.load()) return;
     std::lock_guard<std::mutex> lk(g_mu);
     if (g_cap.n) { g_cap.to = (std::min)((std::max)(g_cap.to, now + kSide), g_cap.from + 4 * kSide); return; }
     if (g_caps >= kMaxCaps) return;
@@ -278,7 +444,7 @@ void research_xaudio_mark(uint64_t now)
 
 void research_xaudio_flush(bool final)
 {
-    if (!g_vt && !final) return;
+    if (!g_vt && !g_rvt && !final) return;
     static unsigned long long next_report = 0;
     if (GetTickCount64() >= next_report || final) {
         next_report = GetTickCount64() + 10000;

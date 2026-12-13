@@ -20,12 +20,15 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace fm {
 namespace {
 
 std::atomic<bool> g_on{false};
+std::atomic<float> g_left{-1.0f};                 // Custom's song: time left (natives)
+std::atomic<unsigned long long> g_change_ms{0};   // when Custom's hidden track last changed
 std::wstring g_dir;
 LogFn g_log = nullptr;
 LARGE_INTEGER g_qpf{}, g_qp0{};
@@ -409,11 +412,80 @@ void research_natives(const ResearchNatives& n)
              heard ? " <HEARD CHANGE>" : "", jump ? " <TIME JUMP>" : "");
         if (now - last_ms >= 1000 || track || heard || jump || flags) { last = n; last_ms = now; }
     }
+    g_left = n.custom_left;
+    if (track) g_change_ms = now;
     if (track && count++ > 0) {
         research_mark("natives: Custom's hidden track changed");
         static int dumps = 0;
         if (dumps++ < 25 && g_watch_clone) dump_block("station-at-track-change", g_watch_clone, 0x1000);
     }
+}
+
+// ---- the link from Custom's station to its sound stream ----
+// Around each song change, follows every pointer out of Custom's station object (its current and next
+// track at +020/+028 swap at each change), up to 4 levels, and looks for what identifies a sound stream:
+// its decoder object (the Activate command's +40), its connection, or its packet buffer.
+std::map<std::string, int> g_link_seen;   // match text -> times seen
+int g_link_scans = 0;
+
+void link_scan(uintptr_t clone)
+{
+    std::vector<ResearchStream> streams;
+    const uint64_t now = research_us();
+    game_audio_research_streams(streams, now > 12000000 ? now - 12000000 : 0);
+    if (streams.empty()) return;
+    std::map<uint64_t, std::string> exact;                       // value -> what it is
+    std::vector<std::pair<std::pair<uint64_t, uint64_t>, std::string>> ranges;
+    for (const auto& r : streams) {
+        char d[96];
+        snprintf(d, sizeof d, "stream %08X%s%s (activated %.1f s ago)", r.id, r.custom ? " CUSTOM" : "", r.next ? " NEXT" : "",
+                 r.activated_us ? (now - r.activated_us) / 1e6 : -1.0);
+        if (r.act40) exact[r.act40] = std::string("decoder object of ") + d;
+        if (r.act48 && r.act48 != r.act40) exact[r.act48] = std::string("activate+48 of ") + d;
+        if (r.handle) exact[r.handle] = "decoder connection";
+        if (r.last_in) ranges.push_back({{r.last_in - 0x8000, r.last_in + 0x8000}, std::string("packet buffer of ") + d});
+    }
+    struct Node { uintptr_t a; std::string path; int depth; };
+    std::vector<Node> todo{{clone, "custom", 0}};
+    std::unordered_set<uintptr_t> seen{clone};
+    int nodes = 0, matches = 0;
+    std::vector<uint8_t> b(0x680);
+    while (!todo.empty() && nodes < 4000) {
+        Node n = todo.back();
+        todo.pop_back();
+        const size_t size = n.depth == 0 ? 0x668 : 0x200;
+        // Only plain committed read/write memory: never a guard page (a thread's stack edge) or code.
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery((const void*)n.a, &mi, sizeof mi) || mi.State != MEM_COMMIT ||
+            (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) || !(mi.Protect & (PAGE_READWRITE | PAGE_READONLY)) ||
+            n.a + size > (uintptr_t)mi.BaseAddress + mi.RegionSize)
+            continue;
+        if (!seh_read(b.data(), (const void*)n.a, size)) continue;
+        ++nodes;
+        for (size_t o = 0; o + 8 <= size; o += 8) {
+            uint64_t v;
+            memcpy(&v, &b[o], 8);
+            if (!v) continue;
+            char at[24];
+            snprintf(at, sizeof at, "+%03zX", o);
+            std::string what;
+            if (auto it = exact.find(v); it != exact.end()) what = it->second;
+            else for (const auto& r : ranges) if (v >= r.first.first && v < r.first.second) { what = r.second; break; }
+            if (!what.empty()) {
+                const std::string line = n.path + at + " = " + what;
+                if (g_link_seen[line]++ < 3) {
+                    rlog("link: %s (value %llX, depth %d)", line.c_str(), (unsigned long long)v, n.depth);
+                    ++matches;
+                }
+            }
+            if (n.depth < 4 && heap_ptr(v) && !seen.count((uintptr_t)v) && seen.size() < 20000) {
+                seen.insert((uintptr_t)v);
+                todo.push_back({(uintptr_t)v, n.path + at + "->", n.depth + 1});
+            }
+        }
+    }
+    if (g_link_scans++ < 400)
+        rlog("link: scan of %d blocks for %zu streams: %d new matches", nodes, streams.size(), matches);
 }
 
 void research_station_tick()
@@ -447,6 +519,14 @@ void research_station_tick()
             }
         }
         w.last.swap(b);
+    }
+    // The link search: twice a second from 8 s before the end of Custom's song to 3 s after it changed.
+    static unsigned long long next_scan = 0;
+    const unsigned long long ms = GetTickCount64();
+    const float left = g_left.load();
+    if (ms >= next_scan && ((left > 0 && left < 8.0f) || ms - g_change_ms.load() < 3000)) {
+        next_scan = ms + 500;
+        link_scan(clone);
     }
 }
 
