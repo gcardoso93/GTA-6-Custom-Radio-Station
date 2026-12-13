@@ -178,6 +178,7 @@ void writer()
             std::fflush(g_txt);
         }
         game_audio_research_flush();
+        research_xaudio_flush(false);
         if (GetTickCount64() >= next_report) {
             next_report = GetTickCount64() + 10000;
             report_stubs(false);
@@ -353,6 +354,7 @@ void research_start(LogFn log, const std::wstring& data_dir)
              st.wHour, st.wMinute, st.wSecond, game_audio_installed() ? "on" : "off");
     }
     scan_imports();
+    research_xaudio_start();
     rlog("research: %zu xapu.dll functions counted", g_stubs.size());
     g_writer = std::thread(writer);
     log("research: on; everything goes to %ls (send that folder after playing)", g_dir.c_str());
@@ -366,6 +368,8 @@ void research_stop()
     g_q_cv.notify_one();
     if (g_writer.joinable()) g_writer.join();
     game_audio_research_flush(true);
+    research_xaudio_stop();
+    research_xaudio_flush(true);
     // Put the game's imports back; the stub memory stays (a call may still be running through it).
     for (auto& s : g_stubs) {
         void* old = nullptr;
