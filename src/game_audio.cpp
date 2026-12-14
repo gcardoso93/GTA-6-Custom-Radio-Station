@@ -227,6 +227,17 @@ std::atomic<float> g_custom_left{-1.0f};
 std::atomic<unsigned long long> g_custom_left_ms{0};
 std::atomic<unsigned long long> g_custom_change_ms{0};   // the game's track for Custom changed
 constexpr uint32_t kSilentPacket = 24;   // packets shorter than this are the song file's leading silence
+
+// Custom's hidden song is at its very end: the game's clock for it counts down to about 0.02 s (read every
+// game tick), or the game has just changed its track. (Its stream can pause for 25 ms or more mid-song.)
+bool custom_song_ending()
+{
+    const unsigned long long ms = GetTickCount64();
+    const unsigned long long read = g_custom_left_ms.load();
+    const float left = g_custom_left.load();
+    if (left >= 0.0f && left < 0.5f && ms - read < 1500 && left - (ms - read) / 1000.0f < 0.15f) return true;
+    return ms - g_custom_change_ms.load() < 1500;
+}
 std::atomic<uint64_t> g_hold_key{0};     // the stream whose first packets are held back (0: none)
 constexpr size_t kMaxHeld = 8;
 
@@ -389,10 +400,7 @@ void hold_tick()
             cmds = take_held(s, key, h, false, g_custom_playing.load() ? "Custom's song didn't end within 8 s" : "Custom stopped");
         } else {
             // Custom's song ended: its stream has gone quiet (it plays a packet every 20 ms) at the song's end.
-            const unsigned long long ms = GetTickCount64();
-            const float left = g_custom_left.load();
-            const bool song_end = (left >= 0.0f && left < 2.5f && ms - g_custom_left_ms.load() < 1500) ||
-                                  ms - g_custom_change_ms.load() < 1500;
+            const bool song_end = custom_song_ending();
             const auto cur = g_streams.find(g_cur_key);
             const bool cur_done = cur == g_streams.end() || !cur->second.custom || now_us - g_cur_last_us > 25000;
             if (!song_end || !cur_done || g_cur_key == key) return;
@@ -742,7 +750,9 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         }
         if (research) ev(kEvEnq, (uint8_t)kind, h, stream, sequence);
         const HRESULT hr = next(h, cmd, total);
-        std::lock_guard<std::mutex> lk(g_st_mu);
+        std::unique_lock<std::mutex> lk(g_st_mu);
+        std::vector<Stream::Held> displaced;
+        void* displaced_h = nullptr;
         if (research) {
             Stream& old = g_streams[key];
             ev(kEvEnqDone | (old.custom ? kEvCustom : 0), (uint8_t)kind, h, stream, sequence, 0, total ? *total : 0, 0, 0, 0,
@@ -755,11 +765,20 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         }
         g_streams[key] = Stream{};
         if (kind == kActivate) g_streams[key].activated_us = clock_us();
-        // Custom's next song: started on Custom's connection about 5 s before Custom's song ends.
-        if (kind == kActivate && !g_hold_key.load() && h == g_cur_h && g_cur_key && key != g_cur_key && g_custom_playing.load()) {
-            const float left = g_custom_left.load();
-            if (left >= 3.0f && left <= 7.0f && GetTickCount64() - g_custom_left_ms.load() < 1500 &&
-                clock_us() - g_cur_last_us < 1000000) {
+        // Custom's next song: started on Custom's connection 4.87-4.98 s before Custom's song ends (other
+        // sounds start on that connection too). A later one in that window takes the place of an earlier one.
+        if (kind == kActivate && h == g_cur_h && g_cur_key && key != g_cur_key && g_custom_playing.load()) {
+            const unsigned long long ms = GetTickCount64();
+            const float left = g_custom_left.load() - (ms - g_custom_left_ms.load()) / 1000.0f;
+            if (left >= 4.6f && left <= 5.2f && ms - g_custom_left_ms.load() < 1500 && clock_us() - g_cur_last_us < 1000000) {
+                const uint64_t prev = g_hold_key.load();
+                if (prev && prev != key) {
+                    const auto pit = g_streams.find(prev);
+                    if (pit != g_streams.end() && pit->second.hold) {
+                        displaced_h = pit->second.hold_h;
+                        displaced = take_held(pit->second, prev, displaced_h, false, "a later stream took its place");
+                    }
+                }
                 Stream& s = g_streams[key];
                 s.hold = true;
                 s.hold_h = h;
@@ -777,6 +796,8 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 s.act_nframes = RtlCaptureStackBackTrace(1, 24, s.act_frames, nullptr);
             }
         }
+        lk.unlock();
+        if (!displaced.empty()) send_held(displaced_h, displaced);
         return hr;
     }
 
@@ -851,10 +872,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
             // Custom's stream has gone quiet (no packet for 25 ms: it plays one every 20 ms) at the end of
             // its song, and this stream was started 2-8 s before (the game starts the next song about 4.8 s
             // early; a stream started just now is some other sound): it is Custom's next song.
-            const unsigned long long ms = GetTickCount64();
-            const float left = g_custom_left.load();
-            const bool song_end = (left >= 0.0f && left < 2.5f && ms - g_custom_left_ms.load() < 1500) ||
-                                  ms - g_custom_change_ms.load() < 1500;
+            const bool song_end = custom_song_ending();
             const auto cur = g_streams.find(g_cur_key);
             const bool cur_done = cur == g_streams.end() || !cur->second.custom || now_us - g_cur_last_us > 25000;
             const uint64_t age = now_us - s.activated_us;
