@@ -44,8 +44,8 @@ void research_natives(const ResearchNatives& n);
 // Custom's station object in the game's radio memory: changes are written to research.txt.
 void research_station_tick();
 
-// research_xaudio.cpp: every XAudio2 source voice in the game (what is queued for playback, when, at what
-// volume), and the sound itself for 5 s around each change of Custom's hidden song (research-xaudio-N.bin).
+// research_xaudio.cpp: records what Windows plays (loopback of the default output) and saves 5 s on each
+// side of every change of Custom's hidden song as research-loopback-N.wav. Hooks nothing in the game.
 void research_xaudio_start();
 void research_xaudio_stop();
 void research_xaudio_mark(uint64_t now_us);
