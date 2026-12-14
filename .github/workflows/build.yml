@@ -41,6 +41,25 @@ jobs:
           build/pause/Release/gta6cr_vise_pause_contract.exe
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
+      # Test the new callback path without raising the plugin's ABI 1.1 minimum.
+      - name: Get VISE 0.5.0 offline host
+        uses: actions/checkout@v4
+        with:
+          repository: letilav0/VISE
+          ref: 64e08a19a3322dfa526a4c59d3ff502d7c775131
+          persist-credentials: false
+          path: vise-pause-src
+
+      - name: VISE 0.5.0 pause menu API
+        shell: pwsh
+        run: |
+          cmake -S tests -B build/pause-api -A x64 -T v143 -DGTA6CR_VISE_SOURCE="$env:GITHUB_WORKSPACE/vise-pause-src"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/pause-api --config Release --target gta6cr_vise_pause_api --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          build/pause-api/Release/gta6cr_vise_pause_api.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
       - name: Native Settings widget tests
         run: cargo test --locked --release --target-dir build/rust-tests --manifest-path third_party/radio-native/Cargo.toml
 

@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <vise.h>
 #include <cstdio>
+#include "../src/menu_vise_pause.hpp"
 
 // The release must still load on the Windows x64 VISE 0.4.0 runner. Do not
 // silently move the test's host ABI when the development SDK changes.
@@ -33,6 +34,8 @@ int wmain(int argc, wchar_t** argv)
         return 1;
     }
     host.abi_minor = 1;
+    fm::pause_row::api15::PausePage optional;
+    if (optional.supported(&host)) return 1;
     const auto status = init(&host, nullptr);
     if (status != VISE_ERR_INVALID_ARG) {
         std::fprintf(stderr, "VISE 0.4.0 host ABI 1.1: expected info validation, got status %d%s\n",

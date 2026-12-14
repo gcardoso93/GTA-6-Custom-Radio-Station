@@ -18,7 +18,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <vector>
 
 namespace fm {
 
@@ -47,17 +46,6 @@ void game_feed_set_live(bool on);
 void game_audio_set_custom_playing(bool on);
 // True if a Custom stream got your music within the last `ms` milliseconds.
 bool game_audio_custom_heard(unsigned ms);
-// Research (research.cpp's writer thread): saves a finished trace capture, and the command counts.
-void game_audio_research_flush(bool final = false);
-// Research: streams started since `since_us` (research clock) or carrying Custom's song now, with what
-// identifies them in memory (the Activate command's decoder object, the connection, the packet buffer).
-struct ResearchStream {
-    uint32_t id = 0;
-    uint64_t handle = 0, act40 = 0, act48 = 0, last_in = 0, activated_us = 0;
-    bool custom = false, next = false;
-    uint32_t item = 0;
-};
-void game_audio_research_streams(std::vector<ResearchStream>& out, uint64_t since_us);
 // For the log: streams replaced and packets of Custom's song that went through unchanged.
 void game_audio_stats(long long* replaced, long long* missed);
 

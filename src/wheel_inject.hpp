@@ -26,10 +26,5 @@ bool wheel_custom_is_current();
 uintptr_t wheel_clone();
 // Custom's RadioStationSettings copy (what the game resolves the Custom hash to), or null.
 void* wheel_custom_settings();
-// Research: the game's radio object, its station list, and a station's hash.
-uintptr_t wheel_radio_object();
-uint32_t wheel_station_count();
-uintptr_t wheel_station(uint32_t i);
-uint32_t wheel_station_hash(uintptr_t s);
 
 } // namespace fm

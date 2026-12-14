@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Modified for Custom Radio on 2026-12-12.
+// Modified for Custom Radio on 2026-12-12 and 2026-12-13.
 //! Native Settings tabs and widgets for the Custom Radio profile.
 
 use std::cell::UnsafeCell;
@@ -89,6 +89,52 @@ fn now_ms() -> u64 {
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_millis() as u64
+}
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn cr_vise_activate() -> bool;
+    fn cr_vise_return() -> bool;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cr_request_settings() {
+    if crate::READY.load(Ordering::Acquire) && crate::pause_entries::official() {
+        crate::pause_entries::cr_cancel_sidebar_return();
+        // Selection after a host rebuild supersedes any abandoned session.
+        if ACTIVE_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel) == SCREEN_RADIO {
+            crate::enqueue(2, 0, 0, 0);
+            CATEGORY.store(0, Ordering::Release);
+            ACTIVE_MENU.store(0, Ordering::Release);
+            *screen_lock() = None;
+        }
+        request(SCREEN_RADIO);
+    }
+}
+
+// VISE lends the event only for the duration of its callback. Pass through
+// everything the original native widgets should handle, including root Back.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cr_settings_input(event: *mut c_void) -> bool {
+    crate::READY.load(Ordering::Acquire)
+        && crate::pause_entries::official()
+        && unsafe { radio_input(event) }
+}
+
+fn claim_page() -> bool {
+    #[cfg(not(test))]
+    if crate::pause_entries::official() {
+        return unsafe { cr_vise_activate() };
+    }
+    true
+}
+
+fn release_page() -> bool {
+    #[cfg(not(test))]
+    if crate::pause_entries::official() {
+        return unsafe { cr_vise_return() };
+    }
+    true
 }
 
 /// Asks the next Settings screen to be ours (`SCREEN_RADIO`).
@@ -1269,7 +1315,7 @@ pub(crate) unsafe extern "system" fn hook_fill_tabs(this: *mut c_void) {
         && ACTIVE_MENU.load(Ordering::Acquire) == this as usize;
     let kind = if base == 0 || this.is_null() {
         SCREEN_NONE
-    } else if pending != SCREEN_NONE {
+    } else if pending != SCREEN_NONE && claim_page() {
         pending
     } else if same_menu {
         ACTIVE_SCREEN.load(Ordering::Acquire)
@@ -1277,8 +1323,12 @@ pub(crate) unsafe extern "system" fn hook_fill_tabs(this: *mut c_void) {
         SCREEN_NONE
     };
     if kind == SCREEN_NONE {
+        crate::pause_entries::cr_cancel_sidebar_return();
         if ACTIVE_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel) == SCREEN_RADIO {
             crate::enqueue(2, 0, 0, 0);
+            if crate::pause_entries::official() {
+                release_page();
+            }
             *screen_lock() = None;
         }
         CATEGORY.store(0, Ordering::Release);
@@ -1286,16 +1336,22 @@ pub(crate) unsafe extern "system" fn hook_fill_tabs(this: *mut c_void) {
         unsafe { orig(this) };
         return;
     }
+    let screen = build(kind);
+    if screen.tabs.is_empty() {
+        if ACTIVE_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel) == SCREEN_RADIO {
+            crate::enqueue(2, 0, 0, 0);
+            *screen_lock() = None;
+        }
+        if crate::pause_entries::official() {
+            release_page();
+        }
+        unsafe { orig(this) };
+        return;
+    }
     if !same_menu {
         crate::enqueue(1, 0, 0, 0);
         crate::enqueue(5, 0, 0, 0);
         crate::log("opening Custom Radio Settings");
-    }
-    let screen = build(kind);
-    if screen.tabs.is_empty() {
-        ACTIVE_SCREEN.store(SCREEN_NONE, Ordering::Release);
-        unsafe { orig(this) };
-        return;
     }
     let cats: Vec<u32> = screen.tabs.iter().map(|t| t.cat_id).collect();
     *screen_lock() = Some(screen);
@@ -1764,9 +1820,14 @@ pub(crate) unsafe extern "system" fn hook_settings_app_exit(
     a2: usize,
     a3: usize,
 ) -> usize {
-    if ACTIVE_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel) == SCREEN_RADIO {
+    let radio = ACTIVE_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel) == SCREEN_RADIO;
+    if radio {
         crate::enqueue(2, 0, 0, 0);
-        crate::pause_entries::return_to_radio();
+        // Legacy landing may reattach inside the original exit. VISE can
+        // reset selection during that call, so restore its row afterwards.
+        if !crate::pause_entries::official() {
+            crate::pause_entries::return_to_radio(false);
+        }
     }
     CATEGORY.store(0, Ordering::Release);
     ACTIVE_MENU.store(0, Ordering::Release);
@@ -1774,7 +1835,13 @@ pub(crate) unsafe extern "system" fn hook_settings_app_exit(
     DIRTY.store(false, Ordering::Release);
     type Orig = unsafe extern "system" fn(*mut c_void, usize, usize, usize) -> usize;
     let orig: Orig = unsafe { std::mem::transmute(ORIG_SETTINGS_APP_EXIT.load(Ordering::Acquire)) };
-    unsafe { orig(app, a1, a2, a3) }
+    let result = unsafe { orig(app, a1, a2, a3) };
+    // A synchronous rebuild clears VISE's selection. Return ownership to
+    // the host after that rebuild, not just before it.
+    if radio && release_page() && crate::pause_entries::official() {
+        unsafe { crate::pause_entries::after_radio_exit() };
+    }
+    result
 }
 
 /// Prepares the items' vtables; the hooks are placed by `pause_entries::install`.
@@ -1958,6 +2025,25 @@ mod tests {
         assert_eq!(unsafe { hook_vise_command(ctx, input) }, 0x10a);
         assert_eq!(unsafe { hook_vise_command(ctx, std::ptr::null_mut()) }, -37);
         assert_eq!(calls, 3);
+
+        // VISE 0.5 routes only the event, never an original handler. The
+        // same widget edit runs once. Stock Back remains a pass-through.
+        crate::pause_entries::set_official_for_test(true);
+        crate::READY.store(true, Ordering::Release);
+        ACTIVE_SCREEN.store(SCREEN_NONE, Ordering::Release);
+        cr_request_settings();
+        assert_eq!(take_pending(), SCREEN_RADIO);
+        assert_eq!(take_pending(), SCREEN_NONE);
+        assert!(!unsafe { cr_settings_input(input) });
+        ACTIVE_SCREEN.store(SCREEN_RADIO, Ordering::Release);
+        assert!(!unsafe { cr_settings_input(input) });
+        assert!(unsafe { cr_settings_input(std::ptr::from_mut(&mut msg).cast()) });
+        assert!(unsafe { cr_poll(&mut event) });
+        assert_eq!((event.kind, event.row, event.token), (3, 2, 17));
+        assert!(!unsafe { cr_poll(&mut event) });
+        assert_eq!(calls, 3);
+        crate::READY.store(false, Ordering::Release);
+        crate::pause_entries::set_official_for_test(false);
         CATEGORY.store(prev, Ordering::Release);
         LINEAR.store(line, Ordering::Release);
         ORIG_UI_COMMAND.store(old, Ordering::Release);

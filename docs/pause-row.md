@@ -78,11 +78,16 @@ not visible in exclusive fullscreen, try borderless mode.
 
 ## Implementation and troubleshooting
 
-The 1.0.2.1 adapter checks five UI entry points and four UI slots on startup.
-It finds the live sidebar after page setup, adds one sibling of Settings and
-routes the accepted radio action once, before the pause menu launches Settings.
-A focus change alone never requests the radio screen. Back
-requests focus on the radio row when the landing page returns. The game owns pause and resume. If sidebar registration fails, the mod does not launch a separate menu.
+On VISE 0.5.0 the mod checks for the `pause_menu` capability and registers
+one row on the first game script tick, not during plugin initialization.
+Registering earlier can crash VISE during loading. VISE handles the sidebar;
+the game draws the Settings widgets. Selecting the row opens the radio tabs.
+Moving the highlight alone never opens the page. Back returns to the radio
+row using the game's saved selection, not a second highlight.
+
+VISE 0.4.0 uses the existing shared input handler. Both paths keep the game
+in charge of pause and resume. If the host rejects the new row or another
+provider owns the screen, use the pause-only compatibility panel above.
 
 Native UI callbacks exchange snapshots and ordered events with the radio
 tick; only the tick accesses settings, library actions and live audio.

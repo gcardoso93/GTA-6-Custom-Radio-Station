@@ -1,4 +1,4 @@
-# Custom Radio v1.7.2 settings
+# Custom Radio v1.7.3 settings
 
 Open **Pause → Custom Radio Settings**, then highlight a setting to see what it does and its factory default. Defaults below use the INI representation, not your saved values. The same help stays visible while you edit.
 

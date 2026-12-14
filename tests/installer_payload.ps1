@@ -202,6 +202,21 @@ try {
         function Write-Warn($message) { [void]$warnings.Add($message) }
         function Set-LarpMnk($dir) { throw 'Unexpected input configuration change' }
         function Get-LatestRelease { throw 'Unexpected release lookup' }
+        # Keeping a tested loader should not produce a compatibility warning.
+        foreach ($pair in '0.4.0:1.1','0.5.0:1.5') {
+            $version,$abi = $pair.Split(':')
+            $state = [pscustomobject]@{ Complete=$true; Version=$version; Abi=[version]$abi }
+            $warnings.Clear()
+            if ((Select-ViseMode $state -SkipVise) -ne 'keep' -or $warnings.Count) {
+                throw "Unexpected VISE warning or update for $version"
+            }
+        }
+        $warnings.Clear()
+        $state = [pscustomobject]@{ Complete=$true; Version='0.5.1'; Abi=[version]'1.5' }
+        if ((Select-ViseMode $state -SkipVise) -ne 'keep' -or !($warnings -like '*0.5.1*may not work*')) {
+            throw 'Untested VISE version should still warn'
+        }
+        Write-Output 'PASS VISE installer warnings: 0.4.0, 0.5.0 and unknown patch'
         $answers.Enqueue('x')
         $answers.Enqueue('0')
         if ((Invoke-Install $bin) -eq 0 -or (Test-Path "$bin\plugins\$DATA_NAME.asi")) { throw 'Cancel wrote files' }

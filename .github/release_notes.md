@@ -1,6 +1,17 @@
 GTA6 Custom Radio adds your own **Custom** station to GTA VI's radio wheel (PC, game version 1.0.2.1, VISE).
 Play your own music (MP3, FLAC, WAV, OGG, MP4 / M4A / AAC, WMA), YouTube / YouTube Music playlists, your Plex server, or Spotify on it.
 
+### 1.7.3 — Native radio settings on VISE 0.5.0
+
+- Open **Pause → Custom Radio Settings** after your save loads. On VISE 0.5.0 the radio now uses the game's settings screen instead of the separate panel when the native screen is available.
+- The radio waits for the first game script tick before adding its entry. This avoids a loading crash seen when registering the entry during startup.
+- **Back** returns to **Custom Radio Settings**. Select it again without closing Pause. The ordinary **Settings** entry still opens the game's preferences.
+
+**Updating:** Close the game and run this release's installer. Choose **[1] Install / Update**. If you already have **VISE 0.4.0 or 0.5.0**, choose **[2] Custom Radio only** at the VISE prompt. You don't need to switch VISE versions. Your music, settings and links stay in place. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.7.3/README.md#install-or-update)
+
+<details>
+<summary>Previous release (1.7.2)</summary>
+
 ### 1.7.2 — VISE compatibility, radio HUD and installer fixes
 
 **Choose whether to update VISE.** On standalone runners, close the game and select **[1] Install / Update**. After you pick the runner folder, setup asks what to install:
@@ -21,6 +32,8 @@ On Frontier, leave the integrated host enabled and turn off the built-in radio b
 **Updating:** Extract the whole ZIP outside your runner folder and run its installer, or use the standalone installer for the latest public release. Updates keep your settings, music and links. The new [installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v1.7.2/README.md#install-or-update) and the ZIP's `README.txt` cover both options.
 
 The build now checks pause-menu compatibility against the pinned VISE 0.4.0 source. This doesn't test future VISE versions. Audio cuts, crackling and Linux/Proton compatibility remain under investigation.
+
+</details>
 
 <details>
 <summary>Previous releases (1.7.1 and 1.7.0)</summary>

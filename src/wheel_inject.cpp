@@ -324,11 +324,6 @@ void* wheel_custom_settings() { return g_built ? g_clone + AS_OFF : nullptr; }
 
 uintptr_t wheel_clone() { return g_built ? (uintptr_t)g_clone : 0; }
 
-uintptr_t wheel_radio_object() { return g_obj; }
-uint32_t wheel_station_count() { const uint32_t n = g_obj ? rd32(g_obj + O_COUNT) : 0; return n > 256 ? 256 : n; }
-uintptr_t wheel_station(uint32_t i) { return g_obj && i < 256 ? (uintptr_t)rq(g_obj + O_LIST + 8ull * i) : 0; }
-uint32_t wheel_station_hash(uintptr_t s) { return s ? station_hash(s) : 0; }
-
 bool wheel_custom_on_wheel()
 {
     if (!g_obj || !g_built) return false;

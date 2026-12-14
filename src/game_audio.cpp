@@ -1,7 +1,6 @@
 // game_audio.cpp  --  see game_audio.hpp.
 #include "game_audio.hpp"
 #include "wheel_probe.hpp"   // find_game_base
-#include "research.hpp"
 
 #include <windows.h>
 
@@ -192,16 +191,6 @@ struct Stream {
     bool next = false;               // taken as Custom's next song before its music could be recognized
     uint32_t next_real = 0;          // real packets since then that weren't recognized
     uint32_t next_wrong = 0;         // packets since then that matched another song than Custom's
-    // Research: when the stream was activated and how, its first and last packet, when it became Custom's.
-    uint32_t stream_id = 0;
-    void* handle = nullptr;
-    uint64_t act_us = 0, first_us = 0, last_us = 0, custom_us = 0, first_replaced_us = 0;
-    uint32_t before_custom = 0;      // packets decoded before it was found to be Custom's (heard as the game's song)
-    bool has_act = false;
-    uint8_t act[128] = {};
-    void* act_frames[24] = {};
-    unsigned short act_nframes = 0;
-    uint64_t last_in = 0;            // research: its latest packet's address
 };
 unsigned long long g_refill_note_ms = 0;
 unsigned g_refills = 0;
@@ -273,11 +262,6 @@ void fill(Stream& s, float* out, uint32_t frames, uint32_t ch)
             if (!s.refill) {
                 s.refill = true;
                 ++g_refills;
-                if (research_on()) {
-                    rlog("feed: your music ran short on stream %08X (cursor %llu, newest %llu, lead %llu frames, live %d)",
-                         s.stream_id, (unsigned long long)s.cursor, (unsigned long long)w, (unsigned long long)lead, g_live.load() ? 1 : 0);
-                    research_mark("your music ran short");
-                }
                 if (g_log && GetTickCount64() > g_quiet_until.load() && GetTickCount64() - g_refill_note_ms > 60000) {
                     g_refill_note_ms = GetTickCount64();
                     g_log("game-sound: Custom's sound ran short (%u time(s) so far)%s; a short gap while it buffers",
@@ -286,8 +270,6 @@ void fill(Stream& s, float* out, uint32_t frames, uint32_t ch)
             }
             s.short_frames += frames - i;
         } else if (i == frames && s.short_frames) {
-            if (research_on())
-                rlog("feed: stream %08X has music again after %.0f ms", s.stream_id, s.short_frames * 1000.0 / kRate);
             if (s.short_frames > kRate * 3 / 10 && g_log && GetTickCount64() > g_quiet_until.load())
                 g_log("game-sound: Custom's sound ran out for %.1f s (the player fell behind)", s.short_frames / (double)kRate);
             s.short_frames = 0;
@@ -307,144 +289,6 @@ struct Pending {
 std::unordered_map<void*, std::deque<Pending>> g_pending;   // by connection handle, in enqueue order
 constexpr size_t kMaxPending = 1024;                        // per connection; older ones are dropped
 std::atomic<long long> g_unmatched{0};
-
-// ---- research (research=1) ----
-// Every decoder command and result goes into a ring (about a minute); the seconds around each change of
-// Custom's hidden song are saved to research-trace-N.bin. Custom's streams are described in research.txt:
-// how each started (its Activate command and who sent it), when it was recognized, when it stopped, and
-// every hole in the decoded sound handed to the game while Custom is near you.
-struct Ev {
-    uint64_t us, h, in_ptr, out_ptr;
-    uint32_t tid, stream, seq, frames, first_frame, in_len, hr;
-    uint16_t item;
-    uint8_t kind, flags;
-};
-static_assert(sizeof(Ev) == 64, "trace record is 64 bytes");
-enum : uint8_t { kEvEnq = 1, kEvEnqDone = 2, kEvDeq = 4, kEvCustom = 8, kEvDj = 16, kEvApplied = 32, kEvUnmatched = 64 };
-constexpr size_t kEvRing = 1u << 18;
-std::mutex g_ev_mu;
-std::vector<Ev> g_ev;           // the ring, sized on first use
-uint64_t g_ev_n = 0;            // events written so far
-struct Capture {
-    uint64_t from = 0, to = 0;
-    int n = 0;                  // 0: none pending
-    std::string why;
-};
-Capture g_cap;
-int g_caps_done = 0;
-constexpr int kMaxCaptures = 40;
-constexpr uint64_t kCapSide = 12000000;   // us kept on each side of a mark
-std::atomic<long long> g_kinds[8];
-std::atomic<int> g_unknown_notes{16};
-std::atomic<int> g_cmd_notes{150};        // activations / deactivations of any stream, with who sent them
-std::atomic<int> g_hole_notes{500};
-// Under g_st_mu:
-int g_transitions = 0;
-uint64_t g_end_us = 0, g_end_last_pkt_us = 0;   // Custom's last stream: when it stopped, its last packet
-uint32_t g_end_item = 0;
-uint64_t g_last_custom_deq_us = 0;               // last packet of Custom's sound handed to the game
-uint64_t g_dump_key = 0;
-FILE* g_dump = nullptr;
-int g_dump_left = 0, g_dumps_done = 0;
-
-void ev(uint8_t flags, uint8_t kind, void* h, uint32_t stream, uint32_t seq, uint32_t frames = 0, uint32_t first = 0,
-        uint32_t in_len = 0, uintptr_t in_ptr = 0, uintptr_t out_ptr = 0, uint32_t hr = 0, uint32_t item = 0)
-{
-    std::lock_guard<std::mutex> lk(g_ev_mu);
-    if (g_ev.empty()) g_ev.resize(kEvRing);
-    g_ev[g_ev_n++ % kEvRing] = Ev{research_us(), (uint64_t)(uintptr_t)h, (uint64_t)in_ptr, (uint64_t)out_ptr,
-                                  (uint32_t)GetCurrentThreadId(), stream, seq, frames, first, in_len, hr, (uint16_t)item,
-                                  kind, flags};
-}
-
-std::string frames_str(void* const* f, unsigned n)
-{
-    std::string st;
-    for (unsigned i = 0; i < n; ++i) {
-        if (i) st += " < ";
-        st += research_where(f[i]);
-    }
-    return st;
-}
-
-// The Activate command of a stream: its bytes, and what the pointers in it point to (two levels).
-void note_activate(const char* tag, const Stream& s)
-{
-    if (!s.has_act) { rlog("%s: activate not seen", tag); return; }
-    rlog("%s: activate %s", tag, research_hex(s.act, sizeof s.act).c_str());
-    for (size_t o = 0; o + 8 <= sizeof s.act; o += 8) {
-        uint64_t v;
-        memcpy(&v, s.act + o, 8);
-        uint8_t d[96];
-        if (v <= 0x10000 || v >= 0x7FFFFFFFFFFFull || !seh_copy(d, (const void*)v, sizeof d)) continue;
-        rlog("%s:   act+%02zX -> %s: %s", tag, o, research_where((const void*)v).c_str(), research_hex(d, sizeof d).c_str());
-        for (size_t p = 0; p + 8 <= 64; p += 8) {
-            uint64_t w;
-            memcpy(&w, d + p, 8);
-            uint8_t e[64];
-            if (w <= 0x10000 || w >= 0x7FFFFFFFFFFFull || (w & 7) || !seh_copy(e, (const void*)w, sizeof e)) continue;
-            rlog("%s:     act+%02zX +%02zX -> %s: %s", tag, o, p, research_where((const void*)w).c_str(), research_hex(e, sizeof e).c_str());
-        }
-    }
-    rlog("%s: activated from %s", tag, frames_str(s.act_frames, s.act_nframes).c_str());
-}
-
-// A stream was just found to play Custom's song. Called with g_st_mu held.
-void note_custom_start(Stream& s, uint32_t frames)
-{
-    const uint64_t now = research_us();
-    s.custom_us = now;
-    const CatItem& ci = kCatalog[s.item - 1];
-    int others = 0;
-    for (const auto& kv : g_streams)
-        if (&kv.second != &s && kv.second.custom) ++others;
-    ++g_transitions;
-    rlog("transition %d: stream %08X plays Custom's song %s (%.1f s). activated %.3f, first packet %.3f, recognized %.3f "
-         "after %u packets (about %.0f ms of the game's own song went out unchanged). %d other stream(s) on Custom now.",
-         g_transitions, s.stream_id, ci.title, ci.seconds, s.act_us / 1e6, s.first_us / 1e6, now / 1e6, s.packets,
-         s.packets * (frames ? frames : 960) / 48.0, others);
-    if (g_end_us)
-        rlog("transition %d: the previous Custom stream (%s) stopped at %.3f, its last packet %.3f: %.0f ms from that "
-             "last packet to this stream's first; %.0f ms from it stopping to this one being recognized",
-             g_transitions, g_end_item ? kCatalog[g_end_item - 1].title : "?", g_end_us / 1e6, g_end_last_pkt_us / 1e6,
-             ((double)s.first_us - (double)g_end_last_pkt_us) / 1000.0, ((double)now - (double)g_end_us) / 1000.0);
-    char tag[48];
-    snprintf(tag, sizeof tag, "transition %d", g_transitions);
-    note_activate(tag, s);
-    research_mark("a stream became Custom's");
-}
-
-// A stream of Custom's stops (Deactivate, or Activate again). Called with g_st_mu held.
-void note_custom_end(const Stream& s, uint32_t kind)
-{
-    const uint64_t now = research_us();
-    g_end_us = now;
-    g_end_last_pkt_us = s.last_us;
-    g_end_item = s.item;
-    rlog("custom stream %08X (%s) %s: first packet %.3f, last %.3f, now %.3f; %u packets, %u with your music; from %s",
-         s.stream_id, s.item ? kCatalog[s.item - 1].title : "?", kind == kDeactivate ? "deactivated" : "activated again",
-         s.first_us / 1e6, s.last_us / 1e6, now / 1e6, s.packets, s.replaced, research_stack(2).c_str());
-    research_mark("Custom's stream stopped");
-}
-
-void research_dump(uint64_t key, const Stream& s, const uint8_t* pkt, uint32_t in_len)
-{
-    if (!g_dump && g_dumps_done < 3 && s.custom && s.item) {
-        wchar_t name[64];
-        swprintf(name, 64, L"\\research-packets-%d.bin", g_dumps_done + 1);
-        g_dump = _wfopen((research_dir() + name).c_str(), L"wb");
-        if (!g_dump) { g_dumps_done = 3; return; }
-        g_dump_key = key;
-        g_dump_left = 500;
-        ++g_dumps_done;
-        rlog("packets: saving %d packets of %s to research-packets-%d.bin (u32 size + bytes each)", g_dump_left,
-             kCatalog[s.item - 1].title, g_dumps_done);
-    }
-    if (!g_dump || key != g_dump_key) return;
-    fwrite(&in_len, 4, 1, g_dump);
-    fwrite(pkt, 1, in_len, g_dump);
-    if (--g_dump_left <= 0) { fclose(g_dump); g_dump = nullptr; }
-}
 
 // Fingerprints one packet (the packet is the game's input, readable before it is decoded) and decides
 // what happens to its decoded sound. Called with g_st_mu held.
@@ -475,8 +319,8 @@ void analyse(Stream& s, uint64_t skey, const uint8_t* c, uint32_t frames, uint32
                     std::fabs(g_station_len[kCustomSource].load() - ci.seconds) > kSameLength) {
                     const unsigned long long now = GetTickCount64();
                     bool other = false;
-                    // (A stream taken as Custom's next song counts too: in the test a nearby radio's new Back
-                    // Country song was taken here while Custom's real next song was still in its silence.)
+                    // (A stream taken as Custom's next song counts too: in testing a nearby radio's new song
+                    // was taken here while Custom's real next song was still in its silence.)
                     for (const auto& kv : g_streams)
                         if (&kv.second != &s && (kv.second.custom || kv.second.next) && now - kv.second.last_ms < 1000) {
                             other = true;
@@ -490,28 +334,19 @@ void analyse(Stream& s, uint64_t skey, const uint8_t* c, uint32_t frames, uint32
                 if (custom != s.custom && g_log)
                     g_log("game-sound: a stream %s Custom's song (%s, %.1f s)", custom ? "plays" : "no longer plays",
                           kCatalog[item - 1].title, kCatalog[item - 1].seconds);
-                const bool became = custom && !s.custom;
                 // A stream taken as Custom's next song is given back only when several packets agree it is
                 // another song: one packet pair can match another song by chance (seen at a song's start).
                 if (s.next) {
                     if (custom) {
-                        if (research_on()) rlog("next: stream %08X recognized: %s (Custom's, as expected)", s.stream_id, kCatalog[item - 1].title);
                         s.next = false;
                     } else if (++s.next_wrong >= 5) {
                         if (g_log) g_log("game-sound: the stream taken as Custom's next song plays %s instead; given back", kCatalog[item - 1].title);
-                        if (research_on()) rlog("next: stream %08X plays %s: NOT Custom's, given back", s.stream_id, kCatalog[item - 1].title);
                         s.next = false;
-                    } else if (research_on()) {
-                        rlog("next: stream %08X matched %s once (%u); kept for now", s.stream_id, kCatalog[item - 1].title, s.next_wrong);
                     }
                 }
                 s.custom = custom;
                 s.item = item;
                 s.ever_item = true;
-                if (became && research_on()) note_custom_start(s, frames);
-                else if (!custom && research_on() && s.packets < 3)
-                    rlog("stream %08X plays %s (%s, %.1f s): not Custom's (Custom's length %.2f)", s.stream_id,
-                         kCatalog[item - 1].title, kCatalog[item - 1].role, kCatalog[item - 1].seconds, g_custom_len.load());
                 ++s.matched;
             }
         }
@@ -545,7 +380,6 @@ void analyse(Stream& s, uint64_t skey, const uint8_t* c, uint32_t frames, uint32
                 match_note(skey, key, which, into, action);
             }
         }
-        if (research_on()) research_dump(skey, s, pkt, in_len);
         s.prev_crc = crc;
         s.have_prev = true;
     } else {
@@ -553,10 +387,6 @@ void analyse(Stream& s, uint64_t skey, const uint8_t* c, uint32_t frames, uint32
     }
 
     s.last_ms = GetTickCount64();
-    if (research_on()) {
-        s.last_us = research_us();
-        if (!s.packets) s.first_us = s.last_us;
-    }
     ++s.packets;
     if (frames) s.ch = out_len / (4 * frames) >= 2 ? 2 : 1;
 }
@@ -575,21 +405,6 @@ void apply(const Pending& p)
         const uint32_t ch = p.out_len / (4 * p.frames) >= 2 ? 2 : 1;
         const uint32_t n = (std::min)(p.frames, p.out_len / (4 * ch));
         fill(s, reinterpret_cast<float*>(p.out), n, ch);
-        if (research_on()) {
-            const uint64_t now = research_us();
-            if (!s.first_replaced_us) {
-                s.first_replaced_us = now;
-                rlog("stream %08X: first packet with your music handed to the game at %.3f (%.0f ms after its first packet)",
-                     s.stream_id, now / 1e6, ((double)now - (double)s.first_us) / 1000.0);
-            }
-            if (g_last_custom_deq_us && now - g_last_custom_deq_us > 100000 && g_custom_playing.load() &&
-                g_hole_notes.fetch_sub(1) > 0) {
-                rlog("hole: no sound of Custom's handed to the game for %.0f ms (stream %08X, packet %u)",
-                     (now - g_last_custom_deq_us) / 1000.0, s.stream_id, s.packets);
-                research_mark("a hole in Custom's sound");
-            }
-            g_last_custom_deq_us = now;
-        }
         g_last_heard = GetTickCount64();
         ++g_replaced;
     }
@@ -604,50 +419,14 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
     memcpy(&kind, c, 4);
     memcpy(&stream, c + 4, 4);
     memcpy(&sequence, c + 8, 4);
-    const bool research = research_on();
-    if (research) {
-        ++g_kinds[kind < 7 ? kind : 7];
-        if (kind != kActivate && kind != kDeactivate && kind != kProcess) {
-            uint8_t big[128] = {};
-            const bool got = seh_copy(big, cmd, sizeof big);
-            if (g_unknown_notes.fetch_sub(1) > 0)
-                rlog("decoder: command of kind %u on stream %08X: %s; from %s", kind, stream,
-                     research_hex(got ? big : c, got ? sizeof big : sizeof c).c_str(), research_stack(2).c_str());
-            ev(kEvEnq, (uint8_t)kind, h, stream, sequence);
-            const HRESULT hr = next(h, cmd, total);
-            ev(kEvEnqDone, (uint8_t)kind, h, stream, sequence, 0, total ? *total : 0, 0, 0, 0, (uint32_t)hr);
-            return hr;
-        }
-    }
     if (kind != kActivate && kind != kDeactivate && kind != kProcess) return next(h, cmd, total);
 
     const uint64_t key = stream_key(h, stream);
     if (kind != kProcess) {
-        if (research) ev(kEvEnq, (uint8_t)kind, h, stream, sequence);
         const HRESULT hr = next(h, cmd, total);
         std::lock_guard<std::mutex> lk(g_st_mu);
-        if (research) {
-            Stream& old = g_streams[key];
-            ev(kEvEnqDone | (old.custom ? kEvCustom : 0), (uint8_t)kind, h, stream, sequence, 0, total ? *total : 0, 0, 0, 0,
-               (uint32_t)hr, old.item);
-            if (old.custom) note_custom_end(old, kind);
-            if (g_dump && key == g_dump_key) { fclose(g_dump); g_dump = nullptr; }
-            if (g_cmd_notes.fetch_sub(1) > 0)
-                rlog("decoder: %s stream %08X on %p (hr %08lX): %s; from %s", kind == kActivate ? "activate" : "deactivate",
-                     stream, h, (unsigned long)hr, research_hex(c, sizeof c).c_str(), research_stack(2).c_str());
-        }
         g_streams[key] = Stream{};
         if (kind == kActivate) g_streams[key].activated_us = clock_us();
-        if (research) {
-            Stream& s = g_streams[key];
-            s.stream_id = stream;
-            s.handle = h;
-            if (kind == kActivate) {
-                s.act_us = research_us();
-                s.has_act = seh_copy(s.act, cmd, sizeof s.act) || seh_copy(s.act, cmd, 64);
-                s.act_nframes = RtlCaptureStackBackTrace(1, 24, s.act_frames, nullptr);
-            }
-        }
         return hr;
     }
 
@@ -666,8 +445,6 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
     {
         std::lock_guard<std::mutex> lk(g_st_mu);
         Stream& s = g_streams[key];
-        if (research && !s.stream_id) { s.stream_id = stream; s.handle = h; }
-        if (research) s.last_in = in_ptr;
         analyse(s, key, c, frames, in_len, in_ptr, out_len);
         const uint64_t now_us = clock_us();
         const bool silent = in_len < kSilentPacket;
@@ -681,7 +458,6 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 if (nx != g_streams.end() && nx->second.next) {
                     nx->second.next = false;
                     if (g_log) g_log("game-sound: Custom's song went on; the stream taken as its next song is given back");
-                    if (research) rlog("next: stream %08X given back: Custom's stream %08X played on", nx->second.stream_id, s.stream_id);
                 }
             }
             // While a next song is pending, a third stream found to be Custom's (another radio on Custom)
@@ -725,17 +501,9 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                     s.cursor_set = g_cur_cursor_set;
                     if (g_log) g_log("game-sound: Custom's next song started; your music carries on in it (%.0f ms after the last one's sound)",
                                      (now_us - g_cur_last_us) / 1000.0);
-                    if (research) rlog("next: stream %08X taken as Custom's next song, %.0f ms after the old one's last packet, activated %.0f ms before",
-                                       s.stream_id, (now_us - g_cur_last_us) / 1000.0, (now_us - s.activated_us) / 1000.0);
                     g_cur_last_us = now_us;
                 }
             }
-        }
-        if (research) {
-            uint32_t first_frame;
-            memcpy(&first_frame, c + 32, 4);
-            ev(kEvEnq | (s.custom ? kEvCustom : 0) | (s.dj ? kEvDj : 0), kProcess, h, stream, sequence, frames, first_frame,
-               in_len, in_ptr, out_ptr, 0, s.item);
         }
         if ((s.custom || s.next || s.dj) && out_ptr && frames) {
             auto& q = g_pending[h];
@@ -745,7 +513,6 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         }
     }
     const HRESULT hr = next(h, cmd, total);
-    if (research) ev(kEvEnqDone, kProcess, h, stream, sequence, 0, total ? *total : 0, 0, 0, 0, (uint32_t)hr);
     if (FAILED(hr) && queued) {
         // Not queued after all (queue full, bad stream): its sound never comes.
         std::lock_guard<std::mutex> lk(g_st_mu);
@@ -771,18 +538,11 @@ HRESULT hooked_dequeue(void* h, uint8_t* result)
     memcpy(&kind, id, 4);
     memcpy(&stream, id + 4, 4);
     memcpy(&sequence, id + 8, 4);
-    const bool research = research_on();
-    if (kind != kProcess) {
-        if (research) ev(kEvDeq, (uint8_t)kind, h, stream, sequence);
-        return hr;
-    }
+    if (kind != kProcess) return hr;
 
     std::lock_guard<std::mutex> lk(g_st_mu);
     auto pit = g_pending.find(h);
-    if (pit == g_pending.end() || pit->second.empty()) {
-        if (research) ev(kEvDeq, (uint8_t)kind, h, stream, sequence);
-        return hr;
-    }
+    if (pit == g_pending.end() || pit->second.empty()) return hr;
     auto& q = pit->second;
     // Results come in the order commands were queued; match the stream and its command's number.
     auto found = q.end();
@@ -790,13 +550,9 @@ HRESULT hooked_dequeue(void* h, uint8_t* result)
         if (it->stream == stream && it->sequence == sequence) { found = it; break; }
     if (found == q.end()) {
         ++g_unmatched;
-        if (research) ev(kEvDeq, (uint8_t)kind, h, stream, sequence);
         return hr;
     }
     apply(*found);
-    if (research)
-        ev(kEvDeq | kEvApplied | (found->custom ? kEvCustom : 0) | (found->dj ? kEvDj : 0), (uint8_t)kind, h, stream, sequence,
-           found->frames, 0, 0, 0, found->out);
     q.erase(found);
     return hr;
 }
@@ -986,7 +742,6 @@ void game_feed_set_live(bool on)
 
 void game_feed_flush()
 {
-    rlog("feed: your song changed or skipped: streams move on to the new audio");
     std::lock_guard<std::mutex> lk(g_ring_mu);
     g_flush_at = g_written;
     g_quiet_until = GetTickCount64() + 4000;
@@ -1002,113 +757,6 @@ void game_audio_stats(long long* replaced, long long* missed)
 {
     *replaced = g_replaced.load();
     *missed = g_missed.load();
-}
-
-void research_mark(const char* why)
-{
-    if (!research_on()) return;
-    const uint64_t now = research_us();
-    int n = 0;
-    bool fresh = false;
-    {
-        std::lock_guard<std::mutex> lk(g_ev_mu);
-        if (g_cap.n == 0) {
-            if (g_caps_done < kMaxCaptures) {
-                g_cap.n = ++g_caps_done;
-                g_cap.from = now > kCapSide ? now - kCapSide : 0;
-                g_cap.to = now + kCapSide;
-                g_cap.why = why;
-                fresh = true;
-            }
-        } else {
-            g_cap.to = (std::min)((std::max)(g_cap.to, now + kCapSide), g_cap.from + 5 * kCapSide);
-            if (g_cap.why.size() < 400) { g_cap.why += "; "; g_cap.why += why; }
-        }
-        n = g_cap.n;
-    }
-    // The sound queued for playback is kept around Custom's song changes (not around every hole).
-    if (strstr(why, "became") || strstr(why, "stopped") || strstr(why, "track changed")) research_xaudio_mark(now);
-    if (n) rlog("mark: %s (trace %d%s)", why, n, fresh ? ", new" : "");
-    else rlog("mark: %s (no more traces are saved this session)", why);
-}
-
-void game_audio_research_streams(std::vector<ResearchStream>& out, uint64_t since_us)
-{
-    out.clear();
-    std::lock_guard<std::mutex> lk(g_st_mu);
-    for (const auto& kv : g_streams) {
-        const Stream& s = kv.second;
-        if (!(s.custom || s.next || (s.act_us && s.act_us >= since_us))) continue;
-        ResearchStream r;
-        r.id = s.stream_id;
-        r.handle = (uint64_t)(uintptr_t)s.handle;
-        if (s.has_act) { memcpy(&r.act40, s.act + 0x40, 8); memcpy(&r.act48, s.act + 0x48, 8); }
-        r.last_in = s.last_in;
-        r.activated_us = s.act_us;
-        r.custom = s.custom;
-        r.next = s.next;
-        r.item = s.item;
-        out.push_back(r);
-    }
-}
-
-void game_audio_research_flush(bool final)
-{
-    if (!research_on()) return;
-    static unsigned long long next_kinds = 0;
-    if (GetTickCount64() >= next_kinds || final) {
-        next_kinds = GetTickCount64() + 10000;
-        long long r = g_replaced.load(), u = g_unmatched.load();
-        rlog("decoder: commands so far by kind: activate %lld, deactivate %lld, process %lld, 0: %lld, 4: %lld, 5: %lld, "
-             "6: %lld, other %lld; packets with your music %lld, results not matched %lld, traces %d", g_kinds[1].load(),
-             g_kinds[2].load(), g_kinds[3].load(), g_kinds[0].load(), g_kinds[4].load(), g_kinds[5].load(),
-             g_kinds[6].load(), g_kinds[7].load(), r, u, g_caps_done);
-    }
-    Capture c;
-    std::vector<Ev> out;
-    uint64_t lo = 0, hi = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_ev_mu);
-        if (!g_cap.n || (!final && research_us() < g_cap.to)) return;
-        c = g_cap;
-        g_cap = Capture{};
-        hi = g_ev_n;
-        lo = hi > kEvRing ? hi - kEvRing : 0;
-        // Events are in time order: find the first one inside the capture.
-        uint64_t a = lo, b = hi;
-        while (a < b) {
-            const uint64_t m = a + (b - a) / 2;
-            if (g_ev[m % kEvRing].us < c.from) a = m + 1; else b = m;
-        }
-        lo = a;
-    }
-    // Copied a piece at a time, so the decoder threads never wait long.
-    for (uint64_t i = lo; i < hi;) {
-        std::lock_guard<std::mutex> lk(g_ev_mu);
-        const uint64_t oldest = g_ev_n > kEvRing ? g_ev_n - kEvRing : 0;
-        if (i < oldest) i = oldest;
-        const uint64_t end = (std::min)(hi, i + 8192);
-        for (; i < end; ++i) {
-            const Ev& e = g_ev[i % kEvRing];
-            if (e.us > c.to) { i = hi; break; }
-            out.push_back(e);
-        }
-    }
-    wchar_t name[64];
-    swprintf(name, 64, L"\\research-trace-%d.bin", c.n);
-    if (FILE* f = _wfopen((research_dir() + name).c_str(), L"wb")) {
-        const char magic[8] = {'G', 'C', 'R', 'T', 'R', 'C', '1', 0};
-        const uint64_t cnt = out.size();
-        fwrite(magic, 1, 8, f);
-        fwrite(&cnt, 8, 1, f);
-        fwrite(&c.from, 8, 1, f);
-        fwrite(&c.to, 8, 1, f);
-        if (!out.empty()) fwrite(out.data(), sizeof(Ev), out.size(), f);
-        fclose(f);
-    }
-    rlog("trace %d saved: research-trace-%d.bin, %zu commands from %.3f to %.3f s%s (%s)", c.n, c.n, out.size(),
-         c.from / 1e6, c.to / 1e6, !out.empty() && out.front().us > c.from + 500000 ? ", the oldest part was already gone" : "",
-         c.why.c_str());
 }
 
 } // namespace fm
