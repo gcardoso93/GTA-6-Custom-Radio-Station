@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Modified for Custom Radio on 2026-12-12 and 2026-12-13.
+// Modified for Custom Radio on 2026-12-12.
 //! Add Custom Radio Settings directly after Settings in the live pause sidebar.
 
 use std::ffi::{c_char, c_void};
@@ -622,215 +622,7 @@ unsafe fn collect_own_behaviours(node: *mut c_void, out: &mut Vec<usize>) {
     }
 }
 
-// Case-sensitive UI names, distinct from label hashes. VISE 0.5 copies the
-// entire Settings element, then changes its text but not its widget path.
-const MAP_WIDGET: u32 = 0x05E8_64AF; // PREFAB_List_Item_Map
-const HASH_MAP_LABEL: u32 = 0x8860_E613; // PM_INDX_MAP
-const SETTINGS_WIDGET: u32 = 0xFAD7_56AB; // PREFAB_List_Item_Settings
-const RADIO_WIDGET: u32 = 0xEA37_8B46; // PREFAB_List_Item_Custom_Radio
-const NAME_OFFSET: usize = 0x134;
-
-fn separate_name(stock: u32, radio: u32, taken: bool) -> bool {
-    stock == SETTINGS_WIDGET && stock == radio && !taken
-}
-
-/// VISE assigns labels dynamically. Resolve the actual registered caption,
-/// not the first plugin row or a guessed ordinal. Never keep the borrowed text.
-unsafe fn is_host_radio(base: usize, label: u32) -> bool {
-    if !vise_pause_label(label) {
-        return false;
-    }
-    type Lookup = unsafe extern "system" fn(*mut c_void, u32, u32) -> *const c_char;
-    let lookup: Lookup = unsafe { std::mem::transmute(base + RVA_TEXT_LOOKUP) };
-    let mut table = 0xFFFF_FFFE_A5B6_7FD4u64; // any text dictionary
-    let value = unsafe { lookup(std::ptr::from_mut(&mut table).cast(), label, 0) };
-    !value.is_null() && unsafe { std::ffi::CStr::from_ptr(value) } == c"Custom Radio Settings"
-}
-
-fn take_return(at: &AtomicU64, now: u64) -> bool {
-    let stamp = at.swap(0, Ordering::AcqRel);
-    stamp != 0 && now.saturating_sub(stamp) < 3000
-}
-
-// Map is the landing page's default when it can't restore a saved row.
-// Never assume the first row is Map or clear another provider's selection.
-fn stock_map(widget: u32, label: u32) -> bool {
-    widget == MAP_WIDGET && label == HASH_MAP_LABEL
-}
-
-// Changing a row's animation name changes its path. The navigation manager
-// resolves that path against a separate key on the panel, NOT its highlight.
-const KEY_OFFSET: usize = 0x80;
-const VT_SIDEBAR_NAV: usize = 0x061B_9F10;
-const RVA_REKEY: usize = 0x0066_A840;
-const RVA_REMEMBER: usize = 0x0230_B8C0;
-
-// Only use these native UI helpers on the menu implementation we checked.
-// On a different build leave VISE's stock entry and navigation untouched.
-unsafe fn navigation_supported(base: usize) -> bool {
-    const UI: [(usize, usize, u32); 5] = [
-        (RVA_REKEY, 39, 0x0f5e_b6ba),
-        (0x0066_A870, 30, 0xa8eb_6458),
-        (0x0066_A890, 183, 0xf763_97f3),
-        (RVA_REMEMBER, 79, 0x59b0_7dfe),
-        (0x0050_C330, 134, 0x3ebd_0113),
-    ];
-    UI.iter().all(|&(offset, len, expected)| {
-        let code = unsafe { std::slice::from_raw_parts((base + offset) as *const u8, len) };
-        code.iter().fold(0x811c_9dc5u32, |h, &b| {
-            (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
-        }) == expected
-    })
-}
-
-fn distinct_key(stock: u64, radio: u64) -> bool {
-    radio != 0 && stock != radio && radio as u32 == stock as u32
-}
-
-// Only the identified radio sibling can change. Names and keys owned by
-// another provider, or by a newer host that already separates them, are not ours.
-unsafe fn radio_identity(
-    base: usize,
-    panel: *mut c_void,
-    stock: *mut c_void,
-    radio: *mut c_void,
-    taken: bool,
-) -> bool {
-    let name = |p: *mut c_void| (p as usize + NAME_OFFSET) as *mut u32;
-    let key = |p: *mut c_void| unsafe { *((p as usize + KEY_OFFSET) as *const u64) };
-    let parent = |p: *mut c_void| unsafe { *((p as usize + 0x70) as *const *mut c_void) };
-    if parent(stock) != panel || parent(radio) != panel || !unsafe { navigation_supported(base) } {
-        crate::log("sidebar: unverified navigation layout; using VISE selection");
-        return false;
-    }
-    let stock_key = key(stock);
-    let old_key = key(radio);
-    let old_name = unsafe { *name(radio) };
-    if old_name == RADIO_WIDGET {
-        return distinct_key(stock_key, old_key);
-    }
-    if !separate_name(unsafe { *name(stock) }, old_name, taken)
-        || (old_key != 0 && old_key != stock_key)
-    {
-        crate::log("sidebar: preserved host-assigned row identity");
-        return false;
-    }
-
-    type Rekey = unsafe extern "system" fn(*mut c_void);
-    let refresh: Rekey = unsafe { std::mem::transmute(base + RVA_REKEY) };
-    unsafe {
-        *name(radio) = RADIO_WIDGET;
-        refresh(radio);
-    }
-    let new_key = key(radio);
-    if !distinct_key(stock_key, new_key) {
-        // Do not leave an animation name that navigation cannot resolve.
-        unsafe {
-            *name(radio) = old_name;
-            *((radio as usize + KEY_OFFSET) as *mut u64) = old_key;
-        }
-        crate::log("sidebar: radio key not distinct; restored original row identity");
-        return false;
-    }
-    crate::log(&format!(
-        "sidebar: native navigation key Settings={stock_key:016X} Radio={new_key:016X}"
-    ));
-    true
-}
-
-#[derive(PartialEq, Eq, Debug)]
-enum SavedRow {
-    Radio,
-    Default,
-    Other,
-}
-fn saved_row(last: Option<u32>) -> SavedRow {
-    match last {
-        Some(RADIO_WIDGET) => SavedRow::Radio,
-        None | Some(MAP_WIDGET | SETTINGS_WIDGET) => SavedRow::Default,
-        _ => SavedRow::Other,
-    }
-}
-
-// The game re-enters its navigation group AFTER the Settings exit callback.
-// Remember the real child for that restore, not a second visual highlight.
-// No borrowed panel, behavior or path is retained for the next frame.
-unsafe fn remember_radio(base: usize, panel: *mut c_void, radio: *mut c_void) -> bool {
-    let mut behaviors = Vec::new();
-    unsafe { collect_own_behaviours(panel, &mut behaviors) };
-    let mut nav = behaviors
-        .into_iter()
-        .filter(|&p| unsafe { *(p as *const usize) == base + VT_SIDEBAR_NAV });
-    let Some(group) = nav.next() else {
-        crate::log("sidebar: no native navigation group on return");
-        return false;
-    };
-    if nav.next().is_some() {
-        return false;
-    }
-    let path = group + 0x78;
-    let ids = (path + 0x10) as *const u32;
-    let count = unsafe { *((path + 8) as *const usize) };
-    if count > 48 || (count != 0 && unsafe { *(path as *const *const u32) } != ids) {
-        crate::log("sidebar: unfamiliar navigation path; left untouched");
-        return false;
-    }
-    let last = count.checked_sub(1).map(|i| unsafe { *ids.add(i) });
-    match saved_row(last) {
-        SavedRow::Radio => crate::log("sidebar: Back kept native radio path"),
-        SavedRow::Other => crate::log("sidebar: Back preserved another navigation target"),
-        SavedRow::Default => {
-            type Remember = unsafe extern "system" fn(*mut c_void, *mut c_void, i32, i32);
-            let remember: Remember = unsafe { std::mem::transmute(base + RVA_REMEMBER) };
-            // Keep the group's own navigation coordinates and use its path builder.
-            unsafe {
-                remember(
-                    path as *mut c_void,
-                    radio,
-                    *((path + 0xd8) as *const i32),
-                    *((path + 0xdc) as *const i32),
-                );
-            }
-            let n = unsafe { *((path + 8) as *const usize) };
-            let ok = (1..=48).contains(&n) && unsafe { *ids.add(n - 1) } == RADIO_WIDGET;
-            crate::log(&format!(
-                "sidebar: Back remembered native radio path={ok} previous={last:?}"
-            ));
-            return ok;
-        }
-    }
-    true
-}
-
-// Only cancel a pending VISE return here. The script thread never touches UI objects.
-#[unsafe(no_mangle)]
-pub extern "C" fn cr_cancel_sidebar_return() {
-    if official() {
-        RETURN_FOCUS.store(0, Ordering::Release);
-    }
-}
-
-/// Called on the UI thread, after the original exit and VISE handoff. The
-/// landing panel can be reused without a new page-enter callback. If it is
-/// still unavailable, leave the request for the next landing callback.
-pub(crate) unsafe fn after_radio_exit() {
-    let base = IMAGE_BASE.load(Ordering::Acquire);
-    if !official()
-        || !crate::READY.load(Ordering::Acquire)
-        || base == 0
-        || ORIG_PAGE_HOST_ENTER.load(Ordering::Acquire) == 0
-    {
-        return;
-    }
-    return_to_radio(true);
-    if !unsafe { bind_sidebar(base, true) } {
-        crate::log("sidebar: Back waiting for the landing view");
-    }
-}
-
-unsafe fn bind_sidebar(base: usize, after_exit: bool) -> bool {
-    let hosted = official();
-    let returning = hosted && RETURN_FOCUS.load(Ordering::Acquire) != 0;
+unsafe fn inject_entries(base: usize) -> bool {
     let view = unsafe { lookup_live_pause_view(base) };
     if view.is_null() {
         return false;
@@ -845,17 +637,10 @@ unsafe fn bind_sidebar(base: usize, after_exit: bool) -> bool {
     let mut settings: Option<(u32, *mut c_void, *mut c_void)> = None;
     let mut button = std::ptr::null_mut::<c_void>();
     let mut last_provider = None;
-    let mut name_taken = false;
-    let mut other_focused = false;
-    let mut map_focused = false;
     for i in 0..count as usize {
         let child = unsafe { *children.add(i) };
         if child.is_null() || unsafe { *(child as *const usize) } != base + VT_SIDEBAR_BUTTON {
             continue;
-        }
-        if hosted {
-            name_taken |=
-                unsafe { *((child as usize + NAME_OFFSET) as *const u32) } == RADIO_WIDGET;
         }
         let text = unsafe { find_button_uitext(base, child, 0) };
         if text.is_null() {
@@ -864,26 +649,6 @@ unsafe fn bind_sidebar(base: usize, after_exit: bool) -> bool {
         let label = unsafe { *((text as usize + 0x198) as *const u32) };
         if label == HASH_SETTINGS_LABEL && settings.is_none() {
             settings = Some((i as u32, child, text));
-            continue;
-        }
-        if hosted {
-            if unsafe { is_host_radio(base, label) } {
-                if !button.is_null() {
-                    return false;
-                }
-                button = child;
-            } else if returning {
-                let (_, focus) = unsafe { button_behaviours(base, child) };
-                if focus != 0 && unsafe { *((focus + 0x40) as *const u8) } != 0 {
-                    let id = unsafe { *((child as usize + NAME_OFFSET) as *const u32) };
-                    if !map_focused && stock_map(id, label) {
-                        map_focused = true;
-                    } else {
-                        other_focused = true;
-                    }
-                }
-            }
-            continue;
         }
         // VISE rebinds its own rows by ordinal when the landing page
         // reattaches. Inserting in front of them would steal their focus.
@@ -897,39 +662,6 @@ unsafe fn bind_sidebar(base: usize, after_exit: bool) -> bool {
     let Some((settings_idx, settings_btn, settings_text)) = settings else {
         return false;
     };
-    if hosted {
-        // VISE still owns registration and dispatch. Keep the animation name
-        // and its native lookup key together for the entire life of this panel.
-        if button.is_null() || button == settings_btn {
-            return false;
-        }
-        if !unsafe { radio_identity(base, stack_panel, settings_btn, button, name_taken) } {
-            cr_cancel_sidebar_return();
-            return true;
-        }
-        if !returning {
-            return true;
-        }
-        if other_focused {
-            cr_cancel_sidebar_return();
-            crate::log("sidebar: Back left another focused row alone");
-            return true;
-        }
-        let stamp = RETURN_FOCUS.load(Ordering::Acquire);
-        if stamp == 0 || now_ms().saturating_sub(stamp) >= 3000 {
-            cr_cancel_sidebar_return();
-            return true;
-        }
-        if !unsafe { remember_radio(base, stack_panel, button) } {
-            return false;
-        }
-        let _ = RETURN_FOCUS.compare_exchange(stamp, 0, Ordering::AcqRel, Ordering::Acquire);
-        crate::log(&format!(
-            "sidebar: Back {} map_focused={map_focused}; selection by native navigation",
-            if after_exit { "exit" } else { "landing" }
-        ));
-        return true;
-    }
     if button.is_null() && !INJECT_DISABLED.load(Ordering::Acquire) {
         button = unsafe {
             clone_settings_button(
@@ -954,7 +686,8 @@ unsafe fn bind_sidebar(base: usize, after_exit: bool) -> bool {
     STOCK_ACCEPT.store(stock, Ordering::Release);
     RADIO_ACCEPT.store(radio, Ordering::Release);
     crate::log("Custom Radio Settings present directly below Settings; distinct actions bound");
-    if take_return(&RETURN_FOCUS, now_ms()) && focus != 0 {
+    let at = RETURN_FOCUS.swap(0, Ordering::AcqRel);
+    if focus != 0 && at != 0 && now_ms().saturating_sub(at) < 3000 {
         type SetFocused = unsafe extern "system" fn(*mut c_void, u8) -> u8;
         let set: SetFocused = unsafe { std::mem::transmute(base + RVA_FOCUSABLE_SET_FOCUSED) };
         unsafe {
@@ -1007,10 +740,7 @@ unsafe extern "system" fn hook_page_enter(
     RADIO_ACCEPT.store(0, Ordering::Release);
     STOCK_ACCEPT.store(0, Ordering::Release);
     RADIO_PRESS.store(0, Ordering::Release);
-    if crate::READY.load(Ordering::Acquire)
-        && unsafe { *((host as usize + 0x181) as *const u8) } != 0
-        && !unsafe { bind_sidebar(base, false) }
-    {
+    if unsafe { *((host as usize + 0x181) as *const u8) } != 0 && !unsafe { inject_entries(base) } {
         crate::log("sidebar: no usable radio action on landing setup");
     }
     ret
@@ -1087,7 +817,7 @@ pub extern "C" fn cr_uses_dictionary() -> bool {
 
 static VIA_VISE: AtomicBool = AtomicBool::new(false);
 fn vise_pause_label(label: u32) -> bool {
-    // TextHook::add in VISE 0.4.0 and 0.5.0 allocates 256 consecutive label IDs.
+    // TextHook::add in VISE 0.4.0 allocates 256 consecutive label IDs.
     (0x4C41_5251..=0x4C41_5350).contains(&label)
 }
 fn after_providers(settings: u32, provider: Option<u32>) -> u32 {
@@ -1117,21 +847,7 @@ fn shared_route(rva: usize, entry: &[u8], verify: impl FnOnce(&[u8]) -> usize) -
     (route != 0).then_some(route)
 }
 
-// The official host owns its sidebar, selection, launch and command router.
-// We only observe landing setup to reconcile the live radio widget on that path.
-static OFFICIAL: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-pub(crate) fn set_official_for_test(on: bool) {
-    OFFICIAL.store(on, Ordering::Release);
-}
-pub(crate) fn official() -> bool {
-    OFFICIAL.load(Ordering::Acquire)
-}
-
-pub fn install(base: usize, have_dictionary: bool, use_api: bool) {
-    OFFICIAL.store(use_api, Ordering::Release);
-    RETURN_FOCUS.store(0, Ordering::Release);
-    FROM_SIDEBAR.store(false, Ordering::Release);
+pub fn install(base: usize, have_dictionary: bool) {
     VIA_VISE.store(false, Ordering::Release);
     USE_DICTIONARY.store(false, Ordering::Release);
     SHARED_UI.store(false, Ordering::Release);
@@ -1175,19 +891,7 @@ pub fn install(base: usize, have_dictionary: bool, use_api: bool) {
             &ORIG_LAUNCH_NODE_EXEC,
         ),
     ];
-    // With VISE, observe only the landing lifecycle. Never replace another
-    // provider's observer, or disable the official menu if this slot is busy.
-    let slots = if !use_api {
-        &slots[..]
-    } else if unsafe { crate::host::read_slot(base + SLOT_PAGE_HOST_ENTER as usize) }
-        == base + EXP_PAGE_HOST_ENTER
-    {
-        &slots[..1]
-    } else {
-        crate::log("sidebar: landing setup in use; leaving focus to VISE");
-        &slots[..0]
-    };
-    for &(name, slot, expected, _, _) in slots {
+    for (name, slot, expected, _, _) in slots {
         // SAFETY: the slot lies inside the mapped executable.
         let v = unsafe { crate::host::read_slot(base + slot as usize) };
         if v != base + expected {
@@ -1229,11 +933,8 @@ pub fn install(base: usize, have_dictionary: bool, use_api: bool) {
             &ns::ORIG_SCREEN_UPDATE,
         ),
     ];
-    // The first entry is the legacy command router. Never even inspect it
-    // when VISE offers command callbacks. Keep every widget check intact.
-    let screen_detours = &screen_detours[usize::from(use_api)..];
     let mut via_vise = None;
-    for &(name, rva, expected, _, _) in screen_detours {
+    for (name, rva, expected, _, _) in screen_detours {
         // SAFETY: the executable is mapped at `base`; reading its code bytes.
         let actual =
             unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
@@ -1260,7 +961,7 @@ pub fn install(base: usize, have_dictionary: bool, use_api: bool) {
     }
     IMAGE_BASE.store(base, Ordering::Release);
     ns::init(base);
-    for &(name, rva, entry, hook, orig) in screen_detours {
+    for (name, rva, entry, hook, orig) in screen_detours {
         // VISE owns the game's route for the entire session. Leave it
         // untouched and wrap only its verified command handler instead.
         let (target, callback) = match via_vise {
@@ -1304,31 +1005,28 @@ pub fn install(base: usize, have_dictionary: bool, use_api: bool) {
         return;
     }
     VIA_VISE.store(via_vise.is_some(), Ordering::Release);
+    let mut placed = 0;
     let mut swapped: Vec<(u32, usize)> = Vec::new();
-    for &(name, slot, expected, hook, orig) in slots {
+    for (name, slot, expected, hook, orig) in slots {
         orig.store(base + expected, Ordering::Release);
         // SAFETY: verified UI slot and target above.
         if let Err(e) = unsafe { crate::host::write_slot(base + slot as usize, hook) } {
             crate::log(&format!("pause entries: failed to hook {name}: {e}"));
-            if use_api {
-                // The API still works if the optional observer is unavailable.
-                orig.store(0, Ordering::Release);
-                break;
-            }
             for (s, a) in swapped {
                 let _ = unsafe { crate::host::write_slot(base + s as usize, a) };
             }
             return;
         }
         swapped.push((slot, base + expected));
+        placed += 1;
     }
-    crate::READY.store(true, Ordering::Release);
+    crate::READY.store(placed == slots.len(), Ordering::Release);
 }
 
 static RETURN_FOCUS: AtomicU64 = AtomicU64::new(0);
 static FROM_SIDEBAR: AtomicBool = AtomicBool::new(false);
-pub(crate) fn return_to_radio(hosted: bool) {
-    if hosted || FROM_SIDEBAR.swap(false, Ordering::AcqRel) {
+pub(crate) fn return_to_radio() {
+    if FROM_SIDEBAR.swap(false, Ordering::AcqRel) {
         RETURN_FOCUS.store(now_ms().max(1), Ordering::Release);
     }
 }
@@ -1377,7 +1075,7 @@ pub(crate) mod tests {
             unsafe {
                 assert_eq!(hook_selectable(button, node), 2);
                 assert_eq!(hook_launch_node_exec(node), expected as usize);
-                return_to_radio(false);
+                return_to_radio();
                 assert_eq!(
                     RETURN_FOCUS.swap(0, Ordering::AcqRel) != 0,
                     expected == SCREEN_RADIO
@@ -1390,39 +1088,6 @@ pub(crate) mod tests {
         STOCK_ACCEPT.store(0, Ordering::Release);
         ORIG_SELECTABLE.store(0, Ordering::Release);
         ORIG_LAUNCH_NODE_EXEC.store(0, Ordering::Release);
-    }
-    #[test]
-    fn hosted_widget_name_changes_only_for_the_stock_duplicate() {
-        assert!(separate_name(SETTINGS_WIDGET, SETTINGS_WIDGET, false));
-        assert!(!separate_name(SETTINGS_WIDGET, SETTINGS_WIDGET, true));
-        assert!(!separate_name(SETTINGS_WIDGET, RADIO_WIDGET, true));
-        assert!(!separate_name(SETTINGS_WIDGET, 42, false));
-        assert!(!separate_name(0, 0, false));
-    }
-    #[test]
-    fn back_resolves_a_navigation_key_not_a_paint_flag() {
-        assert!(stock_map(MAP_WIDGET, HASH_MAP_LABEL));
-        assert!(!stock_map(MAP_WIDGET, 0x4C41_5251));
-        assert!(!stock_map(SETTINGS_WIDGET, HASH_MAP_LABEL));
-        let stock = (1u64 << 32) | 123;
-        let radio = (2u64 << 32) | 123;
-        assert!(!distinct_key(stock, stock));
-        assert!(!distinct_key(stock, 0));
-        assert!(!distinct_key(stock, radio + 1));
-        assert!(distinct_key(stock, radio));
-        assert_eq!(saved_row(Some(RADIO_WIDGET)), SavedRow::Radio);
-        assert_eq!(saved_row(Some(MAP_WIDGET)), SavedRow::Default);
-        assert_eq!(saved_row(Some(SETTINGS_WIDGET)), SavedRow::Default);
-        assert_eq!(saved_row(None), SavedRow::Default);
-        assert_eq!(saved_row(Some(0x4c41_5251)), SavedRow::Other);
-    }
-    #[test]
-    fn pending_focus_is_consumed_once_and_expires() {
-        let pending = AtomicU64::new(1234);
-        assert!(take_return(&pending, 1300));
-        assert!(!take_return(&pending, 1301));
-        pending.store(1234, Ordering::Release);
-        assert!(!take_return(&pending, 4234));
     }
     #[test]
     fn shared_dictionary_exposes_radio_labels_only() {

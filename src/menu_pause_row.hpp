@@ -2,10 +2,8 @@
 #include "radio_engine.hpp"
 #include "menu_native.hpp"
 
-struct vise_host_api_v1;
-
 namespace fm::pause_row {
-void install(LogFn log,const menu::Actions&,const vise_host_api_v1*);
+void install(LogFn log,const menu::Actions&);
 void shutdown();
 bool active();
 void editor_controls(bool active, bool keyboard, bool pad, bool submitted=false);

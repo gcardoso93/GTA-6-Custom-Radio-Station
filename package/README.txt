@@ -273,9 +273,9 @@ installation. Otherwise it chooses 1. If you see No complete VISE install
 detected, choose 1 to install VISE unless your runner provides its own compatible
 loader.
 
-Custom Radio has been tested with VISE 0.4.0 and 0.5.0. If either is already
-working, choose 2 to update just the radio. Other versions may work. If setup
-reports an incompatible interface, the radio won't load with that version.
+VISE 0.4.0 is the tested version, not a version the installer forces. Other
+versions may work. If setup reports an incompatible interface, the radio won't
+load with that version.
 
 Command-line installs
 ~~~~~~~~~~~~~~~~~~~~~
@@ -381,10 +381,8 @@ abi_mismatch in vise.log
   Otherwise check the VISE version your runner loaded.
 
 No settings row
-  On VISE 0.5.0, update Custom Radio to 1.7.3 or newer and let your save finish
-  loading. If the row is still missing, pause and look for Custom Radio Settings
-  at the lower left. This alternate panel works best with a mouse. Try borderless
-  mode if you can't see it.
+  Pause and look for Custom Radio Settings at the lower left. If another mod owns
+  the screen, this alternate panel works best with a mouse. Try borderless mode.
 
 No Custom station
   Get out of the car and back in. Check wheel: lines in radio.log and look for an
@@ -497,7 +495,7 @@ Switchbladd
   Audio: Routing music (including Spotify) through the game, world radios and
   speakers (world_genre), WMA support, the music_boost limiter, the volume curve,
   saved volume levels and fixes for the Spotify mixer and web player.
-  Compatibility: VISE 0.4.0 and 0.5.0 support, optional VISE updates in the installer,
+  Compatibility: VISE 0.4.0 support, optional VISE updates in the installer,
   upgrade safeguards and automated compatibility tests.
 JaredWogan
   In-game audio on runners that decode sound on their own threads, such as vodka

@@ -300,7 +300,6 @@ function Get-ViseState([string]$dir) {
     if ($hasCore -and !$version) {
         try {
             switch ((Get-FileHash -LiteralPath $core -Algorithm SHA256).Hash) {
-                '29628E9C740115B4ADC17CDA8BEEAF73D738C59CFF14C8867CD890AD94E19089' { $version = '0.5.0' }
                 'FFE6CE2996E8A93981E0EB60D647C5E9237B1D4AAB5BF16F00E7591A9FF3D23B' { $version = '0.4.0' }
                 '29E6499C34B76F9687258664CB836A82EF78B334950AB8823CBE37545E88E9EC' { $version = '0.3.1' }
             }
@@ -319,9 +318,9 @@ function Select-ViseMode($state, [switch]$SkipVise) {
     if (!$state.Complete) {
         Write-Warn 'No complete VISE install detected. Without a compatible loader the radio will not load.'
     } elseif (!$state.Version) {
-        Write-Warn 'VISE version unknown. It may not work with this build. Tested with VISE 0.4.0 and 0.5.0.'
-    } elseif ($state.Version -notin '0.4.0','0.5.0') {
-        Write-Warn "VISE $($state.Version) may not work with this build. Tested with VISE 0.4.0 and 0.5.0."
+        Write-Warn 'VISE version unknown. It may not work with this build. Tested with VISE 0.4.0.'
+    } elseif ($state.Version -ne '0.4.0') {
+        Write-Warn "VISE $($state.Version) may not work with this build. Tested with VISE 0.4.0."
     } else {
         Write-Info "Detected VISE $($state.Version)."
     }

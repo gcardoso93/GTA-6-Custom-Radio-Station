@@ -197,7 +197,7 @@ fn prepare(target: usize, hook: usize, original: &AtomicUsize) -> Result<(), Str
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
-pub extern "C" fn cr_install(base: usize, have_dictionary: bool, official: bool) -> bool {
+pub extern "C" fn cr_install(base: usize, have_dictionary: bool) -> bool {
     if base == 0
         || SNAPSHOT
             .lock()
@@ -206,14 +206,13 @@ pub extern "C" fn cr_install(base: usize, have_dictionary: bool, official: bool)
     {
         return false;
     }
-    pause_entries::install(base, have_dictionary, official);
+    pause_entries::install(base, have_dictionary);
     READY.load(Ordering::Acquire)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cr_shutdown() {
     READY.store(false, Ordering::Release);
-    native_screen::request(native_screen::SCREEN_NONE);
     host::restore();
 }
 
