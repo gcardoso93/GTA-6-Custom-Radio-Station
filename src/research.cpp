@@ -537,7 +537,10 @@ void research_station_tick()
     static unsigned long long next_scan = 0;
     const unsigned long long ms = GetTickCount64();
     const float left = g_left.load();
-    if (ms >= next_scan && ((left > 0 && left < 8.0f) || ms - g_change_ms.load() < 3000)) {
+    // Off: under vodka each block read took about 1 ms, so a search got through only 32-64 blocks, and
+    // 130 searches in two sessions found no pointer from Custom's station to a stream.
+    constexpr bool kLinkSearch = false;
+    if (kLinkSearch && ms >= next_scan && ((left > 0 && left < 8.0f) || ms - g_change_ms.load() < 3000)) {
         next_scan = ms + 500;
         g_scan_clone = clone;
     }

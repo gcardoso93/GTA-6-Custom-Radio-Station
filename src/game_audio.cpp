@@ -475,8 +475,13 @@ void analyse(Stream& s, uint64_t skey, const uint8_t* c, uint32_t frames, uint32
                     std::fabs(g_station_len[kCustomSource].load() - ci.seconds) > kSameLength) {
                     const unsigned long long now = GetTickCount64();
                     bool other = false;
+                    // (A stream taken as Custom's next song counts too: in the test a nearby radio's new Back
+                    // Country song was taken here while Custom's real next song was still in its silence.)
                     for (const auto& kv : g_streams)
-                        if (&kv.second != &s && kv.second.custom && now - kv.second.last_ms < 1000) { other = true; break; }
+                        if (&kv.second != &s && (kv.second.custom || kv.second.next) && now - kv.second.last_ms < 1000) {
+                            other = true;
+                            break;
+                        }
                     if (!other) {
                         custom = true;
                         if (g_log) g_log("game-sound: recognized Custom's song by its station (the game's length for it lagged)");
@@ -669,8 +674,9 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         if (!silent) s.silent_only = false;
         if (s.custom) {
             // The old song played on after all (a stall, not its end): the stream taken as its next song
-            // goes back to the game.
-            if (g_next_key && g_next_key != key) {
+            // goes back to the game. Only the old stream itself playing on counts; another stream found to
+            // be Custom's doesn't.
+            if (g_next_key && g_next_key != key && key == g_cur_key) {
                 const auto nx = g_streams.find(g_next_key);
                 if (nx != g_streams.end() && nx->second.next) {
                     nx->second.next = false;
@@ -678,12 +684,17 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                     if (research) rlog("next: stream %08X given back: Custom's stream %08X played on", nx->second.stream_id, s.stream_id);
                 }
             }
-            g_next_key = 0;
-            g_cur_key = key;
-            g_cur_h = h;
-            g_cur_last_us = now_us;
-            g_cur_cursor = s.cursor;
-            g_cur_cursor_set = s.cursor_set;
+            // While a next song is pending, a third stream found to be Custom's (another radio on Custom)
+            // doesn't take over the place of Custom's current stream.
+            const bool third = g_next_key && key != g_next_key && key != g_cur_key;
+            if (!third) {
+                if (key == g_cur_key || key == g_next_key) g_next_key = 0;
+                g_cur_key = key;
+                g_cur_h = h;
+                g_cur_last_us = now_us;
+                g_cur_cursor = s.cursor;
+                g_cur_cursor_set = s.cursor_set;
+            }
         } else if (s.next) {
             g_cur_last_us = now_us;   // the stream carrying your music now
             g_cur_cursor = s.cursor;
