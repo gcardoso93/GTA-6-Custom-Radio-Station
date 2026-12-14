@@ -29,6 +29,8 @@ namespace {
 std::atomic<bool> g_on{false};
 std::atomic<float> g_left{-1.0f};                 // Custom's song: time left (natives)
 std::atomic<unsigned long long> g_change_ms{0};   // when Custom's hidden track last changed
+std::atomic<uintptr_t> g_scan_clone{0};           // a link search asked for (run by the writer thread)
+void link_scan(uintptr_t clone);
 std::wstring g_dir;
 LogFn g_log = nullptr;
 LARGE_INTEGER g_qpf{}, g_qp0{};
@@ -182,6 +184,9 @@ void writer()
         }
         game_audio_research_flush();
         research_xaudio_flush(false);
+        // The link search runs here, never on the game's script thread: there it held the game up to
+        // a second per search (a frozen game around every song change in the first test).
+        if (const uintptr_t c = g_scan_clone.exchange(0)) link_scan(c);
         if (GetTickCount64() >= next_report) {
             next_report = GetTickCount64() + 10000;
             report_stubs(false);
@@ -428,8 +433,12 @@ void research_natives(const ResearchNatives& n)
 std::map<std::string, int> g_link_seen;   // match text -> times seen
 int g_link_scans = 0;
 
+namespace {
+
 void link_scan(uintptr_t clone)
 {
+    const uint64_t started = research_us();
+    bool cut = false;
     std::vector<ResearchStream> streams;
     const uint64_t now = research_us();
     game_audio_research_streams(streams, now > 12000000 ? now - 12000000 : 0);
@@ -450,7 +459,8 @@ void link_scan(uintptr_t clone)
     std::unordered_set<uintptr_t> seen{clone};
     int nodes = 0, matches = 0;
     std::vector<uint8_t> b(0x680);
-    while (!todo.empty() && nodes < 4000) {
+    while (!todo.empty() && nodes < 3000) {
+        if ((nodes & 31) == 0 && research_us() - started > 40000) { cut = true; break; }   // at most 40 ms
         Node n = todo.back();
         todo.pop_back();
         const size_t size = n.depth == 0 ? 0x668 : 0x200;
@@ -485,8 +495,11 @@ void link_scan(uintptr_t clone)
         }
     }
     if (g_link_scans++ < 400)
-        rlog("link: scan of %d blocks for %zu streams: %d new matches", nodes, streams.size(), matches);
+        rlog("link: scan of %d blocks for %zu streams in %.1f ms%s: %d new matches", nodes, streams.size(),
+             (research_us() - started) / 1000.0, cut ? " (cut short)" : "", matches);
 }
+
+} // namespace
 
 void research_station_tick()
 {
@@ -526,7 +539,7 @@ void research_station_tick()
     const float left = g_left.load();
     if (ms >= next_scan && ((left > 0 && left < 8.0f) || ms - g_change_ms.load() < 3000)) {
         next_scan = ms + 500;
-        link_scan(clone);
+        g_scan_clone = clone;
     }
 }
 
