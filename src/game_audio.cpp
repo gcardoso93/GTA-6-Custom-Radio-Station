@@ -206,6 +206,7 @@ struct Stream {
     struct Held { uint8_t b[128]; };
     bool hold = false;
     void* hold_h = nullptr;
+    float hold_left = 0.0f;          // time left in Custom's song when it started
     std::vector<Held> held;
 };
 unsigned long long g_refill_note_ms = 0;
@@ -238,7 +239,10 @@ bool custom_song_ending()
     if (left >= 0.0f && left < 0.5f && ms - read < 1500 && left - (ms - read) / 1000.0f < 0.15f) return true;
     return ms - g_custom_change_ms.load() < 1500;
 }
-std::atomic<uint64_t> g_hold_key{0};     // the stream whose first packets are held back (0: none)
+// Streams started on Custom's connection 4.6-5.2 s before Custom's song ends (under g_st_mu). Hundreds of
+// other sounds start there too; only those whose first packet is a song file's leading silence stay.
+std::vector<uint64_t> g_holds;
+std::atomic<size_t> g_hold_count{0};
 constexpr size_t kMaxHeld = 8;
 
 uint64_t clock_us()
@@ -338,7 +342,9 @@ std::vector<Stream::Held> take_held(Stream& s, uint64_t key, void* h, bool music
     std::vector<Stream::Held> out;
     out.swap(s.held);
     s.hold = false;
-    if (g_hold_key.load() == key) g_hold_key = 0;
+    for (size_t i = 0; i < g_holds.size(); ++i)
+        if (g_holds[i] == key) { g_holds.erase(g_holds.begin() + i); break; }
+    g_hold_count = g_holds.size();
     if (music) {
         auto& q = g_pending[h];
         for (const auto& c : out) {
@@ -354,7 +360,7 @@ std::vector<Stream::Held> take_held(Stream& s, uint64_t key, void* h, bool music
             q.push_back(Pending{key, stream, sequence, true, false, out_ptr, frames, out_len});
         }
     }
-    if (research_on())
+    if (research_on() && !out.empty())
         rlog("hold: stream %08X: %zu held packet(s) sent to the decoder %s (%s), %.0f ms after it started", s.stream_id,
              out.size(), music ? "with your music" : "unchanged", why, (clock_us() - s.activated_us) / 1000.0);
     return out;
@@ -384,38 +390,58 @@ void send_held(void* h, std::vector<Stream::Held>& cmds)
 // no longer makes sense. Called on the decoder's threads, without g_st_mu.
 void hold_tick()
 {
-    const uint64_t key = g_hold_key.load();
-    if (!key) return;
-    std::vector<Stream::Held> cmds;
-    void* h = nullptr;
+    if (!g_hold_count.load()) return;
+    struct Send { void* h; std::vector<Stream::Held> cmds; };
+    std::vector<Send> sends;
     {
         std::lock_guard<std::mutex> lk(g_st_mu);
-        if (g_hold_key.load() != key) return;
-        const auto it = g_streams.find(key);
-        if (it == g_streams.end()) { g_hold_key = 0; return; }
-        Stream& s = it->second;
-        h = s.hold_h;
         const uint64_t now_us = clock_us();
-        if (now_us - s.activated_us > 8000000 || !g_custom_playing.load()) {
-            cmds = take_held(s, key, h, false, g_custom_playing.load() ? "Custom's song didn't end within 8 s" : "Custom stopped");
-        } else {
-            // Custom's song ended: its stream has gone quiet (it plays a packet every 20 ms) at the song's end.
-            const bool song_end = custom_song_ending();
+        const bool playing = g_custom_playing.load();
+        // Ended: Custom's song is at its very end and its stream has gone quiet (a packet every 20 ms).
+        bool ended = false;
+        if (playing && custom_song_ending()) {
             const auto cur = g_streams.find(g_cur_key);
-            const bool cur_done = cur == g_streams.end() || !cur->second.custom || now_us - g_cur_last_us > 25000;
-            if (!song_end || !cur_done || g_cur_key == key) return;
-            const double after = (now_us - g_cur_last_us) / 1000.0;
-            s.next = true;
-            g_next_key = key;
-            s.cursor = g_cur_cursor;
-            s.cursor_set = g_cur_cursor_set;
-            g_cur_last_us = now_us;
-            if (g_log) g_log("game-sound: Custom's next song started; your music carries on in it from its first packet (%.0f ms after the last one's sound)", after);
-            if (research_on()) rlog("next: stream %08X taken as Custom's next song with its held packets, %.0f ms after the old one's last packet", s.stream_id, after);
-            cmds = take_held(s, key, h, true, "Custom's song ended");
+            ended = cur == g_streams.end() || !cur->second.custom || now_us - g_cur_last_us > 25000;
+        }
+        // Custom's next song: of the streams holding a packet, the one started closest to 4.9 s ago.
+        uint64_t best = 0;
+        double best_off = 1e18;
+        if (ended)
+            for (const uint64_t k : std::vector<uint64_t>(g_holds)) {
+                const auto it = g_streams.find(k);
+                if (it == g_streams.end() || it->second.held.empty() || k == g_cur_key) continue;
+                const double off = std::fabs((double)(now_us - it->second.activated_us) - 4900000.0);
+                if (off < best_off) { best_off = off; best = k; }
+            }
+        for (const uint64_t k : std::vector<uint64_t>(g_holds)) {
+            const auto it = g_streams.find(k);
+            if (it == g_streams.end()) {
+                for (size_t i = 0; i < g_holds.size(); ++i)
+                    if (g_holds[i] == k) { g_holds.erase(g_holds.begin() + i); break; }
+                g_hold_count = g_holds.size();
+                continue;
+            }
+            Stream& s = it->second;
+            void* const h = s.hold_h;
+            if (k == best) {
+                const double after = (now_us - g_cur_last_us) / 1000.0;
+                s.next = true;
+                g_next_key = k;
+                s.cursor = g_cur_cursor;
+                s.cursor_set = g_cur_cursor_set;
+                g_cur_last_us = now_us;
+                if (g_log) g_log("game-sound: Custom's next song started; your music carries on in it from its first packet (%.0f ms after the last one's sound)", after);
+                if (research_on()) rlog("next: stream %08X taken as Custom's next song with its held packets, %.0f ms after the old one's last packet, started %.0f ms before",
+                                        s.stream_id, after, (now_us - s.activated_us) / 1000.0);
+                sends.push_back({h, take_held(s, k, h, true, "Custom's song ended")});
+            } else if (ended || !playing || now_us - s.activated_us > 8000000) {
+                sends.push_back({h, take_held(s, k, h, false, ended ? "another stream was Custom's next song"
+                                                          : !playing ? "Custom stopped" : "Custom's song didn't end within 8 s")});
+            }
         }
     }
-    send_held(h, cmds);
+    for (auto& sd : sends)
+        if (!sd.cmds.empty()) send_held(sd.h, sd.cmds);
 }
 
 // ---- research (research=1) ----
@@ -751,8 +777,6 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         if (research) ev(kEvEnq, (uint8_t)kind, h, stream, sequence);
         const HRESULT hr = next(h, cmd, total);
         std::unique_lock<std::mutex> lk(g_st_mu);
-        std::vector<Stream::Held> displaced;
-        void* displaced_h = nullptr;
         if (research) {
             Stream& old = g_streams[key];
             ev(kEvEnqDone | (old.custom ? kEvCustom : 0), (uint8_t)kind, h, stream, sequence, 0, total ? *total : 0, 0, 0, 0,
@@ -765,25 +789,19 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         }
         g_streams[key] = Stream{};
         if (kind == kActivate) g_streams[key].activated_us = clock_us();
-        // Custom's next song: started on Custom's connection 4.87-4.98 s before Custom's song ends (other
-        // sounds start on that connection too). A later one in that window takes the place of an earlier one.
+        // Custom's next song: started on Custom's connection 4.87-4.98 s before Custom's song ends. Every
+        // stream started in that window is a candidate until its first packet shows whether it is a song.
         if (kind == kActivate && h == g_cur_h && g_cur_key && key != g_cur_key && g_custom_playing.load()) {
             const unsigned long long ms = GetTickCount64();
             const float left = g_custom_left.load() - (ms - g_custom_left_ms.load()) / 1000.0f;
-            if (left >= 4.6f && left <= 5.2f && ms - g_custom_left_ms.load() < 1500 && clock_us() - g_cur_last_us < 1000000) {
-                const uint64_t prev = g_hold_key.load();
-                if (prev && prev != key) {
-                    const auto pit = g_streams.find(prev);
-                    if (pit != g_streams.end() && pit->second.hold) {
-                        displaced_h = pit->second.hold_h;
-                        displaced = take_held(pit->second, prev, displaced_h, false, "a later stream took its place");
-                    }
-                }
+            if (left >= 4.6f && left <= 5.2f && ms - g_custom_left_ms.load() < 1500 && clock_us() - g_cur_last_us < 1000000 &&
+                g_holds.size() < 64) {
                 Stream& s = g_streams[key];
                 s.hold = true;
                 s.hold_h = h;
-                g_hold_key = key;
-                if (research) rlog("hold: stream %08X started with %.2f s left in Custom's song: its first packets are held back", stream, left);
+                s.hold_left = left;
+                g_holds.push_back(key);
+                g_hold_count = g_holds.size();
             }
         }
         if (research) {
@@ -797,7 +815,6 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
             }
         }
         lk.unlock();
-        if (!displaced.empty()) send_held(displaced_h, displaced);
         return hr;
     }
 
@@ -825,11 +842,14 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         const bool silent = in_len < kSilentPacket;
         if (!silent) s.silent_only = false;
         if (s.hold) {
-            if (s.held.size() < kMaxHeld && silent && now_us - s.activated_us < 500000) {
+            if (s.held.size() < kMaxHeld && silent && s.silent_only && now_us - s.activated_us < 500000) {
                 Stream::Held hc{};
                 if (!seh_copy(hc.b, cmd, sizeof hc.b)) memcpy(hc.b, c, sizeof c);
                 s.held.push_back(hc);
                 hold_this = true;
+                if (research && s.held.size() == 1)
+                    rlog("hold: stream %08X (started with %.2f s left in Custom's song) begins with a silent packet: held back",
+                         stream, s.hold_left);
             } else {
                 // The game wants more of it before Custom's song ended: it goes on as it always did.
                 flush = take_held(s, key, h, false, silent ? "the game asked for more of it first" : "it has real sound");
@@ -1058,17 +1078,19 @@ bool game_audio_install(LogFn log, const std::wstring& index_path)
 void game_audio_uninstall()
 {
     {
-        std::vector<Stream::Held> f;
-        void* hh = nullptr;
+        std::vector<std::pair<void*, std::vector<Stream::Held>>> f;
         {
             std::lock_guard<std::mutex> lk(g_st_mu);
-            const auto it = g_streams.find(g_hold_key.load());
-            if (it != g_streams.end() && it->second.hold) {
-                hh = it->second.hold_h;
-                f = take_held(it->second, it->first, hh, false, "the plugin is unloading");
+            for (const uint64_t k : std::vector<uint64_t>(g_holds)) {
+                const auto it = g_streams.find(k);
+                if (it != g_streams.end() && it->second.hold)
+                    f.emplace_back(it->second.hold_h, take_held(it->second, k, it->second.hold_h, false, "the plugin is unloading"));
             }
+            g_holds.clear();
+            g_hold_count = 0;
         }
-        if (!f.empty()) send_held(hh, f);
+        for (auto& x : f)
+            if (!x.second.empty()) send_held(x.first, x.second);
     }
     g_on = false;
     {
