@@ -35,7 +35,7 @@ unsigned g_rate = 0;
 struct Cap { uint64_t from = 0, to = 0; int n = 0; };
 Cap g_cap;                                      // under g_mu
 int g_caps = 0;
-constexpr int kMaxCaps = 30;
+constexpr int kMaxCaps = 60;
 constexpr uint64_t kSide = 5000000;             // 5 s each side of a song change
 
 uint64_t qpc_100ns()

@@ -457,7 +457,7 @@ struct Ev {
 };
 static_assert(sizeof(Ev) == 64, "trace record is 64 bytes");
 enum : uint8_t { kEvEnq = 1, kEvEnqDone = 2, kEvDeq = 4, kEvCustom = 8, kEvDj = 16, kEvApplied = 32, kEvUnmatched = 64 };
-constexpr size_t kEvRing = 1u << 18;
+constexpr size_t kEvRing = 1u << 20;
 std::mutex g_ev_mu;
 std::vector<Ev> g_ev;           // the ring, sized on first use
 uint64_t g_ev_n = 0;            // events written so far
@@ -1235,7 +1235,7 @@ void research_mark(const char* why)
         n = g_cap.n;
     }
     // The sound queued for playback is kept around Custom's song changes (not around every hole).
-    if (strstr(why, "became") || strstr(why, "stopped") || strstr(why, "track changed")) research_xaudio_mark(now);
+    if (strstr(why, "track changed")) research_xaudio_mark(now);   // one recording per song change
     if (n) rlog("mark: %s (trace %d%s)", why, n, fresh ? ", new" : "");
     else rlog("mark: %s (no more traces are saved this session)", why);
 }
