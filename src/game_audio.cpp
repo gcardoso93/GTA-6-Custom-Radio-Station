@@ -241,14 +241,15 @@ bool custom_song_ending()
     return ms - g_custom_change_ms.load() < 1500;
 }
 // Custom's stream has finished its song (under g_st_mu): it is gone or no longer Custom's, or its last packet
-// was the song file's closing silence and 25 ms have passed (a packet comes every 20 ms). Its real packets
-// can be 25-30 ms apart near the end, so a pause alone counts only after 60 ms.
+// was the song file's closing silence. The next song is handed over at once: its first packets must be
+// decoded before the old song's sound runs out, or the game starts it a little late (a 25-55 ms hole). Its
+// real packets can be 25-30 ms apart near the end, so a pause alone counts only after 60 ms.
 bool cur_song_done(uint64_t now_us)
 {
     const auto cur = g_streams.find(g_cur_key);
     if (cur == g_streams.end() || !cur->second.custom) return true;
     const uint64_t quiet = now_us - g_cur_last_us;
-    return quiet > (g_cur_tail ? 25000u : 60000u);
+    return g_cur_tail || quiet > 60000u;
 }
 // Streams started on Custom's connection 4.6-5.2 s before Custom's song ends (under g_st_mu). Hundreds of
 // other sounds start there too; only those whose first packet is a song file's leading silence stay.
@@ -900,7 +901,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
             }
         } else if (silent && s.silent_only && s.activated_us && g_cur_key && key != g_cur_key && h == g_cur_h &&
                    g_custom_playing.load()) {
-            // Custom's stream has finished its song (cur_song_done: its closing silence, then 25 ms) at the end of
+            // Custom's stream has finished its song (cur_song_done: its closing silence) at the end of
             // its song, and this stream was started 2-8 s before (the game starts the next song about 4.8 s
             // early; a stream started just now is some other sound): it is Custom's next song.
             const bool song_end = custom_song_ending();

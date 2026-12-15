@@ -348,6 +348,14 @@ void research_start(LogFn log, const std::wstring& data_dir)
     if (g_on.load()) return;
     g_log = log;
     g_dir = data_dir + L"\\research";
+    // The last session's files are kept: its research folder is renamed research-<date>-<time>.
+    if (GetFileAttributesW(g_dir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        SYSTEMTIME t;
+        GetLocalTime(&t);
+        wchar_t name[64];
+        swprintf(name, 64, L"\\research-%04u%02u%02u-%02u%02u%02u", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+        MoveFileW(g_dir.c_str(), (data_dir + name).c_str());
+    }
     CreateDirectoryW(g_dir.c_str(), nullptr);
     QueryPerformanceFrequency(&g_qpf);
     QueryPerformanceCounter(&g_qp0);
