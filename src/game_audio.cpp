@@ -221,6 +221,7 @@ uint64_t g_cur_key = 0;
 uint64_t g_next_key = 0;     // the stream taken as Custom's next song (0: none)
 void* g_cur_h = nullptr;
 uint64_t g_cur_last_us = 0;
+bool g_cur_tail = false;     // Custom's stream's latest packet was silent after real sound: its song file's end
 uint64_t g_cur_cursor = 0;
 bool g_cur_cursor_set = false;
 // Time left in Custom's hidden song, from the game (script thread), and when it was read.
@@ -238,6 +239,16 @@ bool custom_song_ending()
     const float left = g_custom_left.load();
     if (left >= 0.0f && left < 0.5f && ms - read < 1500 && left - (ms - read) / 1000.0f < 0.15f) return true;
     return ms - g_custom_change_ms.load() < 1500;
+}
+// Custom's stream has finished its song (under g_st_mu): it is gone or no longer Custom's, or its last packet
+// was the song file's closing silence and 25 ms have passed (a packet comes every 20 ms). Its real packets
+// can be 25-30 ms apart near the end, so a pause alone counts only after 60 ms.
+bool cur_song_done(uint64_t now_us)
+{
+    const auto cur = g_streams.find(g_cur_key);
+    if (cur == g_streams.end() || !cur->second.custom) return true;
+    const uint64_t quiet = now_us - g_cur_last_us;
+    return quiet > (g_cur_tail ? 25000u : 60000u);
 }
 // Streams started on Custom's connection 4.6-5.2 s before Custom's song ends (under g_st_mu). Hundreds of
 // other sounds start there too; only those whose first packet is a song file's leading silence stay.
@@ -397,12 +408,9 @@ void hold_tick()
         std::lock_guard<std::mutex> lk(g_st_mu);
         const uint64_t now_us = clock_us();
         const bool playing = g_custom_playing.load();
-        // Ended: Custom's song is at its very end and its stream has gone quiet (a packet every 20 ms).
+        // Ended: Custom's song is at its very end and its stream has finished it (cur_song_done).
         bool ended = false;
-        if (playing && custom_song_ending()) {
-            const auto cur = g_streams.find(g_cur_key);
-            ended = cur == g_streams.end() || !cur->second.custom || now_us - g_cur_last_us > 25000;
-        }
+        if (playing && custom_song_ending()) ended = cur_song_done(now_us);
         // Custom's next song: of the streams holding a packet, the one started closest to 4.9 s ago.
         uint64_t best = 0;
         double best_off = 1e18;
@@ -430,6 +438,7 @@ void hold_tick()
                 s.cursor = g_cur_cursor;
                 s.cursor_set = g_cur_cursor_set;
                 g_cur_last_us = now_us;
+                g_cur_tail = false;
                 if (g_log) g_log("game-sound: Custom's next song started; your music carries on in it from its first packet (%.0f ms after the last one's sound)", after);
                 if (research_on()) rlog("next: stream %08X taken as Custom's next song with its held packets, %.0f ms after the old one's last packet, started %.0f ms before",
                                         s.stream_id, after, (now_us - s.activated_us) / 1000.0);
@@ -877,11 +886,13 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 g_cur_key = key;
                 g_cur_h = h;
                 g_cur_last_us = now_us;
+                g_cur_tail = silent && !s.silent_only;
                 g_cur_cursor = s.cursor;
                 g_cur_cursor_set = s.cursor_set;
             }
         } else if (s.next) {
             g_cur_last_us = now_us;   // the stream carrying your music now
+            g_cur_tail = false;
             g_cur_cursor = s.cursor;
             if (!silent && ++s.next_real > 100) {   // 2 s of real sound that isn't a known song: not Custom's
                 s.next = false;
@@ -889,12 +900,11 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
             }
         } else if (silent && s.silent_only && s.activated_us && g_cur_key && key != g_cur_key && h == g_cur_h &&
                    g_custom_playing.load()) {
-            // Custom's stream has gone quiet (no packet for 25 ms: it plays one every 20 ms) at the end of
+            // Custom's stream has finished its song (cur_song_done: its closing silence, then 25 ms) at the end of
             // its song, and this stream was started 2-8 s before (the game starts the next song about 4.8 s
             // early; a stream started just now is some other sound): it is Custom's next song.
             const bool song_end = custom_song_ending();
-            const auto cur = g_streams.find(g_cur_key);
-            const bool cur_done = cur == g_streams.end() || !cur->second.custom || now_us - g_cur_last_us > 25000;
+            const bool cur_done = cur_song_done(now_us);
             const uint64_t age = now_us - s.activated_us;
             if (song_end && cur_done && now_us - g_cur_last_us < 2000000 && age >= 2000000 && age <= 8000000) {
                 bool other = false;   // only one such stream, or it isn't clear which one is Custom's
@@ -910,6 +920,7 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                     if (research) rlog("next: stream %08X taken as Custom's next song, %.0f ms after the old one's last packet, activated %.0f ms before",
                                        s.stream_id, (now_us - g_cur_last_us) / 1000.0, (now_us - s.activated_us) / 1000.0);
                     g_cur_last_us = now_us;
+                    g_cur_tail = false;
                 }
             }
         }
