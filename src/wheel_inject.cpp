@@ -48,6 +48,11 @@ int g_icon_slot = -1;
 uint32_t g_label = 0xFD094486u;   // text label for Custom's name (set by the plugin)
 uint8_t* g_tab = nullptr;
 bool g_silence = true;
+// Long show: the station whose track lists Custom takes instead of the template's (0 = the template's).
+// WWFM, The Vault and On U each hold a single show of 50 min to 2 h, so with WWFM's lists Custom's hidden
+// track changes about every 2 hours instead of every few minutes (each change starts a new stream).
+uint32_t g_carrier = 0;
+constexpr uint32_t ST_LISTS = 0x3C0, ST_LISTS_END = 0x3E7;   // runtime track lists (pointer + count pairs)
 
 // World mix: the genre Custom carries, so passing cars and world radios can pick it (see
 // wheel_set_world_genre). Station +0x380 points at the station's genre object (game metadata type
@@ -271,6 +276,32 @@ bool build_clone(LogFn L, uintptr_t tpl)
         // game has no song to stream on Custom.
         put64(0x3C0, 0);
         put64(0x3D8, 0);
+    } else if (g_carrier) {
+        // Long show: take the carrier station's track lists, so the hidden track Custom's music plays
+        // over is its long show. The lists are shared with that station, not copied.
+        uintptr_t src = 0;
+        const uint32_t n = rd32(g_obj + O_COUNT);
+        for (uint32_t i = 0; i < n && i < 256 && !src; ++i) {
+            const uintptr_t s = (uintptr_t)rq(g_obj + O_LIST + 8ull * i);
+            if (s && s != tpl && station_hash(s) == g_carrier) src = s;
+        }
+        hexdump(L, "wheel: tpl-lists", tpl + 0x3A0, 0x60);
+        if (!src) {
+            L("wheel: long show: station %08X not found; Custom keeps the template's songs", g_carrier);
+        } else {
+            hexdump(L, "wheel: show-lists", src + 0x3A0, 0x60);
+            uint8_t lists[ST_LISTS_END - ST_LISTS];
+            const uint64_t p0 = rq(src + 0x3C0), p1 = rq(src + 0x3D8);
+            if (!rd(src + ST_LISTS, lists, sizeof lists) || (!p0 && !p1)) {
+                L("wheel: long show: station %08X has no track lists yet; Custom keeps the template's songs", g_carrier);
+            } else {
+                if (p0) hexdump(L, "wheel: show-list0", (uintptr_t)p0, 0x40);
+                if (p1) hexdump(L, "wheel: show-list1", (uintptr_t)p1, 0x40);
+                memcpy(g_clone + ST_LISTS, lists, sizeof lists);
+                L("wheel: long show: Custom plays station %08X's track lists (%llx, %llx)", g_carrier,
+                  (unsigned long long)p0, (unsigned long long)p1);
+            }
+        }
     }
 
     // Asset (RadioStationSettings): copy, give it the Custom hash, drop its track lists (PS5 logic).
@@ -318,6 +349,7 @@ void wheel_keep_genre(LogFn L)
 
 void wheel_set_icon_slot(int slot) { g_icon_slot = slot; }
 void wheel_set_silence(bool on) { g_silence = on; }
+void wheel_set_carrier(uint32_t station_hash) { g_carrier = station_hash; }
 void wheel_set_label(uint32_t label) { g_label = label; }
 
 void* wheel_custom_settings() { return g_built ? g_clone + AS_OFF : nullptr; }
