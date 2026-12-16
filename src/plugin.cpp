@@ -128,7 +128,7 @@ struct Config {
     std::string station_name = "Custom";
     bool silence_clone = true;
     bool long_track = false;         // experiment: force a 2-hour track on Custom's hidden station
-    bool long_show = true;           // game_sound: Custom's hidden track is WWFM's 2-hour show, so it rarely changes
+    bool long_show = true;           // game_sound: Custom's hidden track is The Vault's 83-minute show, so it rarely changes
     bool probe = false;              // research: try to keep Custom's hidden song from ending (seek back, freeze)
     bool research = true;            // research build: record how the game plays Custom (research folder)
     bool custom_text = true;
@@ -936,7 +936,9 @@ WORD g_pad_now = 0;
 BYTE g_lt = 0, g_rt = 0;
 bool g_custom_live = false;            // in a vehicle, radio on, Custom tuned (last tick)
 bool g_game_sound = false;             // Custom goes through the game's own sound engine
-constexpr uint32_t kLongShowStation = 0xACBC6409u;   // WWFM: a single 2-hour show (long_show)
+// The Vault: a single 83-minute show (long_show). It's a hidden station, so no wheel station plays the same
+// show (with Worldwide FM's show, tuning to Worldwide FM gave it your music too).
+constexpr uint32_t kLongShowStation = 0x914C61B6u;
 double g_music_only_timer = 0.0;       // seconds until Custom is set to songs only again
 int g_game_sound_tries = 0;            // game-sound hookup retries left
 double g_game_sound_retry = 1.0;
@@ -2478,7 +2480,7 @@ void VISE_CALL on_tick(void*, double dt)
             if (!s_logged) {
                 s_logged = true;
                 logf("game-sound: Custom set to songs only (no ads or talk segments)%s",
-                     g_cfg.long_show ? "; long show on: its hidden track should be WWFM's show" : "");
+                     g_cfg.long_show ? "; long show on: its hidden track should be The Vault's show" : "");
             }
             // What the game plays under Custom (logged when it changes), to see the long show is taken.
             static uint32_t s_track = 0;
