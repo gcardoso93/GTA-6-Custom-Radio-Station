@@ -228,6 +228,9 @@ bool g_cur_tail = false;     // Custom's stream's latest packet was silent after
 // song still plays: handed over only after its end, they were sometimes ready too late and the game began
 // the new song 25-55 ms late (a hole).
 constexpr uint32_t kEarlyPackets = 5;   // hand over this many packets (100 ms) before the old stream's end
+// Off: tested 2026-12-16, the prediction was exact but both changes still had the 35-45 ms hole, so handing
+// over early doesn't remove it. Handing over at the closing silence had the fewest holes.
+constexpr bool kEarlyHandover = false;
 constexpr uint32_t kPacketFrames = 960; // 20 ms at 48 kHz
 uint64_t g_early_key = 0;               // the old stream, after a hand-over before its end
 uint32_t g_early_left = 0;              // its packets still expected
@@ -451,7 +454,7 @@ void hold_tick()
         }
         // Or just before the end: the old stream has kEarlyPackets or fewer packets to come.
         uint32_t early = 0;
-        if (!ended && best && playing && g_early_key != g_cur_key && custom_song_near_end()) {
+        if (kEarlyHandover && !ended && best && playing && g_early_key != g_cur_key && custom_song_near_end()) {
             const auto cur = g_streams.find(g_cur_key);
             if (cur != g_streams.end() && cur->second.custom) {
                 const long n = cur_packets_left(cur->second);

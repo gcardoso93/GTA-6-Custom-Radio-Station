@@ -128,7 +128,7 @@ struct Config {
     std::string station_name = "Custom";
     bool silence_clone = true;
     bool long_track = false;         // experiment: force a 2-hour track on Custom's hidden station
-    bool probe = true;               // research: try to keep Custom's hidden song from ending (seek back, freeze)
+    bool probe = false;              // research: try to keep Custom's hidden song from ending (seek back, freeze)
     bool research = true;            // research build: record how the game plays Custom (research folder)
     bool custom_text = true;
     int  station_icon = -1;
