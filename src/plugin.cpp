@@ -2473,14 +2473,12 @@ void VISE_CALL on_tick(void*, double dt)
         static bool s_long_talk = false;   // experiment: songs-only turned off so a long show can play
         if ((g_music_only_timer -= dt) <= 0.0) {
             g_music_only_timer = 5.0;
-            // With the long show, Custom's only track is that show, which the game doesn't count as a
-            // song: songs-only could leave Custom with nothing to play, and there's no DJ or ad to keep out.
-            inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, fm::kCustomHash, !s_long_talk && !g_cfg.long_show);
+            inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, fm::kCustomHash, !s_long_talk);
             static bool s_logged = false;
             if (!s_logged) {
                 s_logged = true;
-                if (g_cfg.long_show) logf("game-sound: long show on: Custom's hidden track should be WWFM's show");
-                else logf("game-sound: Custom set to songs only (no ads or talk segments)");
+                logf("game-sound: Custom set to songs only (no ads or talk segments)%s",
+                     g_cfg.long_show ? "; long show on: its hidden track should be WWFM's show" : "");
             }
             // What the game plays under Custom (logged when it changes), to see the long show is taken.
             static uint32_t s_track = 0;

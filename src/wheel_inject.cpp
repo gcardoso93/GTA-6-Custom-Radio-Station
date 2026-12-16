@@ -52,7 +52,6 @@ bool g_silence = true;
 // WWFM, The Vault and On U each hold a single show of 50 min to 2 h, so with WWFM's lists Custom's hidden
 // track changes about every 2 hours instead of every few minutes (each change starts a new stream).
 uint32_t g_carrier = 0;
-constexpr uint32_t ST_LISTS = 0x3C0, ST_LISTS_END = 0x3E7;   // runtime track lists (pointer + count pairs)
 
 // World mix: the genre Custom carries, so passing cars and world radios can pick it (see
 // wheel_set_world_genre). Station +0x380 points at the station's genre object (game metadata type
@@ -277,29 +276,37 @@ bool build_clone(LogFn L, uintptr_t tpl)
         put64(0x3C0, 0);
         put64(0x3D8, 0);
     } else if (g_carrier) {
-        // Long show: take the carrier station's track lists, so the hidden track Custom's music plays
-        // over is its long show. The lists are shared with that station, not copied.
+        // Long show: take the carrier station's first runtime list (pointer +0x3B8, count +0x3C0, state
+        // +0x3C8; the template has 11 entries there), so the hidden track Custom's music plays over is
+        // its long show. The second list (+0x3D0) stays the template's. Shared with that station.
         uintptr_t src = 0;
         const uint32_t n = rd32(g_obj + O_COUNT);
         for (uint32_t i = 0; i < n && i < 256 && !src; ++i) {
             const uintptr_t s = (uintptr_t)rq(g_obj + O_LIST + 8ull * i);
             if (s && s != tpl && station_hash(s) == g_carrier) src = s;
         }
-        hexdump(L, "wheel: tpl-lists", tpl + 0x3A0, 0x60);
+        auto dump_lists = [&](const char* tag, uintptr_t st) {
+            hexdump(L, tag, st + 0x3A0, 0x60);
+            const uint64_t pa = rq(st + 0x3B8), pb = rq(st + 0x3D0);
+            const uint32_t ca = rd32(st + 0x3C0), cb = rd32(st + 0x3D8);
+            char t[64];
+            snprintf(t, sizeof t, "%s A(%u)", tag, ca);
+            if (pa) hexdump(L, t, (uintptr_t)pa, ca && ca <= 16 ? ca * 0x20u : 0x100);
+            snprintf(t, sizeof t, "%s B(%u)", tag, cb);
+            if (pb) hexdump(L, t, (uintptr_t)pb, 0x100);
+        };
+        dump_lists("wheel: tpl-lists", tpl);
         if (!src) {
             L("wheel: long show: station %08X not found; Custom keeps the template's songs", g_carrier);
         } else {
-            hexdump(L, "wheel: show-lists", src + 0x3A0, 0x60);
-            uint8_t lists[ST_LISTS_END - ST_LISTS];
-            const uint64_t p0 = rq(src + 0x3C0), p1 = rq(src + 0x3D8);
-            if (!rd(src + ST_LISTS, lists, sizeof lists) || (!p0 && !p1)) {
-                L("wheel: long show: station %08X has no track lists yet; Custom keeps the template's songs", g_carrier);
+            dump_lists("wheel: show-lists", src);
+            uint8_t a[0x18];
+            if (!rd(src + 0x3B8, a, sizeof a) || !rq(src + 0x3B8) || !rd32(src + 0x3C0)) {
+                L("wheel: long show: station %08X has no track list yet; Custom keeps the template's songs", g_carrier);
             } else {
-                if (p0) hexdump(L, "wheel: show-list0", (uintptr_t)p0, 0x40);
-                if (p1) hexdump(L, "wheel: show-list1", (uintptr_t)p1, 0x40);
-                memcpy(g_clone + ST_LISTS, lists, sizeof lists);
-                L("wheel: long show: Custom plays station %08X's track lists (%llx, %llx)", g_carrier,
-                  (unsigned long long)p0, (unsigned long long)p1);
+                memcpy(g_clone + 0x3B8, a, sizeof a);
+                L("wheel: long show: Custom plays station %08X's first track list (%llx, %u entries)", g_carrier,
+                  (unsigned long long)rq(src + 0x3B8), rd32(src + 0x3C0));
             }
         }
     }
