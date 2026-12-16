@@ -2,6 +2,7 @@
 #include "game_audio.hpp"
 #include "wheel_probe.hpp"   // find_game_base
 #include "research.hpp"
+#include <MinHook.h>
 
 #include <windows.h>
 
@@ -1100,6 +1101,71 @@ bool patch(void** slot, void* fn, void** old)
 
 } // namespace
 
+// ---- Research: who ends Custom's stream ----
+// The game frees a decoder by queueing it at game+0x4EE8EC0 (the audio update later deactivates its stream,
+// game+0x4F20630). The call stack there shows the game code that decided Custom's song is over: the place a
+// patch would keep the stream open. Only Custom's own decoders are logged.
+namespace {
+constexpr uintptr_t kQueueFreeRva = 0x4EE8EC0;
+constexpr uint32_t kDecoderStreamOff = 0x5B58;   // the decoder's XApu stream id (game+0x4F20916)
+using QueueFreeFn = void (*)(void*);
+QueueFreeFn g_queue_free_orig = nullptr;
+std::atomic<int> g_free_notes{0};
+
+bool seh_read32(const void* p, uint32_t& v)
+{
+    __try { v = *reinterpret_cast<const volatile uint32_t*>(p); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+void queue_free_detour(void* dec)
+{
+    if (research_on() && dec) {
+        uint32_t id = 0;
+        if (seh_read32(static_cast<uint8_t*>(dec) + kDecoderStreamOff, id)) {
+            bool custom = false, next = false;
+            const char* item = "?";
+            uint32_t packets = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_st_mu);
+                for (const auto& kv : g_streams)
+                    if (kv.second.stream_id == id && (kv.second.custom || kv.second.next)) {
+                        custom = kv.second.custom;
+                        next = kv.second.next;
+                        packets = kv.second.packets;
+                        if (kv.second.item) item = kCatalog[kv.second.item - 1].title;
+                        break;
+                    }
+            }
+            if ((custom || next) && g_free_notes.fetch_add(1) < 200) {
+                const float left = g_custom_left.load() - (GetTickCount64() - g_custom_left_ms.load()) / 1000.0f;
+                rlog("free: Custom's decoder %p (stream %08X, %s, %u packets, about %.2f s left in Custom's song) queued to be freed; from %s",
+                     dec, id, item, packets, left, research_stack(1).c_str());
+                research_mark("free: Custom's decoder");
+            }
+        }
+    }
+    g_queue_free_orig(dec);
+}
+
+void install_free_hook(LogFn log, uint8_t* base)
+{
+    uint8_t* fn = base + kQueueFreeRva;
+    uint8_t b[8] = {};
+    if (!seh_copy(b, fn, sizeof b) || b[0] != 0x0F || b[1] != 0xB7 || b[2] != 0x15 || b[7] != 0x48) {
+        log("research: the decoder-free function is not where expected; not traced");
+        return;
+    }
+    const MH_STATUS init = MH_Initialize();
+    if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) { log("research: MinHook unavailable"); return; }
+    if (MH_CreateHook(fn, reinterpret_cast<void*>(&queue_free_detour), reinterpret_cast<void**>(&g_queue_free_orig)) != MH_OK ||
+        MH_EnableHook(fn) != MH_OK) {
+        log("research: cannot hook the decoder-free function");
+        return;
+    }
+    log("research: tracing who frees Custom's decoders (game+%X)", (unsigned)kQueueFreeRva);
+}
+} // namespace
+
 bool game_audio_install(LogFn log, const std::wstring& index_path)
 {
     g_log = log;
@@ -1137,6 +1203,7 @@ bool game_audio_install(LogFn log, const std::wstring& index_path)
     }
     g_on = true;
     log("game-sound: on (%zu fingerprints, %zu songs); Custom is heard through the game's own sound", g_index.size(), kItems);
+    install_free_hook(log, base);
     {
         std::wstring dj = index_path;
         const size_t slash = dj.find_last_of(L"\\/");
