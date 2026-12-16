@@ -49,7 +49,7 @@ uint32_t g_label = 0xFD094486u;   // text label for Custom's name (set by the pl
 uint8_t* g_tab = nullptr;
 bool g_silence = true;
 // Long show: the station whose track lists Custom takes instead of the template's (0 = the template's).
-// WWFM, The Vault and On U each hold a single show of 50 min to 2 h, so with WWFM's lists Custom's hidden
+// WWFM, The Vault and On U each hold a single show of 50 min to 2 h, so with one of those lists Custom's hidden
 // track changes about every 2 hours instead of every few minutes (each change starts a new stream).
 uint32_t g_carrier = 0;
 
