@@ -128,6 +128,7 @@ struct Config {
     std::string station_name = "Custom";
     bool silence_clone = true;
     bool long_track = false;         // experiment: force a 2-hour track on Custom's hidden station
+    bool probe = true;               // research: try to keep Custom's hidden song from ending (seek back, freeze)
     bool research = true;            // research build: record how the game plays Custom (research folder)
     bool custom_text = true;
     int  station_icon = -1;
@@ -567,6 +568,7 @@ Config parse_config(const std::string& text)
         else if (k == "CUSTOM_TEXT") c.custom_text = atoi(v.c_str()) != 0;
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
         else if (k == "LONG_TRACK") c.long_track = atoi(v.c_str()) != 0;
+        else if (k == "PROBE") c.probe = atoi(v.c_str()) != 0;
         else if (k == "RESEARCH") c.research = atoi(v.c_str()) != 0;
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
         else if (k == "CUSTOM_LOGO") c.custom_logo = v;
@@ -2529,6 +2531,41 @@ void VISE_CALL on_tick(void*, double dt)
                     }
                     if (++s_tries == 25) { s_phase = 9; L("long-track: the long track wasn't taken; gave up"); }
                 }
+            }
+        }
+    }
+    // Probe (research): can Custom's hidden song be kept from ending, so it never changes songs? When it has
+    // under 20 s left, move it back to a minute before its end (_SKIP_RADIO_CURRENT_TRACK_TO_TIME), six times;
+    // after three, freeze Custom once for 8 s. The research files record what the game's decoder does.
+    if (g_cfg.probe && g_game_sound && fm::research_on()) {
+        static int s_seeks = 0;
+        static double s_cool = 0.0, s_freeze = -1.0;
+        static bool s_froze = false;
+        s_cool -= dt;
+        const float left = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, fm::kCustomHash);
+        const float len = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash);
+        if (s_freeze >= 0.0) {
+            if ((s_freeze -= dt) < 0.0) {
+                inv.call<void>(N::AUDIO::UNFREEZE_RADIO_STATION, fm::kCustomHash);
+                logf("probe: unfroze Custom (its hidden song has %.2f s left)", left);
+                fm::research_mark("probe: unfreeze");
+                s_cool = 20.0;
+            }
+        } else if (fm::game_audio_custom_heard(1500) && !g_game_paused && s_cool <= 0.0 && len > 90.f) {
+            if (s_seeks < 6 && left > 3.f && left < 20.f) {
+                const float to = len - 60.f;
+                const int32_t ok = inv.call<int32_t>(N::AUDIO::_SKIP_RADIO_CURRENT_TRACK_TO_TIME, fm::kCustomHash, to);
+                ++s_seeks;
+                logf("probe: moved Custom's hidden song back to %.1f s (%s; it had %.2f s left of %.1f s) [%d/6]",
+                     to, ok ? "ok" : "refused", left, len, s_seeks);
+                fm::research_mark("probe: seek back");
+                s_cool = 15.0;
+            } else if (s_seeks >= 3 && !s_froze && left > 30.f) {
+                s_froze = true;
+                inv.call<void>(N::AUDIO::FREEZE_RADIO_STATION, fm::kCustomHash);
+                logf("probe: froze Custom for 8 s (its hidden song has %.2f s left)", left);
+                fm::research_mark("probe: freeze");
+                s_freeze = 8.0;
             }
         }
     }
