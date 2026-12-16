@@ -48,9 +48,10 @@ int g_icon_slot = -1;
 uint32_t g_label = 0xFD094486u;   // text label for Custom's name (set by the plugin)
 uint8_t* g_tab = nullptr;
 bool g_silence = true;
-// Long show: the station whose track lists Custom takes instead of the template's (0 = the template's).
-// WWFM, The Vault and On U each hold a single show of 50 min to 2 h, so with one of those lists Custom's hidden
-// track changes about every 2 hours instead of every few minutes (each change starts a new stream).
+// Long show: the station whose track list Custom takes instead of the template's (0 = the template's).
+// The Vault, Worldwide FM and On U each hold a single show of 50 min to 2 h, so with one of those lists
+// Custom's hidden track changes about once an hour instead of every few minutes (each change starts a new
+// stream, which is where your music has to move over).
 uint32_t g_carrier = 0;
 
 // World mix: the genre Custom carries, so passing cars and world radios can pick it (see
@@ -276,38 +277,23 @@ bool build_clone(LogFn L, uintptr_t tpl)
         put64(0x3C0, 0);
         put64(0x3D8, 0);
     } else if (g_carrier) {
-        // Long show: take the carrier station's first runtime list (pointer +0x3B8, count +0x3C0, state
-        // +0x3C8; the template has 11 entries there), so the hidden track Custom's music plays over is
-        // its long show. The second list (+0x3D0) stays the template's. Shared with that station.
+        // Long show: take the carrier station's first runtime track list (pointer +0x3B8, count +0x3C0, state
+        // +0x3C8; the template has 11 entries there), so the hidden track Custom's music plays over is its
+        // long show. The second list (+0x3D0) stays the template's. The list is shared with that station.
         uintptr_t src = 0;
         const uint32_t n = rd32(g_obj + O_COUNT);
         for (uint32_t i = 0; i < n && i < 256 && !src; ++i) {
             const uintptr_t s = (uintptr_t)rq(g_obj + O_LIST + 8ull * i);
             if (s && s != tpl && station_hash(s) == g_carrier) src = s;
         }
-        auto dump_lists = [&](const char* tag, uintptr_t st) {
-            hexdump(L, tag, st + 0x3A0, 0x60);
-            const uint64_t pa = rq(st + 0x3B8), pb = rq(st + 0x3D0);
-            const uint32_t ca = rd32(st + 0x3C0), cb = rd32(st + 0x3D8);
-            char t[64];
-            snprintf(t, sizeof t, "%s A(%u)", tag, ca);
-            if (pa) hexdump(L, t, (uintptr_t)pa, ca && ca <= 16 ? ca * 0x20u : 0x100);
-            snprintf(t, sizeof t, "%s B(%u)", tag, cb);
-            if (pb) hexdump(L, t, (uintptr_t)pb, 0x100);
-        };
-        dump_lists("wheel: tpl-lists", tpl);
+        uint8_t a[0x18];
         if (!src) {
             L("wheel: long show: station %08X not found; Custom keeps the template's songs", g_carrier);
+        } else if (!rd(src + 0x3B8, a, sizeof a) || !rq(src + 0x3B8) || !rd32(src + 0x3C0)) {
+            L("wheel: long show: station %08X has no track list yet; Custom keeps the template's songs", g_carrier);
         } else {
-            dump_lists("wheel: show-lists", src);
-            uint8_t a[0x18];
-            if (!rd(src + 0x3B8, a, sizeof a) || !rq(src + 0x3B8) || !rd32(src + 0x3C0)) {
-                L("wheel: long show: station %08X has no track list yet; Custom keeps the template's songs", g_carrier);
-            } else {
-                memcpy(g_clone + 0x3B8, a, sizeof a);
-                L("wheel: long show: Custom plays station %08X's first track list (%llx, %u entries)", g_carrier,
-                  (unsigned long long)rq(src + 0x3B8), rd32(src + 0x3C0));
-            }
+            memcpy(g_clone + 0x3B8, a, sizeof a);
+            L("wheel: long show: Custom plays station %08X's track list (%u entries)", g_carrier, rd32(src + 0x3C0));
         }
     }
 
@@ -362,11 +348,6 @@ void wheel_set_label(uint32_t label) { g_label = label; }
 void* wheel_custom_settings() { return g_built ? g_clone + AS_OFF : nullptr; }
 
 uintptr_t wheel_clone() { return g_built ? (uintptr_t)g_clone : 0; }
-
-uintptr_t wheel_radio_object() { return g_obj; }
-uint32_t wheel_station_count() { const uint32_t n = g_obj ? rd32(g_obj + O_COUNT) : 0; return n > 256 ? 256 : n; }
-uintptr_t wheel_station(uint32_t i) { return g_obj && i < 256 ? (uintptr_t)rq(g_obj + O_LIST + 8ull * i) : 0; }
-uint32_t wheel_station_hash(uintptr_t s) { return s ? station_hash(s) : 0; }
 
 bool wheel_custom_on_wheel()
 {

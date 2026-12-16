@@ -15,7 +15,7 @@ bool wheel_custom_on_wheel();
 void wheel_set_icon_slot(int slot);
 // Empty the clone's copied track lists so the game plays nothing on Custom (default on).
 void wheel_set_silence(bool on);
-// Long show: Custom takes this station's track lists instead of the template's (0 = the template's).
+// Long show: Custom takes this station's track list instead of the template's (0 = the template's).
 void wheel_set_carrier(uint32_t station_hash);
 // World mix: the game genre Custom carries ("hip_hop", "country", ...; "none" = no genre, so only the
 // player ever tunes to it). Set before wheel_inject.
@@ -28,10 +28,5 @@ bool wheel_custom_is_current();
 uintptr_t wheel_clone();
 // Custom's RadioStationSettings copy (what the game resolves the Custom hash to), or null.
 void* wheel_custom_settings();
-// Research: the game's radio object, its station list, and a station's hash.
-uintptr_t wheel_radio_object();
-uint32_t wheel_station_count();
-uintptr_t wheel_station(uint32_t i);
-uint32_t wheel_station_hash(uintptr_t s);
 
 } // namespace fm

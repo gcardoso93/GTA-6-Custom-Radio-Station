@@ -18,7 +18,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <vector>
 
 namespace fm {
 
@@ -34,7 +33,7 @@ uint32_t game_audio_station_hash(size_t i);
 void game_audio_set_lengths(float custom, const float* stations, size_t n);
 // Time left in Custom's hidden song (AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING), every game tick.
 void game_audio_set_custom_left(float seconds);
-// Long show: the station whose show is Custom's hidden track (0 = none), so its next start can be held too.
+// Long show: the station whose show is Custom's hidden track (0 = none), so the show starting again is held too.
 void game_audio_set_long_show(uint32_t station_hash);
 
 // Your music, from the radio engine's worker: interleaved stereo at `rate`, already at its volume.
@@ -55,17 +54,6 @@ void game_feed_set_live(bool on);
 void game_audio_set_custom_playing(bool on);
 // True if a Custom stream got your music within the last `ms` milliseconds.
 bool game_audio_custom_heard(unsigned ms);
-// Research (research.cpp's writer thread): saves a finished trace capture, and the command counts.
-void game_audio_research_flush(bool final = false);
-// Research: streams started since `since_us` (research clock) or carrying Custom's song now, with what
-// identifies them in memory (the Activate command's decoder object, the connection, the packet buffer).
-struct ResearchStream {
-    uint32_t id = 0;
-    uint64_t handle = 0, act40 = 0, act48 = 0, last_in = 0, activated_us = 0;
-    bool custom = false, next = false;
-    uint32_t item = 0;
-};
-void game_audio_research_streams(std::vector<ResearchStream>& out, uint64_t since_us);
 // For the log: streams replaced and packets of Custom's song that went through unchanged.
 void game_audio_stats(long long* replaced, long long* missed);
 

@@ -28,6 +28,7 @@ Own-player settings apply only when the mod plays audio itself. When game audio 
 | `level_target` | Advanced | `-12` | Sets the loudness for leveled songs. A higher number is louder. The slider runs from -20 to -10 LUFS (80% = -12 LUFS). For example, -10 is louder than -16. Starts with the next track. |
 | `level_mode` | Advanced | `track` | Level songs individually, or keep their differences on tagged albums. Album mode uses album ReplayGain when present and otherwise falls back to track leveling. Starts with the next track. |
 | `silence_clone` | INI only | `1` | Removes stock songs from the copied station in own-player mode. |
+| `long_show` | INI only | `1` | With game sound, Custom's hidden track is The Vault's 83-minute show instead of songs that change every few minutes, so your music rarely has to move to a new stream. `0` uses songs, as before. |
 | `mute_game_radio` | INI only | `1` | Mutes the built-in station while Custom is selected in a car using the fallback player. Has no effect with working game audio or in Radio Off mode. |
 | `media_slider` | INI only | `1` | Internal mixer channel for the Media slider. Minus one disables the hook. Leave at the default unless troubleshooting; the built-in stations volume adjustment needs this hook. |
 
