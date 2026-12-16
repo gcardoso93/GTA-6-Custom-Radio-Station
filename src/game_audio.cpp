@@ -32,9 +32,9 @@ constexpr uintptr_t kEnqueueIatRva = 0x6794158;
 constexpr uintptr_t kDequeueIatRva = 0x6794148;
 constexpr uint32_t kActivate = 1, kDeactivate = 2, kProcess = 3;
 constexpr unsigned kRate = 48000;                  // the game's decode rate
-constexpr size_t kRing = kRate * 4;                // 4 s of your music, stereo
+constexpr size_t kRing = kRate * 8;                // 8 s of your music, stereo
 constexpr uint64_t kLead = kRate * 35 / 100;       // a new stream starts this far behind the newest sample
-constexpr uint64_t kTooOld = kRate * 2;            // a stream further behind than this jumps forward
+constexpr uint64_t kTooOld = kRate * 4;            // a stream further behind than this jumps forward
 // Spotify through the game comes in live, exactly as fast as it plays, while the game decodes ahead of
 // what you hear: a live source starts further behind so the game never reads past the newest sample.
 constexpr uint64_t kLeadLive = kRate * 80 / 100;
@@ -173,6 +173,12 @@ std::vector<float> g_ring(kRing * 2);
 uint64_t g_written = 0;            // frames written so far
 uint64_t g_flush_at = 0;           // frame where the newest song / skip starts
 std::atomic<unsigned long long> g_quiet_until{0};   // a skip / source change: its short gap isn't noted
+// Where the game last read your music, and when (issue #30). Every few minutes the game ends the Back
+// Country song Custom plays in and starts another, in a new stream: that stream carries on from here
+// instead of jumping ahead, and the player holds still while no stream reads (see game_feed_hand_depth).
+uint64_t g_hand_cursor = 0;
+unsigned long long g_hand_ms = 0;
+constexpr unsigned long long kHandKeepMs = 10000;   // a gap this long or longer: the music had moved on
 unsigned g_in_rate = 0;
 double g_in_pos = 1.0;             // resampler read position in g_work
 std::vector<float> g_work;         // last 3 input frames, then the new ones (stereo)
@@ -328,9 +334,20 @@ void fill(Stream& s, float* out, uint32_t frames, uint32_t ch)
         const uint64_t w = g_written;
         const uint64_t lead = g_live.load() ? kLeadLive : kLead;
         if (!s.cursor_set || s.cursor + kTooOld < w || s.cursor > w) {
-            s.cursor = w > lead ? w - lead : 0;
+            const unsigned long long now = GetTickCount64();
+            const unsigned long long gap = g_hand_ms ? now - g_hand_ms : ~0ull;
+            const bool carry = gap < kHandKeepMs && g_hand_cursor <= w && g_hand_cursor + kTooOld >= w;
+            s.cursor = carry ? g_hand_cursor : (w > lead ? w - lead : 0);
             s.cursor_set = true;
             s.refill = false;
+            // A new stream takes over from one that stopped (not a second radio playing alongside).
+            if (g_log && g_custom_playing.load() && gap >= 60 && gap != ~0ull) {
+                static int s_notes = 200;
+                if (s_notes-- > 0)
+                    g_log(carry ? "game-sound: the game switched Custom's song after a %llu ms gap; your music carries on"
+                                : "game-sound: the game switched Custom's song after a %llu ms gap; your music had moved on",
+                          gap);
+            }
         }
         if (s.cursor < g_flush_at) s.cursor = g_flush_at;   // skipped: the old audio is not played out
         // After running out: stay silent until half the lead is buffered again. Reading each bit the moment
@@ -342,6 +359,7 @@ void fill(Stream& s, float* out, uint32_t frames, uint32_t ch)
             if (ch == 2) { tmp[i * 2] = g_ring[k]; tmp[i * 2 + 1] = g_ring[k + 1]; }
             else tmp[i] = 0.5f * (g_ring[k] + g_ring[k + 1]);
         }
+        if (i > 0) { g_hand_cursor = s.cursor; g_hand_ms = GetTickCount64(); }
         // The music ran out while Custom plays (the player fell behind): note gaps you'd hear.
         if (i < frames && g_custom_playing.load()) {
             if (!s.refill) {
@@ -671,13 +689,18 @@ void analyse(Stream& s, uint64_t skey, const uint8_t* c, uint32_t frames, uint32
             if (const uint32_t item = index_find((uint64_t)s.prev_crc << 32 | crc); item >= 1 && item <= kItems) {
                 // A stream plays one recording from start to end: once it is Custom's song, it stays so.
                 // When a real station plays the same song too, the first stream found is Custom's.
+                // Custom's songs come only from Back Country: another station's song of about the same length
+                // (EOO, 204.32 s, against PICKUP_MAN, 204.38 s) is not Custom's, however close the lengths are.
+                // With the long show (long_show), Custom's only track is that show, so it counts too.
                 bool custom;
-                const int m = is_custom_song(kCatalog[item - 1].seconds);
+                const bool own = kCatalog[item - 1].station == kCustomSource || (g_show_item && item == g_show_item);
+                const int m = own ? is_custom_song(kCatalog[item - 1].seconds) : 0;
                 if (s.custom && s.item == item) custom = true;
                 else if (m == 2) {
-                    custom = true;
+                    // Back Country plays the same song right now: it can only be Custom's with Custom tuned.
                     // (A stream taken as Custom's next track can play the same recording as the one ending: the
                     // long show starts again. The old stream doesn't make it someone else's.)
+                    custom = g_custom_playing.load();
                     for (const auto& kv : g_streams)
                         if (&kv.second != &s && kv.second.custom && kv.second.item == item && !s.next) { custom = false; break; }
                 } else custom = m == 1;
@@ -1388,6 +1411,31 @@ void game_feed_flush()
     g_quiet_until = GetTickCount64() + 4000;
 }
 
+long long game_feed_depth()
+{
+    // Lock order as in the packet hook: streams, then the ring.
+    std::lock_guard<std::mutex> sl(g_st_mu);
+    std::lock_guard<std::mutex> rl(g_ring_mu);
+    const unsigned long long now = GetTickCount64();
+    long long best = -1;
+    for (const auto& kv : g_streams) {
+        const Stream& s = kv.second;
+        if (!s.custom || !s.cursor_set || now - s.last_ms > 500) continue;
+        const uint64_t from = s.cursor < g_flush_at ? g_flush_at : s.cursor;
+        const long long d = g_written > from ? (long long)(g_written - from) : 0;
+        if (best < 0 || d < best) best = d;
+    }
+    return best;
+}
+
+long long game_feed_hand_depth()
+{
+    std::lock_guard<std::mutex> rl(g_ring_mu);
+    if (!g_hand_ms || GetTickCount64() - g_hand_ms >= kHandKeepMs || g_hand_cursor > g_written) return -1;
+    const uint64_t from = g_hand_cursor < g_flush_at ? g_flush_at : g_hand_cursor;
+    return g_written > from ? (long long)(g_written - from) : 0;
+}
+
 bool game_audio_custom_heard(unsigned ms)
 {
     const unsigned long long t = g_last_heard.load();
@@ -1423,7 +1471,7 @@ void research_mark(const char* why)
         n = g_cap.n;
     }
     // The sound queued for playback is kept around Custom's song changes (not around every hole).
-    if (strstr(why, "track changed") || strstr(why, "probe:")) research_xaudio_mark(now);   // one recording per song change or probe
+    if (strstr(why, "track changed") || strstr(why, "probe:") || strstr(why, "a stream became Custom's")) research_xaudio_mark(now);   // one recording per song change or probe
     if (n) rlog("mark: %s (trace %d%s)", why, n, fresh ? ", new" : "");
     else rlog("mark: %s (no more traces are saved this session)", why);
 }

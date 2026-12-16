@@ -15,8 +15,17 @@ namespace fm {
 
 using LogFn = void (*)(const char* fmt, ...);
 
+// SoundCloud links (in youtube.txt too) use the same machinery: yt-dlp lists them and saves the songs.
+// A SoundCloud song's id is "sc-" + SoundCloud's track number (like Plex's "plex-" ids).
+inline bool soundcloud_track(const std::string& id)
+{
+    return id.size() > 3 && id.rfind("sc-", 0) == 0 && id.find_first_not_of("0123456789", 3) == std::string::npos;
+}
+// The page yt-dlp reads a song from: a YouTube video, or a SoundCloud track.
+std::string yt_page_url(const std::string& id);
+
 struct YtTrack {
-    std::string id;        // YouTube video id
+    std::string id;        // YouTube video id, or "sc-" + a SoundCloud track number
     std::string title;
     std::string artist;    // channel, without " - Topic"
     double duration = 0;   // seconds, 0 = unknown
@@ -51,6 +60,13 @@ bool yt_cached(const std::string& id, std::wstring& path);
 void yt_prefetch(const std::vector<std::string>& ids);
 // True while the song is being downloaded to the cache, or waits its turn to be.
 bool yt_downloading(const std::string& id);
+// Preload (mode 0 off, 1 = a number of songs, 2 = a size in MiB; never more than the cache holds).
+// Changing it runs the preload again for the source playing now.
+void yt_set_preload(int mode, int songs, int mb);
+// The playing source and its songs from the one playing now, in play order. Starts a preload of
+// them the first time a source plays (and follows the play order until it is done); the usual
+// look-ahead of yt_prefetch has priority over it.
+void yt_preload(const std::string& source, const std::vector<std::string>& upcoming);
 
 // ffmpeg decoding a cached file, or a YouTube page (yt-dlp downloads it into ffmpeg), to 48 kHz
 // stereo s16 PCM on a pipe. YouTube refuses ffmpeg fetching the audio URL by itself (403).
