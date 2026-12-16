@@ -1958,6 +1958,7 @@ void VISE_CALL on_tick(void*, double dt)
         else if (g_game_sound_tries == 0) logf("game-sound: gave up; Custom uses the plugin's own player");
         fm::wheel_set_silence(g_cfg.silence_clone && !g_game_sound);
         fm::wheel_set_carrier(g_game_sound && g_cfg.long_show ? kLongShowStation : 0);
+        if (g_game_sound && g_cfg.long_show) fm::game_audio_set_long_show(kLongShowStation);
         fm::wheel_set_world_genre(g_game_sound ? g_cfg.world_genre.c_str() : "none");
         fm::world_mix_set_policy(&logf, g_game_sound ? g_cfg.world_genre.c_str() : "none", g_cfg.world_share,
                                  g_cfg.wheel_mode);
@@ -2597,10 +2598,15 @@ void VISE_CALL on_tick(void*, double dt)
     if (g_cfg.show_end_test && g_cfg.long_show && g_game_sound) {
         static int s_jumps = 0;
         static double s_heard = 0.0;
+        static float s_left = 0.f;
         if (s_jumps < 3 && fm::game_audio_custom_heard(1500) && !g_game_paused) {
             s_heard += dt;
             const float left = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, fm::kCustomHash);
             const float len = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash);
+            // The show started again (its natural end): count 30 s of the new one before the next jump, so the
+            // jump doesn't land on the change being tested.
+            if (left > s_left + 5.f) s_heard = 0.0;
+            s_left = left;
             if (s_heard >= 30.0 && len > 600.f && left > 120.f) {
                 const float to = len - 45.f;
                 const int32_t ok = inv.call<int32_t>(N::AUDIO::_SKIP_RADIO_CURRENT_TRACK_TO_TIME, fm::kCustomHash, to);
@@ -2812,6 +2818,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (g_cfg.research) fm::research_start(&logf, dir);
     fm::wheel_set_silence(g_cfg.silence_clone && !g_game_sound);
     fm::wheel_set_carrier(g_game_sound && g_cfg.long_show ? kLongShowStation : 0);
+    if (g_game_sound && g_cfg.long_show) fm::game_audio_set_long_show(kLongShowStation);
     fm::wheel_set_world_genre(g_game_sound ? g_cfg.world_genre.c_str() : "none");
     fm::world_mix_set_policy(&logf, g_game_sound ? g_cfg.world_genre.c_str() : "none", g_cfg.world_share,
                              g_cfg.wheel_mode);

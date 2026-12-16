@@ -84,6 +84,14 @@ uint32_t index_find(const std::vector<std::pair<uint64_t, uint32_t>>& index, uin
 }
 uint32_t index_find(uint64_t key) { return index_find(g_index, key); }
 
+// Long show (long_show): Custom's only track is one long show, so at its end the game starts the same show
+// again in a new stream. That stream's first packet has no pair to look up, and the show doesn't begin with
+// silent packets, so it is known by the packet's own CRC: the first half of the show's index keys (its first
+// 64 packets are all there). Sorted; empty = no long show.
+std::vector<uint32_t> g_show_crcs;
+uint32_t g_show_item = 0;
+bool is_show_packet(uint32_t crc) { return std::binary_search(g_show_crcs.begin(), g_show_crcs.end(), crc); }
+
 bool load_index(const std::wstring& path, std::vector<std::pair<uint64_t, uint32_t>>& g_index)
 {
     FILE* f = _wfopen(path.c_str(), L"rb");
@@ -668,8 +676,10 @@ void analyse(Stream& s, uint64_t skey, const uint8_t* c, uint32_t frames, uint32
                 if (s.custom && s.item == item) custom = true;
                 else if (m == 2) {
                     custom = true;
+                    // (A stream taken as Custom's next track can play the same recording as the one ending: the
+                    // long show starts again. The old stream doesn't make it someone else's.)
                     for (const auto& kv : g_streams)
-                        if (&kv.second != &s && kv.second.custom && kv.second.item == item) { custom = false; break; }
+                        if (&kv.second != &s && kv.second.custom && kv.second.item == item && !s.next) { custom = false; break; }
                 } else custom = m == 1;
                 // Fallback: the game's track length for Custom can lag (the radio switched back on, a
                 // load), and then nothing matched. While Custom is the radio you hear and no stream is
@@ -919,14 +929,16 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         const bool silent = in_len < kSilentPacket;
         if (!silent) s.silent_only = false;
         if (s.hold) {
-            if (s.held.size() < kMaxHeld && silent && s.silent_only && now_us - s.activated_us < 500000) {
+            // The long show's first packet: the show starting again (it has real sound, so it isn't silent).
+            const bool show_start = s.held.empty() && s.have_prev && is_show_packet(s.prev_crc);   // (s.hold: no packet yet)
+            if (s.held.size() < kMaxHeld && ((silent && s.silent_only) || show_start) && now_us - s.activated_us < 500000) {
                 Stream::Held hc{};
                 if (!seh_copy(hc.b, cmd, sizeof hc.b)) memcpy(hc.b, c, sizeof c);
                 s.held.push_back(hc);
                 hold_this = true;
                 if (research && s.held.size() == 1)
-                    rlog("hold: stream %08X (started with %.2f s left in Custom's song) begins with a silent packet: held back",
-                         stream, s.hold_left);
+                    rlog("hold: stream %08X (started with %.2f s left in Custom's song) begins with %s: held back",
+                         stream, s.hold_left, show_start ? "the long show's first packet" : "a silent packet");
             } else {
                 // The game wants more of it before Custom's song ended: it goes on as it always did.
                 flush = take_held(s, key, h, false, silent ? "the game asked for more of it first" : "it has real sound");
@@ -1264,6 +1276,31 @@ bool game_audio_installed() { return g_slot != nullptr; }
 
 size_t game_audio_station_count() { return kStations; }
 uint32_t game_audio_station_hash(size_t i) { return i < kStations ? kStationHashes[i] : 0; }
+
+void game_audio_set_long_show(uint32_t station_hash)
+{
+    std::vector<uint32_t> crcs;
+    uint32_t item = 0;
+    for (size_t st = 0; st < kStations && station_hash; ++st) {
+        if (kStationHashes[st] != station_hash) continue;
+        for (size_t i = 0; i < kItems; ++i)   // the station's longest recording: its show
+            if (kCatalog[i].station == st && (!item || kCatalog[i].seconds > kCatalog[item - 1].seconds)) item = (uint32_t)i + 1;
+    }
+    if (item)
+        for (const auto& kv : g_index)
+            if (kv.second == item) crcs.push_back((uint32_t)(kv.first >> 32));
+    std::sort(crcs.begin(), crcs.end());
+    crcs.erase(std::unique(crcs.begin(), crcs.end()), crcs.end());
+    {
+        std::lock_guard<std::mutex> lk(g_st_mu);
+        g_show_crcs.swap(crcs);
+        g_show_item = item;
+    }
+    if (g_log && station_hash)
+        g_log(item ? "game-sound: long show: its next start is known by %zu packet fingerprints (%.1f s show)"
+                   : "game-sound: long show: station %08X has no show in the index", item ? g_show_crcs.size() : (size_t)station_hash,
+              item ? kCatalog[item - 1].seconds : 0.0);
+}
 
 void game_audio_set_custom_left(float seconds)
 {
