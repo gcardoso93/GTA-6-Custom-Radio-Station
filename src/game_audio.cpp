@@ -222,6 +222,16 @@ uint64_t g_next_key = 0;     // the stream taken as Custom's next song (0: none)
 void* g_cur_h = nullptr;
 uint64_t g_cur_last_us = 0;
 bool g_cur_tail = false;     // Custom's stream's latest packet was silent after real sound: its song file's end
+// Handing over just before the old song's end (under g_st_mu). A song's stream has exactly ceil(length x 50)
+// + 2 packets of 20 ms (the game's length of the song: its leading silence, its sound, its closing silence),
+// so the plugin knows how many are still to come. The next song's first packets are decoded while the old
+// song still plays: handed over only after its end, they were sometimes ready too late and the game began
+// the new song 25-55 ms late (a hole).
+constexpr uint32_t kEarlyPackets = 5;   // hand over this many packets (100 ms) before the old stream's end
+constexpr uint32_t kPacketFrames = 960; // 20 ms at 48 kHz
+uint64_t g_early_key = 0;               // the old stream, after a hand-over before its end
+uint32_t g_early_left = 0;              // its packets still expected
+uint32_t g_early_total = 0;             // its packet count, as predicted
 uint64_t g_cur_cursor = 0;
 bool g_cur_cursor_set = false;
 // Time left in Custom's hidden song, from the game (script thread), and when it was read.
@@ -239,6 +249,24 @@ bool custom_song_ending()
     const float left = g_custom_left.load();
     if (left >= 0.0f && left < 0.5f && ms - read < 1500 && left - (ms - read) / 1000.0f < 0.15f) return true;
     return ms - g_custom_change_ms.load() < 1500;
+}
+// Custom's hidden song is within its last half second (the game's clock for it, read every game tick).
+bool custom_song_near_end()
+{
+    const unsigned long long ms = GetTickCount64();
+    const unsigned long long read = g_custom_left_ms.load();
+    const float left = g_custom_left.load();
+    return left >= 0.0f && left < 1.0f && ms - read < 1500 && left - (ms - read) / 1000.0f < 0.5f;
+}
+// Packets of Custom's stream still to come, from the game's length of its song; -1: not known (the stream
+// wasn't seen from its first packet, or the count doesn't fit). Called with g_st_mu held.
+long cur_packets_left(const Stream& s)
+{
+    const float len = g_custom_len.load();
+    if (!s.activated_us || len <= 1.0f) return -1;
+    const long total = (long)std::ceil((double)len * 50.0) + 2;
+    const long left = total - (long)s.packets;
+    return left >= 0 && left <= 50 ? left : -1;
 }
 // Custom's stream has finished its song (under g_st_mu): it is gone or no longer Custom's, or its last packet
 // was the song file's closing silence. The next song is handed over at once: its first packets must be
@@ -415,13 +443,22 @@ void hold_tick()
         // Custom's next song: of the streams holding a packet, the one started closest to 4.9 s ago.
         uint64_t best = 0;
         double best_off = 1e18;
-        if (ended)
-            for (const uint64_t k : std::vector<uint64_t>(g_holds)) {
-                const auto it = g_streams.find(k);
-                if (it == g_streams.end() || it->second.held.empty() || k == g_cur_key) continue;
-                const double off = std::fabs((double)(now_us - it->second.activated_us) - 4900000.0);
-                if (off < best_off) { best_off = off; best = k; }
+        for (const uint64_t k : std::vector<uint64_t>(g_holds)) {
+            const auto it = g_streams.find(k);
+            if (it == g_streams.end() || it->second.held.empty() || k == g_cur_key) continue;
+            const double off = std::fabs((double)(now_us - it->second.activated_us) - 4900000.0);
+            if (off < best_off) { best_off = off; best = k; }
+        }
+        // Or just before the end: the old stream has kEarlyPackets or fewer packets to come.
+        uint32_t early = 0;
+        if (!ended && best && playing && g_early_key != g_cur_key && custom_song_near_end()) {
+            const auto cur = g_streams.find(g_cur_key);
+            if (cur != g_streams.end() && cur->second.custom) {
+                const long n = cur_packets_left(cur->second);
+                if (n > 0 && n <= (long)kEarlyPackets) { ended = true; early = (uint32_t)n; }
             }
+        }
+        if (!ended) best = 0;
         for (const uint64_t k : std::vector<uint64_t>(g_holds)) {
             const auto it = g_streams.find(k);
             if (it == g_streams.end()) {
@@ -435,14 +472,33 @@ void hold_tick()
             if (k == best) {
                 const double after = (now_us - g_cur_last_us) / 1000.0;
                 s.next = true;
-                g_next_key = k;
                 s.cursor = g_cur_cursor;
                 s.cursor_set = g_cur_cursor_set;
+                if (early) {
+                    // Your music in it starts where the old stream's will end: past the packets it is still
+                    // decoding and the ones still to come.
+                    const Stream& old = g_streams[g_cur_key];
+                    uint64_t inflight = 0;
+                    for (const auto& p : g_pending[g_cur_h])
+                        if (p.key == g_cur_key && p.custom) inflight += p.frames;
+                    s.cursor = old.cursor + inflight + (uint64_t)early * kPacketFrames;
+                    s.cursor_set = old.cursor_set;
+                    g_early_key = g_cur_key;
+                    g_early_left = early;
+                    g_early_total = old.packets + early;
+                }
+                g_next_key = k;
                 g_cur_last_us = now_us;
                 g_cur_tail = false;
-                if (g_log) g_log("game-sound: Custom's next song started; your music carries on in it from its first packet (%.0f ms after the last one's sound)", after);
-                if (research_on()) rlog("next: stream %08X taken as Custom's next song with its held packets, %.0f ms after the old one's last packet, started %.0f ms before",
-                                        s.stream_id, after, (now_us - s.activated_us) / 1000.0);
+                if (early) {
+                    if (g_log) g_log("game-sound: Custom's next song started; your music carries on in it from its first packet (handed over %u ms before the old one's end)", early * 20);
+                    if (research_on()) rlog("next: stream %08X taken as Custom's next song with its held packets, %u packets before the old stream's end (it will have %u, song %.3f s), started %.0f ms before",
+                                            s.stream_id, early, g_early_total, g_custom_len.load(), (now_us - s.activated_us) / 1000.0);
+                } else {
+                    if (g_log) g_log("game-sound: Custom's next song started; your music carries on in it from its first packet (%.0f ms after the last one's sound)", after);
+                    if (research_on()) rlog("next: stream %08X taken as Custom's next song with its held packets, %.0f ms after the old one's last packet, started %.0f ms before",
+                                            s.stream_id, after, (now_us - s.activated_us) / 1000.0);
+                }
                 sends.push_back({h, take_held(s, k, h, true, "Custom's song ended")});
             } else if (ended || !playing || now_us - s.activated_us > 8000000) {
                 sends.push_back({h, take_held(s, k, h, false, ended ? "another stream was Custom's next song"
@@ -787,6 +843,13 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         if (research) ev(kEvEnq, (uint8_t)kind, h, stream, sequence);
         const HRESULT hr = next(h, cmd, total);
         std::unique_lock<std::mutex> lk(g_st_mu);
+        if (key == g_early_key) {
+            const Stream& old = g_streams[key];
+            if (research) rlog("early: stream %08X stopped after %u packets; %u were predicted (%+d)", old.stream_id, old.packets,
+                               g_early_total, (int)old.packets - (int)g_early_total);
+            g_early_key = 0;
+            g_early_left = 0;
+        }
         if (research) {
             Stream& old = g_streams[key];
             ev(kEvEnqDone | (old.custom ? kEvCustom : 0), (uint8_t)kind, h, stream, sequence, 0, total ? *total : 0, 0, 0, 0,
@@ -867,6 +930,11 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
         }
         if (hold_this) {
             // Sent to the decoder when Custom's song ends (hold_tick).
+        } else if (s.custom && key == g_early_key && g_early_left) {
+            // The old song's last packets, after its next song was handed over just before its end.
+            --g_early_left;
+        } else if (s.custom && key == g_cur_key && silent && g_next_key && g_next_key != key) {
+            // The old song's closing silence after its next song was handed over: nothing changes.
         } else if (s.custom) {
             // The old song played on after all (a stall, not its end): the stream taken as its next song
             // goes back to the game. Only the old stream itself playing on counts; another stream found to
@@ -876,7 +944,8 @@ HRESULT hooked_enqueue(void* h, const uint8_t* cmd, uint32_t* total)
                 if (nx != g_streams.end() && nx->second.next) {
                     nx->second.next = false;
                     if (g_log) g_log("game-sound: Custom's song went on; the stream taken as its next song is given back");
-                    if (research) rlog("next: stream %08X given back: Custom's stream %08X played on", nx->second.stream_id, s.stream_id);
+                    if (research) rlog("next: stream %08X given back: Custom's stream %08X played on%s", nx->second.stream_id, s.stream_id,
+                                       key == g_early_key ? " (more packets than predicted)" : "");
                 }
             }
             // While a next song is pending, a third stream found to be Custom's (another radio on Custom)
