@@ -13,7 +13,7 @@ For **GTA VI 1.0.2.1 on Windows** with a VISE-compatible runner. Using Frontier?
 1. **Close the game.** Run `Install-GTA6-Custom-Radio.cmd`. If you downloaded the ZIP, extract **the whole ZIP outside your game folder** and run the installer inside it.
 2. **Choose [1] Install / Update** and select your runner folder. At the [VISE prompt](#which-vise-option-should-i-pick), choose **1** for a fresh install or **2** to keep a working VISE.
 3. **Add music.** Start the game and open **Pause → Custom Radio Settings → Sources → Local Files → Open Music Folder**. Drop in your songs or [choose another source](#music-sources).
-4. **Tune in.** Get in a car and select **Custom** on the radio wheel. With the wheel open, switch sources with **Page Down** on keyboard, **X** on Xbox or **Square** on PlayStation.
+4. **Tune in.** Get in a car and select **Custom** on the radio wheel. With the wheel open, switch sources with **Page Down** on keyboard, **X** on Xbox or **Square** on PlayStation. For one ready-made layout per device, set a [controls preset](#controls-presets).
 
 ![Custom Radio playing Blinding Lights by The Weeknd, with Now Playing, playback progress and keyboard and controller shortcuts](docs/screenshot.png)
 
@@ -53,9 +53,19 @@ On first use, the mod downloads yt-dlp, Deno and FFmpeg to `tools` (about 150 MB
 
 Removing a link leaves downloaded audio in the cache. The default YouTube cache limit is **2 GiB**. Change it under **Advanced → YouTube**.
 
+**Preload** (also under **Advanced → YouTube**) helps with big playlists, where most songs aren't saved yet and each one has to stream before it plays. When a YouTube source starts, the mod saves its upcoming songs in the background, either a number of songs or a total size (for example 500 MiB), and then goes back to saving just the next few. Songs already saved count, the preload size can't be more than the cache, and it runs once per source each game session. Each saved song is logged as `youtube: saved …` in `radio.log`, with how long it took.
+
 You can also edit `youtube.txt` while playing. Use one link per line. To name a source, put its name before the link, for example `Chill Mix=https://music.youtube.com/playlist?list=…`.
 
 Only download music you're allowed to use. Check [YouTube's terms](https://www.youtube.com/static?template=terms) before using this feature.
+
+### SoundCloud
+
+SoundCloud links work like YouTube links: add them the same way (**Sources → YouTube Links → Add copied link**) or put them in `youtube.txt`. A track, a set (playlist), or an artist's tracks or likes page each becomes a source on Custom, and its songs are saved to the same cache.
+
+- Reading a big set the first time can take a while: SoundCloud only lists track numbers for sets, so the mod looks up each song's name.
+- SoundCloud Go+ tracks may only play a 30-second preview, and some tracks are blocked in some countries. Private links with a secret token aren't supported.
+- Check [SoundCloud's terms](https://soundcloud.com/terms-of-use) before using this feature.
 
 ### Spotify
 
@@ -63,6 +73,7 @@ Start a song in Spotify, then select **Spotify** as your source on Custom. You s
 
 - **Desktop app:** With game audio and Windows process capture available, Spotify plays through the car or speaker with the game's sound effects. The mod lowers Spotify's own output so you don't hear it twice. If capture fails, it tries direct playback.
 - **Web player:** Audio goes straight through the browser, without the game's directional sound or muffling. Leave game audio on for your other sources. Volume changes affect the **whole browser**, so keep other tabs quiet.
+- **Microsoft Store and Spotifast:** The Spotify app from the Microsoft Store and Spotifast count as the desktop app too.
 
 When you switch sources or close the game normally, the mod restores the mixer levels it changed. It respects later manual adjustments.
 
@@ -84,7 +95,7 @@ Custom downloads songs from your server as you play and fetches the next one ahe
 
 ## Controls
 
-These are the defaults for a fresh install. Updates keep your existing bindings. The wheel shows your assigned shortcuts. A dash means unassigned. The Custom on/off shortcut and controller shortcuts for when the wheel is closed start unassigned.
+These are the defaults for a fresh install (`controls_preset=custom`). Updates keep your existing bindings. The wheel shows your assigned shortcuts. A dash means unassigned. The Custom on/off shortcut and controller shortcuts for when the wheel is closed start unassigned.
 
 | Action | Keyboard | Xbox | PlayStation |
 | :--- | :--- | :--- | :--- |
@@ -107,6 +118,32 @@ DualSense, DualSense Edge and DualShock 4 work directly without DSX or DS4Window
 
 **Rebinding:** Select the action under **Controls** or **Advanced → Controller - Anytime**. Choose **Change key** or **Change button**, release the controls, then press your new key or button combination. Review it and choose **Save**. Don't include the button that opens the wheel in a wheel binding.
 
+### Controls presets
+
+Choose **Controls preset** at the top of **Settings → Controls** (or set `controls_preset` in `radio.ini`) to replace every shortcut with one clean layout, then **restart the game**. The menu reminds you when you save.
+
+| Value | What you get |
+| :--- | :--- |
+| `custom` | The default. Your own bindings from the menu or the `key_` and `pad_` lines. |
+| `auto` | The keyboard keys and the controller buttons below, all at once. The controls box shows the device you used last and switches as soon as you change device. |
+| `xbox` / `dualsense` | Controller buttons only, with Xbox or PlayStation names. |
+| `keyboard` | Keyboard keys only. The controls box and seek bar show no controller buttons. |
+
+The controller layout suits the game's **hold D-pad Left** radio wheel. Everything sits under your right thumb, leaving the D-pad, bumpers (stations) and A / Cross (radio on and off) to the game:
+
+| Action on the open wheel or speaker screen | Xbox | PlayStation | Keyboard |
+| :--- | :--- | :--- | :--- |
+| Next / previous song | Tap Menu / View | Tap Options / Create | `=` / `-` |
+| Next / previous source | Hold Menu / View for 4 s | Hold Options / Create for 4 s | `.` / `,` |
+| Play / pause | Hold RS for 2 s | Hold R3 for 2 s | P |
+| Repeat song | Hold X for 2 s | Hold Square for 2 s | `[` |
+| Volume up / down | Y / B | Triangle / Circle | `0` / `9` |
+| Fast-forward / rewind | RT / LT | R2 / L2 | O / U |
+
+The keyboard keys work without opening the wheel and fit any keyboard, including 60% ones without Pause, Home, End or Page keys. Songs and sources use GTA V's song and station keys. Repeat sits on `[`, right next to **P**. Repeat has its own button on controllers too, so it never shares R3 with play / pause. Shuffle and Custom on/off are never set by a preset: assign your own keys or buttons for them at any time.
+
+A tap changes the song when you let go, so holding never also skips. Change the hold times under **Controls → Controller - Radio wheel**; the controls box shows them, for example **Next source (hold 4s)**. Holds work in a car and on foot, with headphones or at a speaker. While a preset is set, the menu shows its bindings greyed out; choose **Custom** to change them. Shuffle and Custom on/off stay editable. See [Controls presets](SETTINGS.md#controls-presets) for details.
+
 ## In-game settings
 
 Open **Pause → Custom Radio Settings**, directly below **Settings**. There's no separate gameplay shortcut. Highlight a setting to see its default and when changes take effect.
@@ -115,14 +152,34 @@ Open **Pause → Custom Radio Settings**, directly below **Settings**. There's n
 | :--- | :--- |
 | Match the other stations' volume | In **Playback**, start with Custom at **90%** and built-in stations at **100%**. With game audio, these are roughly equal. It varies by song. The two levels save separately. |
 | Play songs in order | Turn off **Playback → Shuffle** for local, YouTube and Plex tracks. Spotify follows if supported. The shuffle shortcut only changes the current session. |
+| Repeat a song | Hold **R3** on the radio wheel for 2 seconds while the song plays (**X** on Xbox, **Square** on PlayStation or `[` on keyboard with a controls preset); hold again to stop. **Playback → Repeat times** sets how many more times it plays (0 = until you stop it). Works on every source but live streams. If play / pause is also on R3, a quick press plays or pauses. |
+| Play music kept in another folder | Put a Windows shortcut to that folder in the `music` folder. Its songs play on Custom without being copied. |
 | Resume where I left off when tuning back in | Turn off **Playback → Radio Clock**. By default, track lists keep moving while you're tuned away or out of range. Pausing stops the clock. Spotify and live streams are excluded. |
 | Even out quiet and loud songs | **Playback → Even out song volume** is on by default. Custom uses ReplayGain tags or measures the track. Adjust the target under **Advanced → Audio**. Changes start with the next song. |
-| Hear Custom in other cars | With game audio on, set **World → Genre filter** to **Any taste**, then adjust **Custom Radio chance**. At 10%, about one in ten eligible station choices is Custom. Fixed stations and radios already playing don't change. Choose **Off** to stop new picks. |
+| Hear Custom in other cars | With game audio on, set **World → Genre filter** to **Any taste**, then adjust **Custom Radio chance**. At 10%, about one in ten eligible station choices is Custom. Fixed stations and radios already playing don't change. Choose **Off** to stop new picks. For different chances in cars and in places (shops, bars, clubs), set `car_share` and `place_share` in `radio.ini`. |
 | Rename the station | Edit **Appearance → Station name**, save and reopen the wheel. |
+| See the lyrics | Turn on **Appearance → Show lyrics**. The current synced line of the song playing on Custom shows at the bottom of the screen. |
 
 Sliders and switches save automatically. Choose **Save** for text, exact numbers and bindings. **Restore default** resets one setting. **Restore all** resets only the current tab. Both act immediately and leave music and links alone.
 
 See the [menu guide](docs/pause-row.md) for editing and the [settings reference](SETTINGS.md) for every option, including INI-only settings. Restart after editing `radio.ini` directly.
+
+### Lyrics
+
+**Appearance → Show lyrics** (off by default) shows the current synced line of the song playing on Custom at the bottom of the screen (one line). It works for every source Custom plays. Lyrics come from [LRCLIB](https://lrclib.net) and are cached in the `lyrics` folder beside `radio.ini`: the first play of a song needs internet, and a song, ad or stream without synced lyrics shows nothing.
+
+The line is drawn in its own click-through window, so it stays out of the game's own recordings and screenshots. It shows while Custom is the station playing in a vehicle.
+
+More options are in `radio.ini` (restart after editing):
+
+- `lyrics_x`, `lyrics_y`: horizontal position and top edge, as fractions of the window (0.5 is the centre).
+- `lyrics_size`: text height as a fraction of the window height.
+- `lyrics_color`, `lyrics_bg`: `RRGGBB` or `RRGGBBAA`; an alpha of `00` in `lyrics_bg` draws no bar.
+- `lyrics_shadow`, `lyrics_italic`, `lyrics_weight`: drop shadow, slant and thickness (100–900).
+- `lyrics_note`: the music note before the line; `lyrics_track`: `Title|Artist: ` before it, limited by `lyrics_title_chars` and `lyrics_artist_chars`.
+- `lyrics_font`: font face name; empty uses Segoe UI for Latin text and Microsoft YaHei UI for other scripts.
+- `lyrics_offset_ms`: negative shows the lyrics sooner, positive later, for players that report their position late.
+- `lyrics_max_chars`: cut longer lines (0 = no limit).
 
 ### Station logo
 
@@ -153,7 +210,7 @@ VISE loads the mod. On standalone runners, the **second prompt** lets you choose
 
 **Enter** chooses 2 if the installer finds any signs of VISE, even an incomplete installation. Otherwise it chooses 1. If you see **No complete VISE install detected**, choose **1** to install VISE unless your runner provides its own compatible loader.
 
-**VISE 0.4.0** is the tested version, not a version the installer forces. Other versions may work. If setup reports an incompatible interface, the radio won't load with that version.
+Custom Radio is built for the newest VISE (**0.6.2**) and has been tested with **VISE 0.4.0, 0.5.0, 0.5.2 and 0.6.2**. If one of these is already working, choose **2** to update just the radio. Other versions may work. If setup reports an incompatible interface, the radio won't load with that version.
 
 <details>
 <summary>Command-line installs</summary>
@@ -169,7 +226,7 @@ Install-GTA6-Custom-Radio.cmd /install "C:\Games\Larp" /skipvise
 
 ### Runner compatibility
 
-Windows is the tested platform. The installer recognizes `larp.exe` (including CNF-Larp), `larpslop.exe`, `vodka.exe`, `vesper.exe`, `victory.exe`, `foxhound.exe`, `darner.exe` and `oceandrive.exe`. Detection doesn't guarantee every build works. On Nerr, check for an existing input loader before agreeing to replace it.
+Windows is the tested platform. The installer recognizes `larp.exe` (including CNF-Larp), `larpslop.exe`, `vodka.exe`, `vesper.exe`, `victory.exe`, `foxhound.exe`, `darner.exe`, `oceandrive.exe` and SHADDER (`engine-v4\shadder-v4-engine.exe`; pick the SHADDER folder or `engine-v4`). Detection doesn't guarantee every build works. On Nerr, check for an existing input loader before agreeing to replace it.
 
 ### Frontier
 
@@ -233,7 +290,7 @@ To remove the mod by hand, delete only `plugins\gta6-custom-radio.asi`.
 | :--- | :--- |
 | No `radio.log` | Check the [radio folder](#where-your-files-live) for the runner you actually launched. On standalone setups, `gta6-custom-radio.asi` goes in `plugins`, beside the radio folder. Check `vise.log` for loading errors. |
 | `abi_mismatch` in `vise.log` | Using Custom Radio 1.7.0 with VISE 0.4.0? Update the radio to 1.7.1 or newer. Otherwise check the VISE version your runner loaded. |
-| No settings row | Pause and look for **Custom Radio Settings** at the lower left. If another mod owns the screen, this alternate panel works best with a mouse. Try borderless mode. |
+| No settings row | On VISE 0.5.0, update Custom Radio to 1.7.3 or newer and let your save finish loading. If the row is still missing, pause and look for **Custom Radio Settings** at the lower left. If another mod owns the screen, this alternate panel works best with a mouse. Try borderless mode. |
 | No Custom station | Get out of the car and back in. Check `wheel:` lines in `radio.log` and look for an old `gta6-fm.asi`. |
 | No sound | Check the selected source, Custom volume and the game's Media volume. For a speaker, also check its own volume. |
 | No Local Music source | Put a supported song in the active profile's `music` folder. Wait a few seconds and refresh **Sources → Local Files**. |
@@ -243,7 +300,9 @@ To remove the mod by hand, delete only `plugins\gta6-custom-radio.asi`.
 | Spotify isn't detected | Play a song and check Windows media controls. If `0x80070422` appears in the log, a required service may be disabled. Check Windows' Now Playing Session Manager (`NPSMSvc`). |
 | Spotify is silent after quitting | Play a song and check Spotify's volume and mute switch in Windows Volume Mixer. |
 | Missing progress bar or legend | In **Appearance**, check **Show progress bar** and **Show radio controls**. Check `enable_overlay` in `vise.ini`. With `enable_overlay=true`, the mod can draw through VISE. If it uses a separate window instead, try borderless or windowed mode. Game-only recordings may miss that window. Check `radio HUD:` in the log. |
-| Wrong buttons or missing icons | Check your bindings and **Appearance → Controller icons**. Use the full installer to restore missing theme files. |
+| Wrong buttons or missing icons | Check your bindings, `controls_preset` in `radio.ini` and **Appearance → Controller icons**. Use the full installer to restore missing theme files. |
+| Can't rebind in the menu | A controls preset owns every binding. Set **Controls → Controls preset** to **Custom** and restart. |
+| New settings are missing from `radio.ini` | The mod adds them when it starts. If they're still missing, the installer ran on its own and fetched the public release instead of the build you extracted. Run it from the extracted folder, beside `plugins` and `SOURCE.txt`. |
 | Inputs happen twice | If Larp or Vodka already handles keyboard input, close the game, rename `plugins\vise-mnk.asi` to `vise-mnk.asi.off` and restart. Rename it back to undo. |
 
 ### Reporting a problem
@@ -255,11 +314,12 @@ To remove the mod by hand, delete only `plugins\gta6-custom-radio.asi`.
 ## Known limitations
 
 - The radio indexes target GTA VI **1.0.2.1**. Other game revisions may not work.
-- [Linux and Proton support](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/issues/33) is incomplete. Spotify, YouTube and switching apps can behave differently.
+- [Linux and Proton support](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/issues/33) is incomplete. Spotify needs [a small program running next to the game](package/plugins/gta6-custom-radio/linux-bridge/README.txt). YouTube and switching apps can behave differently.
 - Some players report [brief cuts](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/issues/30) or crackling. We're investigating.
 - You may hear a moment of the original song before Custom takes over. Nearby Back Country radios can lose DJ lines or swap audio with Custom when both play the same recording.
 - Linked music folders support playback but not in-game removal.
 - Some runners need the alternate settings panel instead of the native pause menu.
+- Controller wheel controls need D-pad Left held down. The game's single-press radio wheel option isn't supported for them yet.
 - The Spotify web player doesn't get game audio effects.
 
 <details>
@@ -279,7 +339,7 @@ cmake -S . -B build -A x64 -DVISE_ROOT=vise-sdk-src
 cmake --build build --config Release
 ```
 
-Output: `build\modules\Release\gta6-custom-radio.asi`. The build workflow checks the plugin against the stable VISE 0.4.0 SDK (ABI 1.1) and runs an offline pause-menu compatibility test. It doesn't test future VISE releases.
+Output: `build\modules\Release\gta6-custom-radio.asi`. The release build uses the newest VISE SDK (0.6.2, ABI 1.7) but still loads on hosts back to ABI 1.1 (VISE 0.4.0): it checks for the 1.1 table itself and uses newer host functions only when the host has them. CI runs offline pause menu tests against VISE 0.4.0 and 0.6.2. Those tests don't cover future VISE versions.
 
 See the [native settings adapter license](third_party/radio-native/LICENSE) (GPL-3.0-or-later), [MinHook license](third_party/minhook/LICENSE.txt) and [release data generators](tools/README.md). The original GTA6-FM is provided as-is for educational and personal use.
 
@@ -303,6 +363,6 @@ It runs on **VISE** by letilav0: https://github.com/letilav0/VISE
 | [letilav0](https://github.com/letilav0) | [VISE](https://github.com/letilav0/VISE): the script extender and SDK the mod runs on |
 | [kunaiss](https://github.com/kunaiss) | GTA6 Custom Radio: the PC/VISE port |
 | [gcardoso93](https://github.com/gcardoso93) | Song title and artist on the radio wheel, the fix for a crash after loading a save, and YouTube songs that aren't downloaded yet playing again (HTTP 403), with a faster start and scrubbing |
-| [Switchbladd](https://github.com/Switchbladd) | **Settings:** The native Custom Radio Settings menu, control remapping, custom station logos and the settings guide.<br>**Controls and HUD:** Direct PlayStation support, skipping and seeking on the radio wheel and speakers, the controls legend, updated Now Playing panel and progress bar, HUD positioning, button icons and Cyrillic fonts.<br>**Music library:** Managing local files and YouTube links in-game, adding music or removing the current song during playback, Radio Clock, remembering the selected playlist and preserving queue order.<br>**Audio:** Routing music (including Spotify) through the game, world radios and speakers (`world_genre`), WMA support, the `music_boost` limiter, the volume curve, saved volume levels and fixes for the Spotify mixer and web player.<br>**Compatibility:** VISE 0.4.0 support, optional VISE updates in the installer, upgrade safeguards and automated compatibility tests. |
+| [Switchbladd](https://github.com/Switchbladd) | **Settings:** The native Custom Radio Settings menu, control remapping, custom station logos and the settings guide.<br>**Controls and HUD:** Direct PlayStation support, skipping and seeking on the radio wheel and speakers, the controls legend, updated Now Playing panel and progress bar, HUD positioning, button icons and Cyrillic fonts.<br>**Music library:** Managing local files and YouTube links in-game, adding music or removing the current song during playback, Radio Clock, remembering the selected playlist and preserving queue order.<br>**Audio:** Routing music (including Spotify) through the game, world radios and speakers (`world_genre`), WMA support, the `music_boost` limiter, the volume curve, saved volume levels and fixes for the Spotify mixer and web player.<br>**Compatibility:** VISE 0.4.0 and 0.5.0 support, optional VISE updates in the installer, upgrade safeguards and automated compatibility tests. |
 | [JaredWogan](https://github.com/JaredWogan) | In-game audio on runners that decode sound on their own threads, such as vodka |
 | [Mbappinho](https://github.com/Mbappinho) | The fix for a crash when a media player hands back an empty session |

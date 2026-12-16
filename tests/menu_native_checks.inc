@@ -89,7 +89,7 @@ static int check_native_radio(){
     }
     const std::vector<std::string> wanted{"PLAYBACK","SOURCES","WORLD","APPEARANCE","CONTROLS","ADVANCED"};
     REQUIRE(titles==wanted);
-    REQUIRE(first_sections.front()=="VOLUME" && first_sections[4]==row("wheel_volume").section && first_sections[4]!="EDITOR");
+    REQUIRE(first_sections.front()=="VOLUME" && first_sections[4]=="PRESET" && row("controls_preset").tab=="CONTROLS");
     REQUIRE(row("volume").enabled && row("shuffle").enabled);
     REQUIRE(row("volume").kind==NativeRow::slider && row("world_genre").kind==NativeRow::choice);
     REQUIRE(row("files.open").kind==NativeRow::action && row("station_name").kind==NativeRow::action);
@@ -112,7 +112,7 @@ static int check_native_radio(){
         REQUIRE(help.find("Saves automatically.")==std::string::npos);
     }
     REQUIRE(!field("pad_scrub_hold") && ix("pad_scrub_hold")==n.items().size());
-    REQUIRE(expected==51 && hidden==36);
+    REQUIRE(expected==72 && hidden==33);
     REQUIRE(row("volume").label=="Custom Radio (%)" && row("game_radio_volume").label=="Built-in stations (%)");
     REQUIRE(row("volume").help.find("100%")!=std::string::npos);
     REQUIRE(row("key_pause").label=="Play / pause: Pause");
@@ -121,7 +121,7 @@ static int check_native_radio(){
     REQUIRE(row("now_playing").help.find("\nEvery song:")!=std::string::npos);
     REQUIRE(row("spotify_player").help.find("\nWeb player:")!=std::string::npos);
     REQUIRE(row("world_genre").help.find("\nOff:")!=std::string::npos);
-    std::cout<<"PASS menu copy: 51 settings; separate defaults, controls, options and tips.\n";
+    std::cout<<"PASS menu copy: 72 settings; separate defaults, controls, options and tips.\n";
     REQUIRE(row("volume").current==78 && row("volume").help.find("90%")!=std::string::npos);
     REQUIRE(change("volume",62) && change("volume",63) && !saves);
     REQUIRE(n.update(UINT64_MAX) && saves==1 && data["volume"]=="63");
@@ -182,8 +182,11 @@ static int check_native_radio(){
     n.tab(3);
     REQUIRE(change("station_name") && n.typing() && n.input("Draft"));
     REQUIRE(row("cancel").enabled && row("save").enabled);
-    REQUIRE(ix("picker")==n.items().size() && ix("append")==n.items().size());
     REQUIRE(row("save").label=="Save: Draft");
+    // A controller types the name with the character picker (24 = 'X').
+    REQUIRE(ix("picker")<n.items().size() && ix("append")<n.items().size() && ix("clear")<n.items().size());
+    REQUIRE(change("picker",24) && change("append") && row("save").label=="Save: DraftX");
+    REQUIRE(change("picker",n.items().at(ix("picker")).maximum) && change("append") && row("save").label=="Save: Draft");
     {
         NativeEditorInput input;
         auto sample=[&](uint64_t time,int key=0){
@@ -243,9 +246,9 @@ static int check_native_radio(){
         if(spec->kind=="int" || spec->kind=="float")
             REQUIRE(item.kind==NativeRow::slider && (item.flags & NativeRow::exact));
     }
-    REQUIRE(controls==std::vector<std::string>({"CONTROLLER - RADIO WHEEL","KEYBOARD SHORTCUTS"}));
-    REQUIRE(advanced==std::vector<std::string>({"AUDIO","PLAYBACK","YOUTUBE","SPOTIFY","CONTROLLER - ANYTIME"}));
-    REQUIRE(n.items().size()==53);
+    REQUIRE(controls==std::vector<std::string>({"PRESET","CONTROLLER - RADIO WHEEL","KEYBOARD SHORTCUTS"}));
+    REQUIRE(advanced==std::vector<std::string>({"AUDIO","PLAYBACK","YOUTUBE","SPOTIFY","APPLE MUSIC","TIDAL","CONTROLLER - ANYTIME"}));
+    REQUIRE(n.items().size()==74);
     REQUIRE(change("key_vol_down") && change("record") && n.input("[",false,true) && change("save"));
     REQUIRE(change("key_vol_up") && change("record") && n.input("]",false,true) && change("save"));
     REQUIRE(command(8,"key_vol_up") && data["key_vol_up"]=="=" && data["key_vol_down"]=="[");
@@ -293,6 +296,32 @@ static int check_native_radio(){
     REQUIRE(change("pad_wheel_next_track") && change("record") && n.input("RIGHT",false,true) && change("save"));
     REQUIRE(data["pad_wheel_next_track"]=="RIGHT");
     REQUIRE(change("wheel_volume",1) && row("pad_wheel_vol_up").enabled);
+    // Controls preset: a choice at the top of Controls. Its shortcuts replace the rows, which stay
+    // read-only until Custom is chosen again; the hold times still apply and stay editable.
+    REQUIRE(row("controls_preset").kind==NativeRow::choice && row("controls_preset").label=="Controls preset: Custom");
+    REQUIRE(change("controls_preset",2) && data["controls_preset"]=="xbox");
+    REQUIRE(row("controls_preset").label=="Controls preset: Xbox");
+    REQUIRE(row("controls_preset").help.find("Restart the game after choosing a preset")!=std::string::npos);
+    REQUIRE(!row("pad_wheel_next_track").enabled && !row("key_pause").enabled && !row("pad_wheel_pause").enabled);
+    REQUIRE(row("pad_wheel_next_track").help.find("Set Controls preset to Custom")!=std::string::npos);
+    REQUIRE(row("source_hold_seconds").enabled && row("pause_hold_seconds").enabled);
+    REQUIRE(!change("pad_wheel_next_track"));
+    REQUIRE(command(8,"controls_preset") && data["controls_preset"]=="custom" && row("pad_wheel_next_track").enabled);
+    REQUIRE(data["pad_wheel_next_track"]=="RIGHT");
+    REQUIRE(change("controls_preset",1) && row("controls_preset").label=="Controls preset: Automatic");
+    REQUIRE(command(8,"controls_preset") && data["controls_preset"]=="custom");
+    for(auto id:{"pad_wheel_hold_next_source","pad_wheel_hold_prev_source","pad_wheel_pause","pad_wheel_hold_repeat",
+                 "source_hold_seconds","pause_hold_seconds"})
+        REQUIRE(row(id).section=="CONTROLLER - RADIO WHEEL" && row(id).tab=="CONTROLS");
+    REQUIRE(row("pad_wheel_pause").label=="Play / pause (hold): Unassigned");
+    // Hold times move in half seconds on the slider; Select allows any tenth.
+    REQUIRE(row("pause_hold_seconds").minimum==0 && row("pause_hold_seconds").maximum==100 &&
+            row("pause_hold_seconds").step==5 && row("pause_hold_seconds").current==20);
+    REQUIRE(row("source_hold_seconds").current==40 && row("source_hold_seconds").label=="Source hold (seconds)");
+    REQUIRE(change("pause_hold_seconds",15) && n.update(UINT64_MAX) && data["pause_hold_seconds"]=="1.5");
+    REQUIRE(change("source_hold_seconds",0) && n.update(UINT64_MAX) && data["source_hold_seconds"]=="0");
+    REQUIRE(command(8,"pause_hold_seconds") && data["pause_hold_seconds"]=="2");
+    REQUIRE(command(8,"source_hold_seconds") && data["source_hold_seconds"]=="4");
     REQUIRE(change("key_pause") && n.recording().empty() && change("record") && n.recording()=="key");
     REQUIRE(ix("picker")==n.items().size() && ix("paste")==n.items().size() && ix("save")==n.items().size());
     REQUIRE(command(7,"listen") && n.recording().empty() && !data.count("key_pause"));
@@ -337,11 +366,19 @@ static int check_native_radio(){
     REQUIRE(change("youtube_cache_mb",16384) && !warned("youtube_cache_mb") && n.update(UINT64_MAX));
     REQUIRE(command(6,"youtube_cache_mb") && n.typing() && n.input("2359"));
     REQUIRE(change("save") && data["youtube_cache_mb"]=="2359");
+    // Preload rows follow their mode, and the size slider ends at the cache size.
+    REQUIRE(row("youtube_preload").label=="Preload: Off" && !row("youtube_preload_mb").enabled);
+    REQUIRE(row("youtube_preload_mb").help.find("Set Preload to Size first.")!=std::string::npos);
+    REQUIRE(change("youtube_preload",2) && data["youtube_preload"]=="size");
+    REQUIRE(row("youtube_preload_mb").enabled && !row("youtube_preload_songs").enabled);
+    REQUIRE(row("youtube_preload_mb").maximum==2359-50 && row("youtube_preload_mb").step==50);
+    REQUIRE(change("youtube_preload",1) && row("youtube_preload_songs").enabled && !row("youtube_preload_mb").enabled);
+    REQUIRE(change("youtube_preload",0) && data["youtube_preload"]=="off");
     REQUIRE(ix("custom_logo")==n.items().size() && !change("custom_logo"));
     REQUIRE(data["custom_logo"]=="private.png");
     // UIMeter and its number both read Value. No negative lower bounds
     // or signed values may reach the native percentage track.
-    for(auto id:{"music_boost","level_target","spotify_boost"}){
+    for(auto id:{"music_boost","level_target","spotify_boost","apple_music_boost"}){
         const auto m=row(id);
         REQUIRE(m.kind==NativeRow::slider && m.minimum==0 && m.maximum==100 && m.step==1);
         REQUIRE(m.flags & NativeRow::exact);
@@ -364,7 +401,8 @@ static int check_native_radio(){
     REQUIRE(change("level_target",100) && n.update(UINT64_MAX) && data["level_target"]=="-10");
     REQUIRE(command(6,"level_target") && n.input("-9.9") && change("save"));
     REQUIRE(n.typing() && change("cancel") && data["level_target"]=="-10");
-    for(auto id:{"music_boost","level_target","spotify_boost"}){
+    n.tab(1);REQUIRE(change("apple_music",1));n.tab(5);
+    for(auto id:{"music_boost","level_target","spotify_boost","apple_music_boost"}){
         const auto* spec=field(id);
         REQUIRE(!change(id,-1) && !change(id,101));
         for(int pc=0;pc<=100;++pc){
@@ -377,7 +415,14 @@ static int check_native_radio(){
     REQUIRE(change("spotify_player",2) && !row("spotify_boost").enabled && !row("spotify_launch").enabled);
     REQUIRE(row("spotify_boost").help.find("Automatic or Desktop app")!=std::string::npos);
     REQUIRE(change("spotify_player",0) && row("spotify_boost").enabled);
-    std::cout<<"PASS native audio meters: 303 positions, signed labels, exact entry, reset and Spotify routing.\n";
+    REQUIRE(row("apple_music_player").enabled && row("apple_music_boost").enabled);
+    REQUIRE(change("apple_music_player",2) && !row("apple_music_boost").enabled && !row("apple_music_launch").enabled);
+    REQUIRE(row("apple_music_boost").help.find("Automatic, Desktop app or App window")!=std::string::npos);
+    REQUIRE(change("apple_music_player",3) && row("apple_music_boost").enabled && row("apple_music_launch").enabled);
+    REQUIRE(change("apple_music_player",0));
+    n.tab(1);REQUIRE(change("apple_music",0));n.tab(5);
+    REQUIRE(!row("apple_music_player").enabled);
+    std::cout<<"PASS native audio meters: 303 positions, signed labels, exact entry, reset and Spotify / Apple Music routing.\n";
     n.tab(0);
     data["shuffle"]="external";REQUIRE(change("shuffle",0) && data["shuffle"]=="external");
     REQUIRE(row("shuffle").help.find("Concurrent edit")!=std::string::npos);
@@ -709,6 +754,18 @@ static int check_native_radio(){
             REQUIRE(!car.update(true,true,false,995,995,WheelHud::hidden) && car.fade.edge==940);
             REQUIRE(!car.update(true,true,false,1040,1040,WheelHud::hidden) && !car.visible);
             REQUIRE(!car.update(true,true,false,1060,1060,WheelHud::shown) && !car.visible);
+            // A low frame rate spaces the car queries 140-160 ms apart: while the game shows the
+            // wheel it stays open, with no fade edge, until the opener is released.
+            WheelSession slow;
+            REQUIRE(slow.update(true,true,true,2000,2000,WheelHud::shown));
+            REQUIRE(slow.update(true,true,true,2150,2150,WheelHud::shown) && slow.visible);
+            const auto edge=slow.fade.edge;
+            for(uint64_t t=2150;t<3000;t+=150){
+                REQUIRE(slow.update(true,true,true,t,t+140,WheelHud::shown) && slow.visible);
+                REQUIRE(slow.update(true,true,true,t+150,t+150,WheelHud::shown) && slow.fade.edge==edge);
+            }
+            REQUIRE(!slow.update(true,true,false,3000,3010,WheelHud::shown));
+            REQUIRE(!slow.update(true,true,true,3000,3200,WheelHud::unknown));
             WheelSession sp;
             REQUIRE(sp.update(true,false,false,1100,1110,WheelHud::hidden) && sp.fade.edge==1100);
             REQUIRE(sp.update(true,false,false,1100,1120,WheelHud::shown) && sp.speaker_hud);
