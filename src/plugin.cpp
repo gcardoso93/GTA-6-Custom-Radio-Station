@@ -128,6 +128,7 @@ struct Config {
     std::string station_name = "Custom";
     bool silence_clone = true;
     bool long_track = false;         // experiment: force a 2-hour track on Custom's hidden station
+    bool show_end_test = true;       // test build: jump Custom's long show to 45 s before its end, 3 times
     bool long_show = true;           // game_sound: Custom's hidden track is The Vault's 83-minute show, so it rarely changes
     bool probe = false;              // research: try to keep Custom's hidden song from ending (seek back, freeze)
     bool research = true;            // research build: record how the game plays Custom (research folder)
@@ -570,6 +571,7 @@ Config parse_config(const std::string& text)
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
         else if (k == "LONG_TRACK") c.long_track = atoi(v.c_str()) != 0;
         else if (k == "LONG_SHOW") c.long_show = atoi(v.c_str()) != 0;
+        else if (k == "SHOW_END_TEST") c.show_end_test = atoi(v.c_str()) != 0;
         else if (k == "PROBE") c.probe = atoi(v.c_str()) != 0;
         else if (k == "RESEARCH") c.research = atoi(v.c_str()) != 0;
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
@@ -2586,6 +2588,27 @@ void VISE_CALL on_tick(void*, double dt)
                 logf("probe: froze Custom for 8 s (its hidden song has %.2f s left)", left);
                 fm::research_mark("probe: freeze");
                 s_freeze = 8.0;
+            }
+        }
+    }
+    // Test (show_end_test): the long show ends only every 83 minutes. After 30 s of hearing Custom, move its
+    // show to 45 s before its end (the jump itself restarts the stream once), so the natural change at the
+    // show's end comes within a minute. Three times, each after 30 s more of the new show.
+    if (g_cfg.show_end_test && g_cfg.long_show && g_game_sound) {
+        static int s_jumps = 0;
+        static double s_heard = 0.0;
+        if (s_jumps < 3 && fm::game_audio_custom_heard(1500) && !g_game_paused) {
+            s_heard += dt;
+            const float left = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, fm::kCustomHash);
+            const float len = inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash);
+            if (s_heard >= 30.0 && len > 600.f && left > 120.f) {
+                const float to = len - 45.f;
+                const int32_t ok = inv.call<int32_t>(N::AUDIO::_SKIP_RADIO_CURRENT_TRACK_TO_TIME, fm::kCustomHash, to);
+                ++s_jumps;
+                s_heard = 0.0;
+                logf("show-end test: moved Custom's show to 45 s before its end (%s; it had %.1f s left of %.1f s) [%d/3]",
+                     ok ? "ok" : "refused", left, len, s_jumps);
+                fm::research_mark("probe: show-end jump");
             }
         }
     }
