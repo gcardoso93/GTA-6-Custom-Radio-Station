@@ -128,6 +128,7 @@ struct Config {
     std::string station_name = "Custom";
     bool silence_clone = true;
     bool long_track = false;         // experiment: force a 2-hour track on Custom's hidden station
+    bool long_show = true;           // game_sound: Custom's hidden track is WWFM's 2-hour show, so it rarely changes
     bool probe = false;              // research: try to keep Custom's hidden song from ending (seek back, freeze)
     bool research = true;            // research build: record how the game plays Custom (research folder)
     bool custom_text = true;
@@ -568,6 +569,7 @@ Config parse_config(const std::string& text)
         else if (k == "CUSTOM_TEXT") c.custom_text = atoi(v.c_str()) != 0;
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
         else if (k == "LONG_TRACK") c.long_track = atoi(v.c_str()) != 0;
+        else if (k == "LONG_SHOW") c.long_show = atoi(v.c_str()) != 0;
         else if (k == "PROBE") c.probe = atoi(v.c_str()) != 0;
         else if (k == "RESEARCH") c.research = atoi(v.c_str()) != 0;
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
@@ -934,6 +936,7 @@ WORD g_pad_now = 0;
 BYTE g_lt = 0, g_rt = 0;
 bool g_custom_live = false;            // in a vehicle, radio on, Custom tuned (last tick)
 bool g_game_sound = false;             // Custom goes through the game's own sound engine
+constexpr uint32_t kLongShowStation = 0xACBC6409u;   // WWFM: a single 2-hour show (long_show)
 double g_music_only_timer = 0.0;       // seconds until Custom is set to songs only again
 int g_game_sound_tries = 0;            // game-sound hookup retries left
 double g_game_sound_retry = 1.0;
@@ -1950,6 +1953,7 @@ void VISE_CALL on_tick(void*, double dt)
         if (g_game_sound) { g_game_sound_tries = 0; logf("game-sound: hooked on a later try"); }
         else if (g_game_sound_tries == 0) logf("game-sound: gave up; Custom uses the plugin's own player");
         fm::wheel_set_silence(g_cfg.silence_clone && !g_game_sound);
+        fm::wheel_set_carrier(g_game_sound && g_cfg.long_show ? kLongShowStation : 0);
         fm::wheel_set_world_genre(g_game_sound ? g_cfg.world_genre.c_str() : "none");
         fm::world_mix_set_policy(&logf, g_game_sound ? g_cfg.world_genre.c_str() : "none", g_cfg.world_share,
                                  g_cfg.wheel_mode);
@@ -2469,9 +2473,25 @@ void VISE_CALL on_tick(void*, double dt)
         static bool s_long_talk = false;   // experiment: songs-only turned off so a long show can play
         if ((g_music_only_timer -= dt) <= 0.0) {
             g_music_only_timer = 5.0;
-            inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, fm::kCustomHash, !s_long_talk);
+            // With the long show, Custom's only track is that show, which the game doesn't count as a
+            // song: songs-only could leave Custom with nothing to play, and there's no DJ or ad to keep out.
+            inv.call<void>(N::AUDIO::_SET_RADIO_STATION_MUSIC_ONLY, fm::kCustomHash, !s_long_talk && !g_cfg.long_show);
             static bool s_logged = false;
-            if (!s_logged) { s_logged = true; logf("game-sound: Custom set to songs only (no ads or talk segments)"); }
+            if (!s_logged) {
+                s_logged = true;
+                if (g_cfg.long_show) logf("game-sound: long show on: Custom's hidden track should be WWFM's show");
+                else logf("game-sound: Custom set to songs only (no ads or talk segments)");
+            }
+            // What the game plays under Custom (logged when it changes), to see the long show is taken.
+            static uint32_t s_track = 0;
+            static int s_track_logs = 60;
+            const uint32_t tr = inv.call<uint32_t>(N::AUDIO::GET_CURRENT_TRACK_SOUND_NAME, fm::kCustomHash);
+            if (tr && tr != s_track && s_track_logs-- > 0) {
+                s_track = tr;
+                logf("game-sound: Custom's hidden track is %08X (%.1f s, %.1f s left)", tr,
+                     inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_DURATION, fm::kCustomHash),
+                     inv.call<float>(N::AUDIO::_GET_CURRENT_TRACK_TIME_REMAINING, fm::kCustomHash));
+            }
         }
         // Experiment (long_track): the stutters come from the hidden station changing songs every few
         // minutes. Find one of the game's very long tracks (shows of 50 min to 2 h on WWFM, The Vault,
@@ -2768,6 +2788,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     g_game_sound_tries = (g_cfg.wheel_mode && g_cfg.game_sound && !g_game_sound) ? 30 : 0;   // retried once a second
     if (g_cfg.research) fm::research_start(&logf, dir);
     fm::wheel_set_silence(g_cfg.silence_clone && !g_game_sound);
+    fm::wheel_set_carrier(g_game_sound && g_cfg.long_show ? kLongShowStation : 0);
     fm::wheel_set_world_genre(g_game_sound ? g_cfg.world_genre.c_str() : "none");
     fm::world_mix_set_policy(&logf, g_game_sound ? g_cfg.world_genre.c_str() : "none", g_cfg.world_share,
                              g_cfg.wheel_mode);
