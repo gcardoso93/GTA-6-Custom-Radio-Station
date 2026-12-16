@@ -1316,7 +1316,7 @@ void research_mark(const char* why)
         n = g_cap.n;
     }
     // The sound queued for playback is kept around Custom's song changes (not around every hole).
-    if (strstr(why, "track changed")) research_xaudio_mark(now);   // one recording per song change
+    if (strstr(why, "track changed") || strstr(why, "probe:")) research_xaudio_mark(now);   // one recording per song change or probe
     if (n) rlog("mark: %s (trace %d%s)", why, n, fresh ? ", new" : "");
     else rlog("mark: %s (no more traces are saved this session)", why);
 }
