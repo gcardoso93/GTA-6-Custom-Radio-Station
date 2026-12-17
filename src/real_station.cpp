@@ -1,0 +1,355 @@
+// real_station.cpp  --  PROTOTYPE. Custom as a real station: no hidden song file underneath.
+//
+// Found in game_scarlett_master.exe (1.0.2.1), see real-station-research.md:
+//   * A radio track player (vtable 0x61DA120, 0x3B0 bytes) creates its sound in 0x245BA80 through
+//     0x149E6E0(radio entity, sound hash, &handle at player+0x340, params): a type-8 streaming sound that
+//     plays a song file. The track ends by the station clock (player+0x70), not by the sound.
+//   * A TV makes an external stream sound (type 0x21) instead: ref from 0x51FCD00(hash 0xEEA3A4FD),
+//     0xF29110(owner, ref, &handle, params), then 0x1AD06B0(sound, ring buffer, 2, 48000). The game
+//     plays whatever PCM is in that ring buffer (16-bit stereo, 48 kHz).
+// This hooks 0x149E6E0 when it is called for Custom's track player and makes Custom's sound an external
+// stream sound with a ring buffer the plugin fills with your music. Every other call goes through
+// unchanged; if any step fails, Custom's call goes through unchanged too (today's method).
+
+#include "real_station.hpp"
+#include "game_audio.hpp"
+#include "wheel_inject.hpp"
+#include "wheel_probe.hpp"
+
+#include <windows.h>
+#include <MinHook.h>
+#include <intrin.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace fm {
+namespace {
+
+// ---- game 1.0.2.1 -----------------------------------------------------------------------
+constexpr uintptr_t kCreateRva = 0x149E6E0;       // hooked
+constexpr uintptr_t kCreateRetRva = 0x245BD6D;    // its return address inside 0x245BA80
+constexpr uintptr_t kPlayerVtRva = 0x61DA120;
+constexpr uintptr_t kCreateByRefRva = 0xF29110;
+constexpr uintptr_t kRefLookupRva = 0x51FCD00;
+constexpr uintptr_t kRefCheckRva = 0x5213EE0;
+constexpr uintptr_t kRefTableRva = 0x9CE1DA8;     // qword, and the dword at +0xC
+constexpr uintptr_t kResolveRva = 0x4DA31B0;
+constexpr uintptr_t kFindChildRva = 0x5181870;
+constexpr uintptr_t kAttachRva = 0x1AD06B0;
+constexpr uintptr_t kRbWriteRva = 0x4E64F00;
+constexpr uintptr_t kAllocAlignedRva = 0x4D9C140;
+constexpr uintptr_t kAllocRva = 0x4F97130;
+constexpr uintptr_t kRbCtorRva = 0x4EE9870;
+constexpr uintptr_t kRbInitRva = 0x4EE9AE0;
+constexpr uintptr_t kStopRva = 0x4A7A60;
+constexpr uint32_t kStreamSoundHash = 0xEEA3A4FDu; // the TV's external stream sound
+constexpr uint32_t kRbBytes = 96000;               // 0.5 s of 48 kHz stereo 16-bit
+constexpr size_t kParamsBytes = 0x3D0;
+constexpr size_t kStartOffsetAt = 0x2F0;           // params+0x30 (sub-struct) +0x2C0: start offset, ms
+constexpr size_t kVolumeAt = 0x14C;                // float dB; the radio starts at -100 and fades in, the TV sets its volume
+
+struct Check { uintptr_t rva; uint8_t b[12]; const char* name; };
+const Check kChecks[] = {
+    {kCreateRva, {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x4C,0x8D,0x74}, "radio sound create"},
+    {kCreateRetRva - 5, {0xE8,0x73,0x29,0x04,0xFF,0x48,0x89,0xD9,0xE8,0x3B,0x74,0x94}, "radio create call site"},
+    {kCreateByRefRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0x4D,0x85,0xC0,0x74,0x26,0x4C}, "sound create by ref"},
+    {kRefLookupRva, {0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x83}, "sound ref lookup"},
+    {kRefCheckRva, {0x56,0x57,0x53,0x48,0x83,0xEC,0x30,0x48,0x89,0xCF,0x8B,0x49}, "sound ref check"},
+    {kResolveRva, {0x44,0x0F,0xB6,0x41,0x06,0x44,0x89,0xC2,0x83,0xE2,0x0F,0x48}, "handle lookup"},
+    {kFindChildRva, {0x41,0x57,0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x20,0x44}, "child sound lookup"},
+    {kAttachRva, {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x49,0x89,0xCE}, "ring buffer attach"},
+    {kRbWriteRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x58,0x45,0x85,0xC0,0x0F}, "ring buffer write"},
+    {kAllocAlignedRva, {0x48,0x89,0xC8,0x48,0x89,0xD1,0x48,0x89,0xC2,0xE9,0x12,0x00}, "allocator (aligned)"},
+    {kAllocRva, {0xBA,0x10,0x00,0x00,0x00,0xE9,0x36,0x50,0xE0,0xFF,0xCC,0xCC}, "allocator"},
+    {kRbCtorRva, {0x48,0x89,0xC8,0x48,0xC7,0x01,0x00,0x00,0x00,0x00,0xB9,0x7F}, "ring buffer constructor"},
+    {kRbInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0x8B,0x7C,0x24,0x60,0x4C,0x89}, "ring buffer init"},
+    {kStopRva, {0x56,0x48,0x83,0xEC,0x20,0x0F,0xB7,0xB1,0xD4,0x00,0x00,0x00}, "sound stop"},
+};
+
+using CreateFn = void*(__fastcall*)(void* entity, uint32_t hash, void* handle_at, void* params);
+using CreateByRefFn = bool(__fastcall*)(void* owner, uint64_t ref, void* handle_at, void* params);
+using RefLookupFn = void*(__fastcall*)(uint64_t table, uint32_t n, uint64_t* out, uint32_t hash);
+using RefCheckFn = void*(__fastcall*)(const uint64_t* ref, uint64_t* out);   // writes 8 bytes
+using ResolveFn = void*(__fastcall*)(const void* handle);
+using FindChildFn = void*(__fastcall*)(void* sound, uint32_t type, bool deep);
+using AttachFn = bool(__fastcall*)(void* sound, void* rb, uint32_t channels, uint32_t rate);
+using RbWriteFn = uint32_t(__fastcall*)(void* rb, const void* data, uint32_t bytes, uint32_t a, uint8_t b);
+using AllocAlignedFn = void*(__fastcall*)(uint64_t align, uint64_t size);
+using AllocFn = void*(__fastcall*)(uint64_t size);
+using RbCtorFn = void*(__fastcall*)(void* rb);
+using RbInitFn = void(__fastcall*)(void* rb, void* buf, uint32_t size, uint8_t owns, uint32_t e);
+using StopFn = void(__fastcall*)(void* sound);
+
+LogFn g_log = nullptr;
+uint8_t* g_base = nullptr;
+CreateFn o_create = nullptr;
+std::atomic<bool> g_enabled{false};
+bool g_long_show = false;
+bool g_full_volume = false;   // real_station_volume=1: start the sound at 0 dB instead of the radio's -100 dB
+
+template <class F> F fn(uintptr_t rva) { return reinterpret_cast<F>(g_base + rva); }
+
+bool rd(const void* a, void* out, size_t n)
+{
+    __try { memcpy(out, a, n); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+uint64_t rq(const void* a) { uint64_t v = 0; rd(a, &v, 8); return v; }
+
+int sound_type(const void* s)
+{
+    uint64_t meta = 0;
+    uint8_t t = 0;
+    if (!s || !rd(static_cast<const uint8_t*>(s) + 0x18, &meta, 8) || meta < 0x10000 ||
+        !rd(reinterpret_cast<const void*>(meta), &t, 1))
+        return -1;
+    return t;
+}
+
+// ---- Custom's track players and their ring buffers --------------------------------------
+
+struct Feed {
+    uint8_t* player = nullptr;     // the track player (one per radio playing Custom)
+    void* rb = nullptr;            // the game's ring buffer object; we keep one reference forever
+    uint64_t cursor = 0;           // position in the music ring
+    bool cursor_set = false;
+    uint64_t sound_handle = 0;     // copy of the current handle (to tell if it's still alive)
+    DWORD last_accept = 0;         // last time the game took music from it
+    // for the log
+    uint64_t frames_total = 0, frames_window = 0;
+    uint32_t dry = 0, full = 0, sounds = 0;
+};
+std::mutex g_mx;
+std::vector<Feed> g_feeds;
+
+void* new_ring_buffer()
+{
+    void* buf = fn<AllocAlignedFn>(kAllocAlignedRva)(0x10, kRbBytes);
+    if (!buf) return nullptr;
+    memset(buf, 0, kRbBytes);
+    void* rb = fn<AllocFn>(kAllocRva)(0x60);
+    if (!rb) return nullptr;
+    fn<RbCtorFn>(kRbCtorRva)(rb);
+    *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(rb) + 0x58) = 1;   // our own reference, never given back
+    fn<RbInitFn>(kRbInitRva)(rb, buf, kRbBytes, 1, 1);
+    return rb;
+}
+
+std::atomic<int> g_diag{0};
+
+// Custom's player? Its station slot (+0x78) points at the station; Custom's is the wheel's clone.
+bool is_custom(uint8_t* player, const char** how)
+{
+    const uint64_t slot = rq(player + 0x78);
+    const uint64_t station = slot ? rq(reinterpret_cast<void*>(slot)) : 0;
+    const uintptr_t clone = wheel_clone();
+    if (clone && station == clone) { *how = "station"; return true; }
+    double len = 0;
+    rd(player + 0x350, &len, 8);
+    if (g_long_show && std::fabs(len - 5014.08) < 0.5) { *how = "show length"; return true; }
+    return false;
+}
+
+void log_player(const char* what, uint8_t* player, uint32_t hash)
+{
+    const uint64_t slot = rq(player + 0x78);
+    const uint64_t station = slot ? rq(reinterpret_cast<void*>(slot)) : 0;
+    uint16_t idx = 0;
+    if (slot) rd(reinterpret_cast<uint8_t*>(slot) + 8, &idx, 2);
+    double len = 0, start = 0, end = 0;
+    rd(player + 0x350, &len, 8);
+    rd(player + 0x80, &start, 8);
+    rd(player + 0x70, &end, 8);
+    g_log("real station: %s player %p hash %08X, slot %llX station %llX (index %u, Custom %llX), length %.2f, "
+          "start %.3f end %.3f",
+          what, player, hash, (unsigned long long)slot, (unsigned long long)station, idx,
+          (unsigned long long)wheel_clone(), len, start, end);
+}
+
+// Make Custom's sound an external stream sound. False: nothing was changed (the caller goes the normal way).
+bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
+{
+    const uint64_t table = rq(g_base + kRefTableRva);
+    uint32_t n = 0;
+    rd(g_base + kRefTableRva + 0xC, &n, 4);
+    uint64_t ref = 0;
+    fn<RefLookupFn>(kRefLookupRva)(table, n, &ref, kStreamSoundHash);
+    uint64_t ok = 0;
+    fn<RefCheckFn>(kRefCheckRva)(&ref, &ok);
+    if (!ref || uint32_t(ok) - 1u > 0xFFFFFFFCu) {   // as the TV: valid when 1..0xFFFFFFFD
+        g_log("real station: the stream sound %08X is not known to the game (ref %llX, check %llX)", kStreamSoundHash,
+              (unsigned long long)ref, (unsigned long long)ok);
+        return false;
+    }
+    // The radio's own settings for the sound (position, mix, fade-in), without a start offset.
+    alignas(16) uint8_t p[kParamsBytes];
+    memcpy(p, params, kParamsBytes);
+    int32_t offset_ms = 0;
+    memcpy(&offset_ms, p + kStartOffsetAt, 4);
+    memset(p + kStartOffsetAt, 0, 4);
+    float start_db = 0;
+    memcpy(&start_db, p + kVolumeAt, 4);
+    if (g_full_volume) { const float zero = 0.0f; memcpy(p + kVolumeAt, &zero, 4); }
+    const bool made = fn<CreateByRefFn>(kCreateByRefRva)(entity, ref, handle_at, p);
+    void* s = fn<ResolveFn>(kResolveRva)(handle_at);
+    if (!made || !s) {
+        g_log("real station: the game did not create the stream sound (made %d, sound %p)", made ? 1 : 0, s);
+        return false;
+    }
+    const int top_type = sound_type(s);
+    void* s21 = top_type == 0x21 ? s : fn<FindChildFn>(kFindChildRva)(s, 0x21, true);
+    if (!s21) {
+        g_log("real station: the new sound (type %d) has no stream part; stopping it", top_type);
+        fn<StopFn>(kStopRva)(s);
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_mx);
+    Feed* f = nullptr;
+    for (Feed& x : g_feeds) if (x.player == player) f = &x;
+    if (!f) {
+        void* rb = new_ring_buffer();
+        if (!rb) {
+            g_log("real station: no memory for a ring buffer; stopping the sound");
+            fn<StopFn>(kStopRva)(s);
+            return false;
+        }
+        g_feeds.push_back(Feed{});
+        f = &g_feeds.back();
+        f->player = player;
+        f->rb = rb;
+    }
+    const bool attached = fn<AttachFn>(kAttachRva)(s21, f->rb, 2, 48000);
+    if (!attached) {
+        g_log("real station: could not attach the ring buffer; stopping the sound");
+        fn<StopFn>(kStopRva)(s);
+        return false;
+    }
+    memcpy(&f->sound_handle, handle_at, 8);
+    f->last_accept = GetTickCount();
+    ++f->sounds;
+    int32_t refs = 0;
+    rd(static_cast<uint8_t*>(f->rb) + 0x58, &refs, 4);
+    g_log("real station: Custom's sound #%u is a stream: sound %p (type %d), stream part %p, ring buffer %p "
+          "(refs %d), start offset dropped %d ms, start volume %.1f dB%s",
+          f->sounds, s, top_type, s21, f->rb, refs, offset_ms, start_db, g_full_volume ? " (set to 0 dB)" : "");
+    return true;
+}
+
+void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* params)
+{
+    if (!g_enabled.load() || uintptr_t(_ReturnAddress()) != uintptr_t(g_base + kCreateRetRva))
+        return o_create(entity, hash, handle_at, params);
+    uint8_t* player = static_cast<uint8_t*>(handle_at) - 0x340;
+    const bool second = rq(player) != uint64_t(uintptr_t(g_base + kPlayerVtRva));
+    if (second) player = static_cast<uint8_t*>(handle_at) - 0x348;
+    if (rq(player) != uint64_t(uintptr_t(g_base + kPlayerVtRva))) return o_create(entity, hash, handle_at, params);
+    const char* how = nullptr;
+    const bool custom = is_custom(player, &how);
+    if (!custom) {
+        if (g_diag.fetch_add(1) < 30) log_player("not Custom:", player, hash);
+        return o_create(entity, hash, handle_at, params);
+    }
+    log_player(second ? "Custom (second sound):" : "Custom:", player, hash);
+    if (second) {
+        g_log("real station: Custom's second sound is left to the game (found by %s)", how);
+        return o_create(entity, hash, handle_at, params);
+    }
+    g_log("real station: found Custom's player by %s", how);
+    if (make_stream(entity, player, handle_at, params)) return nullptr;
+    g_log("real station: falling back to the hidden song for this one");
+    return o_create(entity, hash, handle_at, params);
+}
+
+// ---- the writer: your music into each ring buffer ---------------------------------------
+
+void writer()
+{
+    std::vector<int16_t> pcm(2400 * 2);
+    DWORD last_log = GetTickCount();
+    for (;;) {
+        Sleep(5);
+        const DWORD now = GetTickCount();
+        std::lock_guard<std::mutex> lk(g_mx);
+        uint64_t slowest = ~0ull;
+        bool any = false;
+        for (Feed& f : g_feeds) {
+            const bool alive = fn<ResolveFn>(kResolveRva)(&f.sound_handle) != nullptr;
+            if (!alive) continue;
+            if (!f.cursor_set) { f.cursor = game_feed_reader_start(48000 * 35 / 100); f.cursor_set = true; }
+            const size_t got = game_feed_peek(&f.cursor, pcm.data(), 2400);
+            if (!got) { ++f.dry; any = true; if (f.cursor < slowest) slowest = f.cursor; continue; }
+            const uint32_t took = fn<RbWriteFn>(kRbWriteRva)(f.rb, pcm.data(), uint32_t(got * 4), 0, 1);
+            const uint64_t frames = took / 4;
+            f.cursor += frames;
+            f.frames_total += frames;
+            f.frames_window += frames;
+            if (frames) f.last_accept = now;
+            if (frames < got) ++f.full;
+            any = true;
+            if (f.cursor < slowest) slowest = f.cursor;
+        }
+        game_feed_set_reader(any ? slowest : 0, any);
+        if (now - last_log >= 5000) {
+            const double secs = (now - last_log) / 1000.0;
+            last_log = now;
+            for (Feed& f : g_feeds) {
+                const bool alive = fn<ResolveFn>(kResolveRva)(&f.sound_handle) != nullptr;
+                if (!alive && !f.frames_window) continue;
+                int32_t state = 0, refs = 0;
+                rd(f.player + 0x94, &state, 4);
+                rd(static_cast<uint8_t*>(f.rb) + 0x58, &refs, 4);
+                g_log("real station: player %p %s, state %d, refs %d, %.0f frames/s to the game, ahead %lld, "
+                      "dry %u, full %u, sounds %u",
+                      f.player, alive ? "playing" : "no sound", state, refs, f.frames_window / secs,
+                      game_feed_reader_ahead(f.cursor), f.dry, f.full, f.sounds);
+                f.frames_window = 0;
+                f.dry = f.full = 0;
+            }
+        }
+    }
+}
+
+} // namespace
+
+bool real_station_install(LogFn L, bool long_show, bool full_volume)
+{
+    static bool done = false;
+    if (done) return g_enabled.load();
+    done = true;
+    g_log = L;
+    g_long_show = long_show;
+    g_full_volume = full_volume;
+    g_base = find_game_base();
+    if (!g_base) { L("real station: game not found"); return false; }
+    for (const Check& c : kChecks) {
+        uint8_t cur[12];
+        if (!rd(g_base + c.rva, cur, 12) || memcmp(cur, c.b, 12) != 0) {
+            L("real station: %s at game+%X is not what was expected (another game version?); off", c.name,
+              (unsigned)c.rva);
+            return false;
+        }
+    }
+    if (rq(g_base + kPlayerVtRva) != uint64_t(uintptr_t(g_base + 0x807B80))) {
+        L("real station: track player class not where expected; off");
+        return false;
+    }
+    const MH_STATUS st = MH_Initialize();
+    if (st != MH_OK && st != MH_ERROR_ALREADY_INITIALIZED) { L("real station: hook library failed; off"); return false; }
+    void* target = g_base + kCreateRva;
+    if (MH_CreateHook(target, (void*)&d_create, (void**)&o_create) != MH_OK || MH_EnableHook(target) != MH_OK) {
+        L("real station: could not hook the radio sound create; off");
+        return false;
+    }
+    std::thread(writer).detach();
+    g_enabled = true;
+    L("real station: PROTOTYPE on: Custom's sound will be a stream the plugin feeds (no hidden song)");
+    return true;
+}
+
+} // namespace fm

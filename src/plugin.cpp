@@ -34,6 +34,7 @@
 #include <shobjidl.h>
 #include "radio_volume_hook.hpp"
 #include "station_probe.hpp"
+#include "real_station.hpp"
 #include "radio_objects.hpp"
 #include "game_audio.hpp"
 #include "ds_pad.hpp"
@@ -128,6 +129,8 @@ struct Config {
     std::string station_name = "Custom";
     bool silence_clone = true;
     bool long_show = true;           // game_sound: Custom's hidden track is The Vault's 83-minute show, so it rarely changes
+    bool real_station = true;        // PROTOTYPE: Custom is a stream the plugin feeds, no hidden song (real_station=0: off)
+    bool real_station_volume = false; // PROTOTYPE: start Custom's stream at 0 dB instead of the radio's -100 dB fade-in
     bool custom_text = true;
     int  station_icon = -1;
     std::string custom_logo = "logo.png";   // picture in the data folder; shown as Custom's logo if it exists
@@ -719,6 +722,8 @@ Config parse_config(const std::string& text)
         else if (k == "CUSTOM_TEXT") c.custom_text = atoi(v.c_str()) != 0;
         else if (k == "SILENCE_CLONE") c.silence_clone = atoi(v.c_str()) != 0;
         else if (k == "LONG_SHOW") c.long_show = atoi(v.c_str()) != 0;
+        else if (k == "REAL_STATION") c.real_station = atoi(v.c_str()) != 0;
+        else if (k == "REAL_STATION_VOLUME") c.real_station_volume = atoi(v.c_str()) != 0;
         else if (k == "STATION_ICON") c.station_icon = atoi(v.c_str());
         else if (k == "CUSTOM_LOGO") c.custom_logo = v;
         else if (k == "MUTE_GAME_RADIO") c.mute_game_radio = atoi(v.c_str()) != 0;
@@ -2356,6 +2361,7 @@ void VISE_CALL on_tick(void*, double dt)
         fm::wheel_set_silence(g_cfg.silence_clone && !g_game_sound);
         fm::wheel_set_carrier(g_game_sound && g_cfg.long_show ? kLongShowStation : 0);
         if (g_game_sound && g_cfg.long_show) fm::game_audio_set_long_show(kLongShowStation);
+        if (g_game_sound && g_cfg.real_station) fm::real_station_install(&logf, g_cfg.long_show, g_cfg.real_station_volume);
         fm::wheel_set_world_genre(g_game_sound ? g_cfg.world_genre.c_str() : "none");
         fm::world_mix_set_shares(g_cfg.car_share, g_cfg.place_share);
         fm::world_mix_set_policy(&logf, g_game_sound ? g_cfg.world_genre.c_str() : "none", g_cfg.world_share,
@@ -3359,7 +3365,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (g_cfg.media_slider >= 0 && g_cfg.media_slider < 6)
         fm::radio_volume_hook_install(&logf, fm::kSliderVars[g_cfg.media_slider]);
     if (g_cfg.wheel_mode && (g_cfg.play_from_radios || g_game_sound)) fm::radio_objects_install(&logf);
-    fm::station_probe_install(&logf, g_dir);   // research build only: read-only probe
+    if (g_game_sound && g_cfg.real_station) fm::real_station_install(&logf, g_cfg.long_show, g_cfg.real_station_volume);
     logf("custom-radio: remembered: last choice %s", g_last_custom ? "Custom" : "another station");
     g_engine_started = true;
 
