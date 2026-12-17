@@ -124,9 +124,15 @@ struct Feed {
     // for the log
     uint64_t frames_total = 0, frames_window = 0;
     uint32_t dry = 0, full = 0, sounds = 0;
+    uint64_t read_window = 0;
+    int32_t last_fill = 0;
+    void* s21 = nullptr;           // the stream part of the current sound (for the dumps)
+    DWORD created_ms = 0;
+    bool dumped1 = false, dumped5 = false, dumped30 = false;
 };
 std::mutex g_mx;
 std::vector<Feed> g_feeds;
+void dump_sound(const char* when, Feed& f);
 
 void* new_ring_buffer()
 {
@@ -196,6 +202,8 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     float start_db = 0;
     memcpy(&start_db, p + kVolumeAt, 4);
     if (g_full_volume) { const float zero = 0.0f; memcpy(p + kVolumeAt, &zero, 4); }
+    const uint8_t flags397 = p[0x397];
+    p[0x397] |= 8;   // as the TV sets for its stream sound
     const bool made = fn<CreateByRefFn>(kCreateByRefRva)(entity, ref, handle_at, p);
     void* s = fn<ResolveFn>(kResolveRva)(handle_at);
     if (!made || !s) {
@@ -233,6 +241,12 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     memcpy(&f->sound_handle, handle_at, 8);
     f->last_accept = GetTickCount();
     ++f->sounds;
+    f->s21 = s21;
+    f->created_ms = GetTickCount();
+    f->dumped1 = f->dumped5 = f->dumped30 = false;
+    f->last_fill = 0;
+    g_log("real station: settings flags +397 were %02X (now %02X)", flags397, flags397 | 8);
+    dump_sound("new", *f);
     int32_t refs = 0;
     rd(static_cast<uint8_t*>(f->rb) + 0x58, &refs, 4);
     g_log("real station: Custom's sound #%u is a stream: sound %p (type %d), stream part %p, ring buffer %p "
@@ -268,9 +282,37 @@ void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* pa
 
 // ---- the writer: your music into each ring buffer ---------------------------------------
 
+// The game's ring buffer: one section here (init with 1), described at [rb+0x38] as
+// { read pos, write pos, fill (bytes), base }. Writes raise the fill, the game's reads lower it; the
+// write itself never refuses (it wraps), so the fill is what tells how much the game has left.
+struct Section { uint32_t read, write; int32_t fill; uint32_t base; };
+bool section(void* rb, Section* out)
+{
+    const uint64_t arr = rq(static_cast<uint8_t*>(rb) + 0x38);
+    return arr && rd(reinterpret_cast<void*>(arr), out, sizeof *out);
+}
+
+void dump_sound(const char* when, Feed& f)
+{
+    uint8_t b[0x120];
+    if (!f.s21 || !rd(f.s21, b, sizeof b)) { g_log("real station: sound %p unreadable (%s)", f.s21, when); return; }
+    for (size_t o = 0; o < sizeof b; o += 32) {
+        char line[200];
+        int k = std::snprintf(line, sizeof line, "real station: sound %s +%03zX:", when, o);
+        for (size_t i = o; i < o + 32; i += 4) {
+            uint32_t d;
+            memcpy(&d, b + i, 4);
+            k += std::snprintf(line + k, sizeof line - k, " %08X", d);
+        }
+        g_log("%s", line);
+    }
+}
+
+constexpr int32_t kTargetFill = 14400 * 4;   // keep 0.3 s in the game's buffer
+
 void writer()
 {
-    std::vector<int16_t> pcm(2400 * 2);
+    std::vector<int16_t> pcm(4800 * 2);
     DWORD last_log = GetTickCount();
     for (;;) {
         Sleep(5);
@@ -281,21 +323,37 @@ void writer()
         for (Feed& f : g_feeds) {
             const bool alive = fn<ResolveFn>(kResolveRva)(&f.sound_handle) != nullptr;
             if (!alive) continue;
-            if (!f.cursor_set) { f.cursor = game_feed_reader_start(48000 * 35 / 100); f.cursor_set = true; }
-            const size_t got = game_feed_peek(&f.cursor, pcm.data(), 2400);
-            if (!got) { ++f.dry; any = true; if (f.cursor < slowest) slowest = f.cursor; continue; }
-            const uint32_t took = fn<RbWriteFn>(kRbWriteRva)(f.rb, pcm.data(), uint32_t(got * 4), 0, 1);
-            const uint64_t frames = took / 4;
-            f.cursor += frames;
-            f.frames_total += frames;
-            f.frames_window += frames;
-            if (frames) f.last_accept = now;
-            if (frames < got) ++f.full;
             any = true;
+            if (!f.cursor_set) { f.cursor = game_feed_reader_start(48000 * 35 / 100); f.cursor_set = true; }
+            if (f.cursor < slowest) slowest = f.cursor;
+            Section sec{};
+            if (!section(f.rb, &sec)) continue;
+            if (sec.fill < f.last_fill) f.read_window += uint64_t(f.last_fill - sec.fill);   // the game read this much
+            const int32_t want = kTargetFill - sec.fill;
+            if (want < 4) { f.last_fill = sec.fill; ++f.full; continue; }
+            size_t frames = size_t(want / 4);
+            if (frames > 4800) frames = 4800;
+            const size_t got = game_feed_peek(&f.cursor, pcm.data(), frames);
+            if (!got) { ++f.dry; f.last_fill = sec.fill; continue; }
+            fn<RbWriteFn>(kRbWriteRva)(f.rb, pcm.data(), uint32_t(got * 4), 0, 1);
+            f.cursor += got;
+            f.frames_total += got;
+            f.frames_window += got;
+            Section after{};
+            f.last_fill = section(f.rb, &after) ? after.fill : sec.fill + int32_t(got * 4);
             if (f.cursor < slowest) slowest = f.cursor;
         }
         game_feed_set_reader(any ? slowest : 0, any);
-        if (now - last_log >= 5000) {
+        for (Feed& f : g_feeds) {
+            const DWORD age = now - f.created_ms;
+            if (!f.dumped1 && age >= 1000) { f.dumped1 = true; dump_sound("1s", f); }
+            if (!f.dumped5 && age >= 5000) { f.dumped5 = true; dump_sound("5s", f); }
+            if (!f.dumped30 && age >= 30000) { f.dumped30 = true; dump_sound("30s", f); }
+        }
+        // Every second for the first 10 s of a sound, then every 5 s.
+        bool young = false;
+        for (Feed& f : g_feeds) if (now - f.created_ms < 10000) young = true;
+        if (now - last_log >= (young ? 1000u : 5000u)) {
             const double secs = (now - last_log) / 1000.0;
             last_log = now;
             for (Feed& f : g_feeds) {
@@ -304,11 +362,14 @@ void writer()
                 int32_t state = 0, refs = 0;
                 rd(f.player + 0x94, &state, 4);
                 rd(static_cast<uint8_t*>(f.rb) + 0x58, &refs, 4);
-                g_log("real station: player %p %s, state %d, refs %d, %.0f frames/s to the game, ahead %lld, "
-                      "dry %u, full %u, sounds %u",
+                Section sec{};
+                section(f.rb, &sec);
+                g_log("real station: player %p %s, state %d, refs %d; to the game %.0f frames/s, the game read "
+                      "%.0f frames/s; buffer read %u write %u fill %d; music ahead %lld, dry %u, full %u, sounds %u",
                       f.player, alive ? "playing" : "no sound", state, refs, f.frames_window / secs,
-                      game_feed_reader_ahead(f.cursor), f.dry, f.full, f.sounds);
-                f.frames_window = 0;
+                      f.read_window / 4.0 / secs, sec.read, sec.write, sec.fill, game_feed_reader_ahead(f.cursor),
+                      f.dry, f.full, f.sounds);
+                f.frames_window = f.read_window = 0;
                 f.dry = f.full = 0;
             }
         }

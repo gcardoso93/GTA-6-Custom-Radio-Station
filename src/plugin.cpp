@@ -130,7 +130,7 @@ struct Config {
     bool silence_clone = true;
     bool long_show = true;           // game_sound: Custom's hidden track is The Vault's 83-minute show, so it rarely changes
     bool real_station = true;        // PROTOTYPE: Custom is a stream the plugin feeds, no hidden song (real_station=0: off)
-    bool real_station_volume = false; // PROTOTYPE: start Custom's stream at 0 dB instead of the radio's -100 dB fade-in
+    bool real_station_volume = true;  // PROTOTYPE: start Custom's stream at 0 dB like a TV (real_station_volume=0: the radio's -100 dB fade-in)
     bool custom_text = true;
     int  station_icon = -1;
     std::string custom_logo = "logo.png";   // picture in the data folder; shown as Custom's logo if it exists
