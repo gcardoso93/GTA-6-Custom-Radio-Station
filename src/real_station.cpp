@@ -53,7 +53,8 @@ constexpr uintptr_t kAllocAlignedRva = 0x4D9C140;
 constexpr uintptr_t kAllocRva = 0x4F97130;
 constexpr uintptr_t kRbCtorRva = 0x4EE9870;
 constexpr uintptr_t kRbInitRva = 0x4EE9AE0;
-constexpr uintptr_t kStopRva = 0x4A7A60;
+constexpr uintptr_t kPlayRva = 0x4A7A60;          // play: request bit 1 (was wrongly called "stop" before)
+constexpr uintptr_t kStopRva = 0x318010;          // stop (sound, release ms): request bit 2
 constexpr uintptr_t kParamsInitRva = 0x52B3070;
 constexpr uintptr_t kFlagByteRva = 0x6D82750;      // the byte the TV and the radio put at params+0x391
 constexpr uintptr_t kTvAttachRet1 = 0x1AD03E2, kTvAttachRet2 = 0x1AD0647;   // the TV's two attach calls
@@ -81,7 +82,8 @@ const Check kChecks[] = {
     {kAllocRva, {0xBA,0x10,0x00,0x00,0x00,0xE9,0x36,0x50,0xE0,0xFF,0xCC,0xCC}, "allocator"},
     {kRbCtorRva, {0x48,0x89,0xC8,0x48,0xC7,0x01,0x00,0x00,0x00,0x00,0xB9,0x7F}, "ring buffer constructor"},
     {kRbInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0x8B,0x7C,0x24,0x60,0x4C,0x89}, "ring buffer init"},
-    {kStopRva, {0x56,0x48,0x83,0xEC,0x20,0x0F,0xB7,0xB1,0xD4,0x00,0x00,0x00}, "sound stop"},
+    {kPlayRva, {0x56,0x48,0x83,0xEC,0x20,0x0F,0xB7,0xB1,0xD4,0x00,0x00,0x00}, "sound play"},
+    {kStopRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0x48,0x8B,0x05,0xFB,0x62,0x9D}, "sound stop"},
     {kPrepareRva, {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x44,0x89,0xCE}, "prepare and play"},
     {kRadioUpdateRva, {0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53}, "radio update"},
     {kClockRva, {0x56,0x48,0x83,0xEC,0x20,0x48,0x89,0xCE,0x48,0x8B,0x41,0x78}, "track player clock"},
@@ -102,7 +104,8 @@ using AllocAlignedFn = void*(__fastcall*)(uint64_t align, uint64_t size);
 using AllocFn = void*(__fastcall*)(uint64_t size);
 using RbCtorFn = void*(__fastcall*)(void* rb);
 using RbInitFn = void(__fastcall*)(void* rb, void* buf, uint32_t size, uint8_t owns, uint32_t e);
-using StopFn = void(__fastcall*)(void* sound);
+using StopFn = void(__fastcall*)(void* sound, uint32_t release_ms);
+using PlayFn = void(__fastcall*)(void* sound);
 using ParamsInitFn = void(__fastcall*)(void* params);
 AttachFn o_attach = nullptr;
 
@@ -418,7 +421,7 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     void* s21 = top_type == 0x21 ? s : fn<FindChildFn>(kFindChildRva)(s, 0x21, true);
     if (!s21) {
         g_log("real station: the new sound (type %d) has no stream part; stopping it", top_type);
-        fn<StopFn>(kStopRva)(s);
+        fn<StopFn>(kStopRva)(s, 0);
         return false;
     }
     std::lock_guard<std::mutex> lk(g_mx);
@@ -428,7 +431,7 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
         void* rb = new_ring_buffer();
         if (!rb) {
             g_log("real station: no memory for a ring buffer; stopping the sound");
-            fn<StopFn>(kStopRva)(s);
+            fn<StopFn>(kStopRva)(s, 0);
             return false;
         }
         g_feeds.push_back(Feed{});
@@ -439,7 +442,7 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     const bool attached = fn<AttachFn>(kAttachRva)(s21, f->rb, 2, 48000);
     if (!attached) {
         g_log("real station: could not attach the ring buffer; stopping the sound");
-        fn<StopFn>(kStopRva)(s);
+        fn<StopFn>(kStopRva)(s, 0);
         return false;
     }
     memcpy(&f->sound_handle, handle_at, 8);
@@ -780,7 +783,7 @@ void* at_make(int k)
     void* s21 = s && sound_type(s) == 0x21 ? s : (s ? fn<FindChildFn>(kFindChildRva)(s, 0x21, true) : nullptr);
     if (!s21) {
         g_log("auto test: #%d: no stream part", k + 1);
-        if (s) fn<StopFn>(kStopRva)(s);
+        if (s) fn<StopFn>(kStopRva)(s, 0);
         return nullptr;
     }
     uint8_t* b = static_cast<uint8_t*>(s21);
@@ -800,7 +803,7 @@ void* at_make(int k)
     }
     if (!fn<AttachFn>(kAttachRva)(s21, g_at.rb, 2, 48000)) {
         g_log("auto test: #%d: could not attach the buffer", k + 1);
-        fn<StopFn>(kStopRva)(s);
+        fn<StopFn>(kStopRva)(s, 0);
         return nullptr;
     }
     {
@@ -809,7 +812,8 @@ void* at_make(int k)
     }
     void* slot = (k == 12 || k == 13) ? g_at.radio_slot : nullptr;
     const int prep = fn<PrepareFn>(kPrepareRva)(s, slot, 1, 0);
-    g_log("auto test: #%d prepare and play with slot %p: result %d", k + 1, slot, prep);
+    fn<PlayFn>(kPlayRva)(s);
+    g_log("auto test: #%d prepared with slot %p (result %d) and told to play", k + 1, slot, prep);
     uint32_t w78 = 0;
     rd(b + 0x78, &w78, 4);
     g_log("auto test: #%d (cycle %d) playing: %s  [sound +7E/+7F %02X %02X, +78 %08X]", k + 1, g_at.cycle + 1,
@@ -857,7 +861,7 @@ void at_step(uint8_t* player)
                 g_at.old_handles.erase(g_at.old_handles.begin() + i);
                 continue;
             }
-            fn<StopFn>(kStopRva)(os);
+            fn<StopFn>(kStopRva)(os, 0);
             ++i;
         }
         g_at.last_stop = t;
@@ -899,7 +903,7 @@ void at_step(uint8_t* player)
                 g_at.active = false;
             }
             void* ws = fn<ResolveFn>(kResolveRva)(&g_at.handle);
-            if (ws) fn<StopFn>(kStopRva)(ws);
+            if (ws) fn<StopFn>(kStopRva)(ws, 0);
             g_at.phase = 2;
             g_at.t0 = t;
             g_at.stops = 1;
@@ -916,7 +920,7 @@ void at_step(uint8_t* player)
             g_at.active = false;
         }
         void* s = fn<ResolveFn>(kResolveRva)(&g_at.handle);
-        if (s) fn<StopFn>(kStopRva)(s);
+        if (s) fn<StopFn>(kStopRva)(s, 0);
         g_at.sound = nullptr;
         g_at.phase = 2;
         g_at.t0 = t;
@@ -926,7 +930,7 @@ void at_step(uint8_t* player)
     if (g_at.phase == 2) {   // stop again every 100 ms until the game has let the sound go
         void* s = fn<ResolveFn>(kResolveRva)(&g_at.handle);
         if (s && t - g_at.last_stop >= 100) {
-            fn<StopFn>(kStopRva)(s);
+            fn<StopFn>(kStopRva)(s, 0);
             g_at.last_stop = t;
             ++g_at.stops;
         }
