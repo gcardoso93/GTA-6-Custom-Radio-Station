@@ -148,12 +148,35 @@ std::vector<Feed> g_feeds;
 // are right, and only how Custom's sound is made is wrong.
 struct TvFeed { void* rb; double phase; uint64_t frames; };
 std::vector<TvFeed> g_tv;   // under g_mx
+constexpr bool kTvTone = false;   // proven in prototype 4; off so TVs sound normal
+
+// The game's per-sound settings record (where 0x4A7AD0 puts the creation settings): pool
+// [0xAB73AA0] + bucket (sound+0x7E) * 0x8AD0, record list at +0x8AC0, slot sound+0xD4, size [0xAB73A8C].
+constexpr size_t kRecordBytes = 0x660;
+void* record_of(const void* s)
+{
+    if (!s) return nullptr;
+    uint8_t bucket = 0;
+    uint16_t slot = 0xFFFF;
+    if (!rd(static_cast<const uint8_t*>(s) + 0x7E, &bucket, 1) || !rd(static_cast<const uint8_t*>(s) + 0xD4, &slot, 2) ||
+        slot == 0xFFFF)
+        return nullptr;
+    const uint64_t pool = rq(g_base + 0xAB73AA0);
+    uint32_t size = 0;
+    rd(g_base + 0xAB73A8C, &size, 4);
+    if (!pool || !size) return nullptr;
+    const uint64_t list = rq(reinterpret_cast<void*>(pool + bucket * 0x8AD0ull + 0x8AC0));
+    return list ? reinterpret_cast<void*>(list + uint64_t(slot) * size) : nullptr;
+}
+// A few normal radio songs, to dump their records again a while after they start.
+struct SongWatch { void* handle_at; DWORD created_ms; int n; bool done; };
+std::vector<SongWatch> g_songs;   // under g_mx
 bool g_tv_test = true;
 void dump_sound(const char* when, Feed& f);
 
 void dump_bytes(const char* tag, const void* p, size_t n)
 {
-    uint8_t b[0x400];
+    uint8_t b[0x700];
     if (n > sizeof b) n = sizeof b;
     if (!p || !rd(p, b, n)) { g_log("real station: %s %p unreadable", tag, p); return; }
     g_log("real station: %s at %p", tag, p);
@@ -221,35 +244,35 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     rd(g_base + kRefTableRva + 0xC, &n, 4);
     uint64_t ref = 0;
     const uint32_t kStreamSoundHash = kStreamSoundHashes[0];
-    // Which of the radio's own settings silences a stream sound: each new Custom sound takes the radio's
-    // settings with one group put back to the default (1-5), and 6 puts all of them back. 0 was the radio's
-    // settings as they are (silent in prototype 4); fresh TV settings were heard but had no place.
-    const unsigned variant = 1 + g_try.fetch_add(1) % 6;
-    fn<RefLookupFn>(kRefLookupRva)(table, n, &ref, kStreamSoundHash);
-    g_log("real station: trying stream sound %08X (ref %llX)", kStreamSoundHash, (unsigned long long)ref);
-    uint64_t ok = 0;
-    fn<RefCheckFn>(kRefCheckRva)(&ref, &ok);
-    if (!ref || uint32_t(ok) - 1u > 0xFFFFFFFCu) {   // as the TV: valid when 1..0xFFFFFFFD
-        g_log("real station: the stream sound %08X is not known to the game (ref %llX, check %llX)", kStreamSoundHash,
-              (unsigned long long)ref, (unsigned long long)ok);
-        return false;
-    }
-    // The radio's own settings for the sound (position, mix, fade-in), without a start offset.
+    // Prototype 5: resetting the +30..+160 block, or the +384..+3A8 block, made it audible (but not in
+    // the car). Now one field at a time inside those two blocks, to find the exact one.
+    const unsigned variant = 1 + g_try.fetch_add(1) % 7;
     alignas(16) uint8_t p[kParamsBytes];
     alignas(16) uint8_t def[kParamsBytes];   // the defaults, as the TV starts from
     memset(def, 0, sizeof def);
     fn<ParamsInitFn>(kParamsInitRva)(def);
     memcpy(p, params, kParamsBytes);
     const auto put_back = [&](size_t from, size_t to) { memcpy(p + from, def + from, to - from); };
-    static const char* const kNames[] = {"", "routing hash list cleared", "+308 mode back to default",
-                                         "+396 flag 20 cleared", "+30..+160 block back to default",
-                                         "+384..+3A8 (station index, flags, player) back to default",
-                                         "all five back to default"};
-    if (variant == 1 || variant == 6) memset(p + 0x36C, 0, 4);
-    if (variant == 2 || variant == 6) put_back(0x308, 0x30C);
-    if (variant == 3 || variant == 6) p[0x396] &= ~0x20;
-    if (variant == 4 || variant == 6) put_back(0x30, 0x160);
-    if (variant == 5 || variant == 6) put_back(0x384, 0x3A8);
+    static const char* const kNames[] = {"",
+                                         "+30..+40 (the time copied into the sound) zeroed",
+                                         "+140..+160 back to default",
+                                         "+390 byte back to default",
+                                         "+38C float and +397 byte back to default",
+                                         "+398..+3A8 (player, +3A0 double) back to default",
+                                         "+384..+38C and +391..+397 (station index, flags) back to default",
+                                         "+40..+140 back to default"};
+    switch (variant) {
+    case 1: memset(p + 0x30, 0, 0x10); break;
+    case 2: put_back(0x140, 0x160); break;
+    case 3: put_back(0x390, 0x391); break;
+    case 4: put_back(0x38C, 0x390); put_back(0x397, 0x398); break;
+    case 5: put_back(0x398, 0x3A8); break;
+    case 6: put_back(0x384, 0x38C); put_back(0x391, 0x397); break;
+    case 7: put_back(0x40, 0x140); break;
+    }
+    g_log("real station: defaults +30: %016llX +140: %08X +390: %02X +38C: %08X +397: %02X +398: %016llX",
+          *reinterpret_cast<unsigned long long*>(def + 0x30), *reinterpret_cast<uint32_t*>(def + 0x140), def[0x390],
+          *reinterpret_cast<uint32_t*>(def + 0x38C), def[0x397], *reinterpret_cast<unsigned long long*>(def + 0x398));
     uint32_t hashes[10] = {};
     int32_t nh = 0;
     memcpy(&nh, static_cast<uint8_t*>(params) + 0x36C, 4);
@@ -308,6 +331,7 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     f->last_fill = 0;
     g_log("real station: settings flags +397 were %02X (now %02X)", flags397, flags397 | 8);
     dump_sound("new", *f);
+    dump_bytes("record new", record_of(f->s21), kRecordBytes);
     dump_bytes("stream meta", reinterpret_cast<void*>(rq(static_cast<uint8_t*>(s) + 0x18)), 0x100);
     dump_bytes("custom params", params, kParamsBytes);
     int32_t refs = 0;
@@ -321,6 +345,7 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
 void* new_ring_buffer();
 bool __fastcall d_attach(void* sound, void* rb, uint32_t channels, uint32_t rate)
 {
+    if (!kTvTone) return o_attach(sound, rb, channels, rate);
     const uintptr_t ret = uintptr_t(_ReturnAddress());
     if (!g_tv_test || (ret != uintptr_t(g_base + kTvAttachRet1) && ret != uintptr_t(g_base + kTvAttachRet2)))
         return o_attach(sound, rb, channels, rate);
@@ -360,6 +385,10 @@ void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* pa
             dump_bytes(tag, s ? reinterpret_cast<void*>(rq(static_cast<uint8_t*>(s) + 0x18)) : nullptr, 0x100);
             std::snprintf(tag, sizeof tag, "radio song %d params", n + 1);
             dump_bytes(tag, params, kParamsBytes);
+            std::snprintf(tag, sizeof tag, "radio song %d record", n + 1);
+            dump_bytes(tag, record_of(s), kRecordBytes);
+            std::lock_guard<std::mutex> lk(g_mx);
+            g_songs.push_back({handle_at, GetTickCount(), n + 1, false});
         }
         return r;
     }
@@ -454,10 +483,21 @@ void writer()
             fn<RbWriteFn>(kRbWriteRva)(t.rb, pcm.data(), uint32_t(frames * 4), 0, 1);
             t.frames += frames;
         }
+        for (SongWatch& w : g_songs) {
+            if (w.done || now - w.created_ms < 5000) continue;
+            w.done = true;
+            char tag[48];
+            std::snprintf(tag, sizeof tag, "radio song %d record 5s", w.n);
+            dump_bytes(tag, record_of(fn<ResolveFn>(kResolveRva)(w.handle_at)), kRecordBytes);
+        }
         for (Feed& f : g_feeds) {
             const DWORD age = now - f.created_ms;
             if (!f.dumped1 && age >= 1000) { f.dumped1 = true; dump_sound("1s", f); }
-            if (!f.dumped5 && age >= 5000) { f.dumped5 = true; dump_sound("5s", f); }
+            if (!f.dumped5 && age >= 5000) {
+                f.dumped5 = true;
+                dump_sound("5s", f);
+                dump_bytes("record 5s", record_of(f.s21), kRecordBytes);
+            }
             if (!f.dumped30 && age >= 30000) { f.dumped30 = true; dump_sound("30s", f); }
         }
         // Every second for the first 10 s of a sound, then every 5 s.
