@@ -208,7 +208,14 @@ struct AutoTest {
     void* rb = nullptr;
     bool active = false;
     uint64_t frames = 0;
-    std::vector<double> slot_ms;   // estimated play time of each slot's first frame
+    std::vector<double> slot_ms;
+    bool wrote = false;
+    int32_t last_fill = 0;
+    uint64_t read_bytes = 0;
+    double first_read_ms = 0;   // when the game first read the test buffer (0: not yet)
+    // game thread
+    double last_status = 0;
+    std::vector<uint64_t> old_handles;   // test sounds that would not stop yet   // estimated play time of each slot's first frame
 };
 AutoTest g_at;
 const char* const kAtNames[kAtCount] = {
@@ -545,6 +552,10 @@ void writer()
         if (kAutoTest && g_at.active && g_at.rb) {   // the test pattern
             Section sec{};
             if (section(g_at.rb, &sec)) {
+                if (g_at.wrote && sec.fill < g_at.last_fill) {
+                    g_at.read_bytes += uint64_t(g_at.last_fill - sec.fill);
+                    if (g_at.first_read_ms <= 0) g_at.first_read_ms = gcap_now_ms();
+                }
                 const int32_t want = kTargetFill - sec.fill;
                 if (want >= 4) {
                     size_t frames = size_t(want / 4);
@@ -566,7 +577,10 @@ void writer()
                     }
                     fn<RbWriteFn>(kRbWriteRva)(g_at.rb, pcm.data(), uint32_t(frames * 4), 0, 1);
                     g_at.frames += frames;
+                    g_at.wrote = true;
                 }
+                Section after{};
+                g_at.last_fill = section(g_at.rb, &after) ? after.fill : sec.fill;
             }
         }
         for (Feed& f : g_feeds) {
@@ -757,6 +771,10 @@ void* at_make(int k)
         g_at.frames = 0;
         g_at.slot_ms.clear();
         g_at.active = false;
+        g_at.wrote = false;
+        g_at.last_fill = 0;
+        g_at.read_bytes = 0;
+        g_at.first_read_ms = 0;
     }
     if (!fn<AttachFn>(kAttachRva)(s21, g_at.rb, 2, 48000)) {
         g_log("auto test: #%d: could not attach the buffer", k + 1);
@@ -808,9 +826,48 @@ void at_step(uint8_t* player)
         g_at.phase = g_at.sound ? 1 : 2;
         return;
     }
-    if (g_at.phase == 1 && t - g_at.t0 >= 7500) {
+    // Old test sounds that would not stop: ask again now and then.
+    if (!g_at.old_handles.empty() && t - g_at.last_stop >= 500) {
+        for (size_t i = 0; i < g_at.old_handles.size();) {
+            void* os = fn<ResolveFn>(kResolveRva)(&g_at.old_handles[i]);
+            if (!os) {
+                g_log("auto test: an earlier test sound has ended now (%zu left)", g_at.old_handles.size() - 1);
+                g_at.old_handles.erase(g_at.old_handles.begin() + i);
+                continue;
+            }
+            fn<StopFn>(kStopRva)(os);
+            ++i;
+        }
+        g_at.last_stop = t;
+    }
+    double read_start = 0;
+    uint64_t read_bytes = 0;
+    if (g_at.phase == 1) {
+        std::lock_guard<std::mutex> lk(g_mx);
+        read_start = g_at.first_read_ms;
+        read_bytes = g_at.read_bytes;
+    }
+    if (g_at.phase == 1 && t - g_at.last_status >= 1000) {
+        g_at.last_status = t;
+        Section sec{};
+        if (g_at.rb) section(g_at.rb, &sec);
+        void* cs = fn<ResolveFn>(kResolveRva)(&g_at.handle);
+        uint8_t st[8] = {};
+        if (cs) rd(static_cast<uint8_t*>(cs) + 0xF8, st, 8);
+        g_log("auto test: #%d +%.1f s: sound %s, buffer read %u write %u fill %d, the game read %llu bytes%s; "
+              "sound +F8: %02X %02X %02X %02X %02X %02X %02X %02X", g_at.idx + 1, (t - g_at.t0) / 1000.0,
+              cs ? "alive" : "GONE", sec.read, sec.write, sec.fill, (unsigned long long)read_bytes,
+              read_start > 0 ? "" : " (not started)", st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
+    }
+    if (g_at.phase == 1 && read_start <= 0 && t - g_at.t0 >= 25000) {
+        g_log("auto test: #%d never started in 25 s", g_at.idx + 1);
+    }
+    if (g_at.phase == 1 && ((read_start > 0 && t - read_start >= 7500) || (read_start <= 0 && t - g_at.t0 >= 25000))) {
         double r = 0, lag = 0, ratio = 0;
-        at_judge(g_at.t0 + 1200, g_at.t0 + 7300, &r, &lag, &ratio);
+        if (read_start > 0) {
+            g_log("auto test: #%d started %.1f s after it was made", g_at.idx + 1, (read_start - g_at.t0) / 1000.0);
+            at_judge(read_start + 1200, read_start + 7300, &r, &lag, &ratio);
+        }
         const char* verdict = r >= 0.45 ? "HEARD" : r >= 0.25 ? "maybe" : "silent";
         if (!g_at.warm) {   // the very first test sound only warms up; its result is not counted
             g_at.warm = true;
@@ -851,11 +908,11 @@ void at_step(uint8_t* player)
             g_at.last_stop = t;
             ++g_at.stops;
         }
-        if (s && t - g_at.t0 < 5000) return;
+        if (s && t - g_at.t0 < 2000) return;
         if (!s && t - g_at.t0 < 800) return;
         g_log("auto test: #%d %s after %d stop request(s), %.0f ms", g_at.idx + 1,
               s ? "is STILL ALIVE (given up)" : "has ended", g_at.stops, t - g_at.t0);
-        if (s) ++g_at.leftovers;
+        if (s) { ++g_at.leftovers; g_at.old_handles.push_back(g_at.handle); }
     }
     if (g_at.phase == 2) {
         if (++g_at.idx >= kAtCount) {
