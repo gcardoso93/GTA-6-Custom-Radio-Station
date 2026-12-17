@@ -35,6 +35,8 @@ namespace {
 
 // ---- game 1.0.2.1 -----------------------------------------------------------------------
 constexpr uintptr_t kCreateRva = 0x149E6E0;       // hooked
+constexpr uintptr_t kPrepareRva = 0x8404B0;       // prepare and play (sound, wave slot or null, allow load, mode)
+constexpr uintptr_t kPrepareRetRadio = 0x245BDC0; // its return address in the radio, right after the create
 constexpr uintptr_t kClockRva = 0x245AEE0;        // track player vtable [12]: per-frame clock check (hooked, auto test)
 constexpr uintptr_t kCreateRetRva = 0x245BD6D;    // its return address inside 0x245BA80
 constexpr uintptr_t kPlayerVtRva = 0x61DA120;
@@ -79,6 +81,7 @@ const Check kChecks[] = {
     {kRbCtorRva, {0x48,0x89,0xC8,0x48,0xC7,0x01,0x00,0x00,0x00,0x00,0xB9,0x7F}, "ring buffer constructor"},
     {kRbInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0x8B,0x7C,0x24,0x60,0x4C,0x89}, "ring buffer init"},
     {kStopRva, {0x56,0x48,0x83,0xEC,0x20,0x0F,0xB7,0xB1,0xD4,0x00,0x00,0x00}, "sound stop"},
+    {kPrepareRva, {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x44,0x89,0xCE}, "prepare and play"},
     {kClockRva, {0x56,0x48,0x83,0xEC,0x20,0x48,0x89,0xCE,0x48,0x8B,0x41,0x78}, "track player clock"},
     {kParamsInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0xC5,0xFA,0x10,0x0D,0x5A,0x3E}, "sound settings init"},
     {kTvAttachRet1 - 5, {0xE8,0xCE,0x02,0x00,0x00,0x41,0x80,0x64,0x24,0x3C,0xFD,0x48}, "TV attach call 1"},
@@ -181,7 +184,7 @@ std::vector<SongWatch> g_songs;   // under g_mx
 // beeping two-tone in a known on/off pattern into them, records the game's own output and checks if the
 // pattern is in it. Custom's own music is not fed meanwhile, so only the test sounds can be heard.
 constexpr bool kAutoTest = true;
-constexpr int kAtCount = 12, kAtCycles = 3;
+constexpr int kAtCount = 14, kAtCycles = 3;
 constexpr uint32_t kAtSlotFrames = 12000;          // 250 ms per on/off slot
 constexpr uint32_t kAtPattern = 0xB4E29D17u;       // slot n is on when bit (n % 32) is set
 struct AutoTest {
@@ -190,6 +193,7 @@ struct AutoTest {
     alignas(16) uint8_t base[0x3D0];   // Custom's radio settings, from its last sound
     void* entity = nullptr;
     uint8_t* player = nullptr;
+    void* radio_slot = nullptr;   // the wave slot the radio prepares Custom's sound with
     DWORD base_ms = 0;
     int idx = 0, cycle = 0, phase = 0;   // phase 0 idle, 1 playing, 2 gap
     double t0 = 0;
@@ -218,7 +222,28 @@ const char* const kAtNames[kAtCount] = {
     "radio settings, station index (+384) FFFF",
     "radio settings, player pointer (+398) cleared",
     "radio settings, +396 flags back to default (90)",
+    "radio settings, prepared with the radio's wave slot (as Custom's own sound is)",
+    "fresh TV settings, prepared with the radio's wave slot",
 };
+using PrepareFn = int(__fastcall*)(void* sound, void* slot, uint8_t allow_load, uint32_t mode);
+PrepareFn o_prepare = nullptr;
+std::atomic<int> g_prep_logs{0};
+int __fastcall d_prepare(void* sound, void* slot, uint8_t allow_load, uint32_t mode)
+{
+    const int r = o_prepare(sound, slot, allow_load, mode);
+    if (uintptr_t(_ReturnAddress()) == uintptr_t(g_base + kPrepareRetRadio)) {
+        const int t = sound_type(sound);
+        if (t == 0x21) {
+            g_at.radio_slot = slot;
+            g_log("real station: the radio prepared Custom's stream sound %p with wave slot %p (load %u, mode %u): "
+                  "result %d", sound, slot, allow_load, mode, r);
+        } else if (g_prep_logs.fetch_add(1) < 6) {
+            g_log("real station: the radio prepared a song sound %p (type %d) with wave slot %p: result %d", sound, t,
+                  slot, r);
+        }
+    }
+    return r;
+}
 bool g_tv_test = true;
 void dump_sound(const char* when, Feed& f);
 
@@ -689,7 +714,7 @@ void* at_make(int k)
     alignas(16) uint8_t def[kParamsBytes];
     memset(def, 0, sizeof def);
     fn<ParamsInitFn>(kParamsInitRva)(def);
-    if (k == 0) {
+    if (k == 0 || k == 13) {
         memcpy(p, def, kParamsBytes);
         p[0x391] = g_base[kFlagByteRva];
     } else {
@@ -740,6 +765,9 @@ void* at_make(int k)
         std::lock_guard<std::mutex> lk(g_mx);
         g_at.active = true;
     }
+    void* slot = (k == 12 || k == 13) ? g_at.radio_slot : nullptr;
+    const int prep = fn<PrepareFn>(kPrepareRva)(s, slot, 1, 0);
+    g_log("auto test: #%d prepare and play with slot %p: result %d", k + 1, slot, prep);
     uint32_t w78 = 0;
     rd(b + 0x78, &w78, 4);
     g_log("auto test: #%d (cycle %d) playing: %s  [sound +7E/+7F %02X %02X, +78 %08X]", k + 1, g_at.cycle + 1,
@@ -857,7 +885,12 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
     void* at = g_base + kAttachRva;
     if (MH_CreateHook(at, (void*)&d_attach, (void**)&o_attach) != MH_OK || MH_EnableHook(at) != MH_OK)
         L("real station: TV test hook failed (the test is off)");
-    if (kAutoTest) gcap_start(L);
+    if (kAutoTest) {
+        void* pr = g_base + kPrepareRva;
+        if (MH_CreateHook(pr, (void*)&d_prepare, (void**)&o_prepare) != MH_OK || MH_EnableHook(pr) != MH_OK)
+            L("auto test: could not hook prepare and play (only logging is lost)");
+        gcap_start(L);
+    }
     std::thread(writer).detach();
     g_enabled = true;
     L("real station: PROTOTYPE on: Custom's sound will be a stream the plugin feeds (no hidden song)");
