@@ -23,6 +23,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <string>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -223,6 +225,8 @@ struct AutoTest {
     double t0 = 0, last_stop = 0;
     int stops = 0, leftovers = 0;
     bool warm = false;
+    int hold = 0;
+    double result = 0, lag = 0, ratio = 0;
     void* sound = nullptr;
     uint64_t handle = 0;
     bool done = false, announced = false;
@@ -741,7 +745,43 @@ void at_judge(double from, double to, double* r_out, double* lag_out, double* ra
     *ratio_out = best_ratio;
 }
 
-void* at_make(int k)
+// ---- the automatic search ---------------------------------------------------------------
+// A search thread asks for tests ("fresh TV settings with these byte ranges taken from the radio's
+// settings") and waits; the radio update (the audio job) runs each test: makes the sound, plays the
+// beep pattern into it, judges, stops it, and hands back the match.
+using Ranges = std::vector<std::pair<int, int>>;
+struct AtReq {
+    Ranges ranges;
+    bool invert = false;      // true: the radio's settings with these ranges put back to fresh instead
+    int hold_ms = 0;          // >0: just play it this long (for listening), no verdict
+    std::string label;
+};
+std::mutex g_rq_mx;
+std::condition_variable g_rq_cv;
+bool g_rq_pending = false, g_rq_done = false;
+AtReq g_rq;
+double g_rq_r = 0;
+
+void at_build(const AtReq& q, uint8_t* p)
+{
+    alignas(16) uint8_t fresh[kParamsBytes];
+    memset(fresh, 0, sizeof fresh);
+    fn<ParamsInitFn>(kParamsInitRva)(fresh);
+    fresh[0x391] = g_base[kFlagByteRva];
+    if (!q.invert) {
+        memcpy(p, fresh, kParamsBytes);
+        for (const auto& r : q.ranges) memcpy(p + r.first, g_at.base + r.first, size_t(r.second - r.first));
+    } else {
+        memcpy(p, g_at.base, kParamsBytes);
+        for (const auto& r : q.ranges) memcpy(p + r.first, fresh + r.first, size_t(r.second - r.first));
+    }
+    memset(p + kStartOffsetAt, 0, 4);
+    const float zero = 0.0f;
+    memcpy(p + kVolumeAt, &zero, 4);
+    p[0x397] |= 8;
+}
+
+void* at_make_p(const uint8_t* p_in)
 {
     const uint64_t table = rq(g_base + kRefTableRva);
     uint32_t n = 0;
@@ -752,46 +792,22 @@ void* at_make(int k)
     fn<RefCheckFn>(kRefCheckRva)(&ref, &ok);
     if (!ref || uint32_t(ok) - 1u > 0xFFFFFFFCu) { g_log("auto test: stream sound not known to the game"); return nullptr; }
     alignas(16) uint8_t p[kParamsBytes];
-    alignas(16) uint8_t def[kParamsBytes];
-    memset(def, 0, sizeof def);
-    fn<ParamsInitFn>(kParamsInitRva)(def);
-    if (k == 0 || k == 13) {
-        memcpy(p, def, kParamsBytes);
-        p[0x391] = g_base[kFlagByteRva];
-    } else {
-        memcpy(p, g_at.base, kParamsBytes);
-    }
-    switch (k) {
-    case 2: memcpy(p + 0x308, def + 0x308, 0x20); break;
-    case 3: p[0x391] = 0xFF; break;
-    case 4: p[0x396] &= ~0x10; break;
-    case 8: memset(p + 0x36C, 0, 4); break;
-    case 9: p[0x384] = 0xFF; p[0x385] = 0xFF; break;
-    case 10: memset(p + 0x398, 0, 8); break;
-    case 11: p[0x396] = def[0x396]; break;
-    }
-    memset(p + kStartOffsetAt, 0, 4);
-    const float zero = 0.0f;
-    memcpy(p + kVolumeAt, &zero, 4);
-    p[0x397] |= 8;
+    memcpy(p, p_in, kParamsBytes);
     g_at.handle = 0;
     if (!fn<CreateByRefFn>(kCreateByRefRva)(g_at.entity, ref, &g_at.handle, p)) {
-        g_log("auto test: #%d: the game did not create the sound", k + 1);
+        g_log("auto test: the game did not create the sound");
         return nullptr;
     }
     void* s = fn<ResolveFn>(kResolveRva)(&g_at.handle);
     void* s21 = s && sound_type(s) == 0x21 ? s : (s ? fn<FindChildFn>(kFindChildRva)(s, 0x21, true) : nullptr);
     if (!s21) {
-        g_log("auto test: #%d: no stream part", k + 1);
+        g_log("auto test: no stream part");
         if (s) fn<StopFn>(kStopRva)(s, 0);
         return nullptr;
     }
-    uint8_t* b = static_cast<uint8_t*>(s21);
-    if (k == 5 || k == 7) b[0x7F] = 0x02;
-    if (k == 6 || k == 7) { const uint32_t a = 0x0A; memcpy(b + 0x78, &a, 4); }
     {
         std::lock_guard<std::mutex> lk(g_mx);
-        g_at.rb = new_ring_buffer();   // a fresh one each time: a sound that outlives its test can't share it
+        g_at.rb = new_ring_buffer();
         if (!g_at.rb) return s;
         g_at.frames = 0;
         g_at.slot_ms.clear();
@@ -802,7 +818,7 @@ void* at_make(int k)
         g_at.first_read_ms = 0;
     }
     if (!fn<AttachFn>(kAttachRva)(s21, g_at.rb, 2, 48000)) {
-        g_log("auto test: #%d: could not attach the buffer", k + 1);
+        g_log("auto test: could not attach the buffer");
         fn<StopFn>(kStopRva)(s, 0);
         return nullptr;
     }
@@ -810,151 +826,188 @@ void* at_make(int k)
         std::lock_guard<std::mutex> lk(g_mx);
         g_at.active = true;
     }
-    void* slot = (k == 12 || k == 13) ? g_at.radio_slot : nullptr;
-    const int prep = fn<PrepareFn>(kPrepareRva)(s, slot, 1, 0);
+    fn<PrepareFn>(kPrepareRva)(s, nullptr, 1, 0);
     fn<PlayFn>(kPlayRva)(s);
-    g_log("auto test: #%d prepared with slot %p (result %d) and told to play", k + 1, slot, prep);
-    uint32_t w78 = 0;
-    rd(b + 0x78, &w78, 4);
-    g_log("auto test: #%d (cycle %d) playing: %s  [sound +7E/+7F %02X %02X, +78 %08X]", k + 1, g_at.cycle + 1,
-          kAtNames[k], b[0x7E], b[0x7F], w78);
     return s;
 }
 
 // Runs inside the radio's per-frame update (an audio job on a worker thread), right after the game's own work.
-void at_step(uint8_t* player)
+void at_step(uint8_t*)
 {
-    if (!kAutoTest || g_at.done) return;
-    {
-        static bool ticked = false;
-        if (!ticked) { ticked = true; g_log("auto test: the plugin tick reaches the test"); }
-    }
-    if (!g_at.have_base) return;
-    (void)player;
-    const DWORD now = GetTickCount();
-    if (now - g_at.base_ms < 8000) return;   // let Custom settle first
-    if (!gcap_ok()) {
-        if (!g_at.announced) { g_at.announced = true; g_log("auto test: waiting for the game sound recording"); }
-        return;
-    }
-    {
-        static bool hello = false;
-        if (!hello) {
-            hello = true;
-            g_log("auto test: starting: %d test sounds, %d rounds, about 8 s each (stay in the car on Custom)",
-                  kAtCount, kAtCycles);
-        }
-    }
+    if (!kAutoTest || !g_at.have_base) return;
     const double t = gcap_now_ms();
     if (g_at.phase == 0) {
-        g_at.sound = at_make(g_at.idx);
+        AtReq q;
+        {
+            std::lock_guard<std::mutex> lk(g_rq_mx);
+            if (!g_rq_pending) return;
+            q = g_rq;
+        }
+        alignas(16) uint8_t p[kParamsBytes];
+        at_build(q, p);
+        g_at.hold = q.hold_ms;
+        g_at.sound = at_make_p(p);
         g_at.t0 = t;
         g_at.phase = g_at.sound ? 1 : 2;
+        g_at.result = 0;
         return;
     }
-    // Old test sounds that would not stop: ask again now and then.
-    if (!g_at.old_handles.empty() && t - g_at.last_stop >= 500) {
-        for (size_t i = 0; i < g_at.old_handles.size();) {
-            void* os = fn<ResolveFn>(kResolveRva)(&g_at.old_handles[i]);
-            if (!os) {
-                g_log("auto test: an earlier test sound has ended now (%zu left)", g_at.old_handles.size() - 1);
-                g_at.old_handles.erase(g_at.old_handles.begin() + i);
-                continue;
-            }
-            fn<StopFn>(kStopRva)(os, 0);
-            ++i;
-        }
-        g_at.last_stop = t;
-    }
-    double read_start = 0;
-    uint64_t read_bytes = 0;
     if (g_at.phase == 1) {
-        std::lock_guard<std::mutex> lk(g_mx);
-        read_start = g_at.first_read_ms;
-        read_bytes = g_at.read_bytes;
-    }
-    if (g_at.phase == 1 && t - g_at.last_status >= 1000) {
-        g_at.last_status = t;
-        Section sec{};
-        if (g_at.rb) section(g_at.rb, &sec);
-        void* cs = fn<ResolveFn>(kResolveRva)(&g_at.handle);
-        uint8_t st[8] = {};
-        if (cs) rd(static_cast<uint8_t*>(cs) + 0xF8, st, 8);
-        g_log("auto test: #%d +%.1f s: sound %s, buffer read %u write %u fill %d, the game read %llu bytes%s; "
-              "sound +F8: %02X %02X %02X %02X %02X %02X %02X %02X", g_at.idx + 1, (t - g_at.t0) / 1000.0,
-              cs ? "alive" : "GONE", sec.read, sec.write, sec.fill, (unsigned long long)read_bytes,
-              read_start > 0 ? "" : " (not started)", st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7]);
-    }
-    if (g_at.phase == 1 && read_start <= 0 && t - g_at.t0 >= 25000) {
-        g_log("auto test: #%d never started in 25 s", g_at.idx + 1);
-    }
-    if (g_at.phase == 1 && ((read_start > 0 && t - read_start >= 7500) || (read_start <= 0 && t - g_at.t0 >= 25000))) {
-        double r = 0, lag = 0, ratio = 0;
-        if (read_start > 0) {
-            g_log("auto test: #%d started %.1f s after it was made", g_at.idx + 1, (read_start - g_at.t0) / 1000.0);
+        double read_start = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_mx);
+            read_start = g_at.first_read_ms;
+        }
+        bool end = false;
+        if (g_at.hold > 0) {
+            end = t - g_at.t0 >= g_at.hold;
+        } else if (read_start > 0 && t - read_start >= 7500) {
+            double r = 0, lag = 0, ratio = 0;
             at_judge(read_start + 1200, read_start + 7300, &r, &lag, &ratio);
+            g_at.result = r;
+            g_at.lag = lag;
+            g_at.ratio = ratio;
+            end = true;
+        } else if (read_start <= 0 && t - g_at.t0 >= 15000) {
+            g_log("auto test: the test sound never started");
+            g_at.result = -1;
+            end = true;
         }
-        const char* verdict = r >= 0.45 ? "HEARD" : r >= 0.25 ? "maybe" : "silent";
-        if (!g_at.warm) {   // the very first test sound only warms up; its result is not counted
-            g_at.warm = true;
-            g_log("auto test: warm-up done (%s, match %.2f); now the real tests", verdict, r);
-            {
-                std::lock_guard<std::mutex> lk(g_mx);
-                g_at.active = false;
-            }
-            void* ws = fn<ResolveFn>(kResolveRva)(&g_at.handle);
-            if (ws) fn<StopFn>(kStopRva)(ws, 0);
-            g_at.phase = 2;
-            g_at.t0 = t;
-            g_at.stops = 1;
-            g_at.idx = -1;   // the next one is #1 again
-            return;
-        }
-        g_log("auto test: #%d (cycle %d): %s (match %.2f at %.0f ms, beep on/off level %.2f)", g_at.idx + 1,
-              g_at.cycle + 1, verdict, r, lag, ratio);
-        g_at.r_sum[g_at.idx] += r;
-        if (r > g_at.best[g_at.idx]) g_at.best[g_at.idx] = r;
-        if (r >= 0.45) ++g_at.heard[g_at.idx];
+        if (!end) return;
         {
             std::lock_guard<std::mutex> lk(g_mx);
             g_at.active = false;
         }
         void* s = fn<ResolveFn>(kResolveRva)(&g_at.handle);
         if (s) fn<StopFn>(kStopRva)(s, 0);
-        g_at.sound = nullptr;
         g_at.phase = 2;
         g_at.t0 = t;
-        g_at.stops = 1;
+        g_at.last_stop = t;
         return;
     }
-    if (g_at.phase == 2) {   // stop again every 100 ms until the game has let the sound go
-        void* s = fn<ResolveFn>(kResolveRva)(&g_at.handle);
-        if (s && t - g_at.last_stop >= 100) {
-            fn<StopFn>(kStopRva)(s, 0);
-            g_at.last_stop = t;
-            ++g_at.stops;
-        }
-        if (s && t - g_at.t0 < 2000) return;
-        if (!s && t - g_at.t0 < 800) return;
-        g_log("auto test: #%d %s after %d stop request(s), %.0f ms", g_at.idx + 1,
-              s ? "is STILL ALIVE (given up)" : "has ended", g_at.stops, t - g_at.t0);
-        if (s) { ++g_at.leftovers; g_at.old_handles.push_back(g_at.handle); }
-    }
     if (g_at.phase == 2) {
-        if (++g_at.idx >= kAtCount) {
-            g_at.idx = 0;
-            if (++g_at.cycle >= kAtCycles) {
-                g_at.done = true;
-                g_log("auto test: FINISHED. %d test sound(s) would not stop. Summary (heard in how many of %d rounds, "
-                      "average match):", g_at.leftovers, kAtCycles);
-                for (int k = 0; k < kAtCount; ++k)
-                    g_log("auto test:   #%d %d/%d  avg %.2f  best %.2f  %s", k + 1, g_at.heard[k], kAtCycles,
-                          g_at.r_sum[k] / kAtCycles, g_at.best[k], kAtNames[k]);
-                return;
-            }
-        }
+        void* s = fn<ResolveFn>(kResolveRva)(&g_at.handle);
+        if (s && t - g_at.last_stop >= 200) { fn<StopFn>(kStopRva)(s, 0); g_at.last_stop = t; }
+        if ((s && t - g_at.t0 < 3000) || t - g_at.t0 < 700) return;
+        if (s) g_log("auto test: a test sound would not stop");
         g_at.phase = 0;
+        std::lock_guard<std::mutex> lk(g_rq_mx);
+        g_rq_r = g_at.result;
+        g_rq_pending = false;
+        g_rq_done = true;
+        g_rq_cv.notify_all();
     }
+}
+
+std::string ranges_text(const Ranges& rs)
+{
+    std::string s;
+    char b[32];
+    for (const auto& r : rs) {
+        std::snprintf(b, sizeof b, "%s+%X..+%X", s.empty() ? "" : " ", r.first, r.second);
+        s += b;
+    }
+    return s.empty() ? "nothing" : s;
+}
+
+// One test, from the search thread: the match (or -1 if the sound did not start).
+double at_run(const AtReq& q)
+{
+    std::unique_lock<std::mutex> lk(g_rq_mx);
+    g_rq = q;
+    g_rq_done = false;
+    g_rq_pending = true;
+    g_rq_cv.wait(lk, [] { return g_rq_done; });
+    return g_rq_r;
+}
+
+int g_tests_since_control = 0;
+bool at_control_ok()
+{
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        AtReq c;
+        c.label = "control (fresh TV settings)";
+        const double r = at_run(c);
+        g_log("auto test: control: match %.2f%s", r, r >= 0.5 ? " (the recording hears the test sounds)" : " - NOT heard");
+        if (r >= 0.5) { g_tests_since_control = 0; return true; }
+        g_log("auto test: the control is not heard: stay in the car on Custom with the wheel closed. Trying again.");
+        Sleep(5000);
+    }
+    return false;
+}
+
+// 1: silent, 0: heard. Repeats unclear results; re-checks the control now and then.
+int at_silent(const Ranges& rs)
+{
+    if (++g_tests_since_control > 8) at_control_ok();
+    double sum = 0;
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        AtReq q;
+        q.ranges = rs;
+        const double r = at_run(q);
+        sum += r < 0 ? 0 : r;
+        ++n;
+        if (i == 0 && (r >= 0.55 || (r >= 0 && r < 0.3))) break;
+    }
+    const double avg = sum / n;
+    const int silent = avg < 0.42 ? 1 : 0;
+    g_log("auto test: fresh settings + radio bytes %s -> %s (match %.2f over %d try/tries)", ranges_text(rs).c_str(),
+          silent ? "SILENT" : "heard", avg, n);
+    return silent;
+}
+
+Ranges join(Ranges a, const Ranges& b)
+{
+    a.insert(a.end(), b.begin(), b.end());
+    return a;
+}
+
+// The smallest part of x that, added to fixed, makes the sound silent (fixed + x is silent).
+Ranges at_search(const Ranges& fixed, std::pair<int, int> x, int depth)
+{
+    if (x.second - x.first <= 4 || depth > 12) return {x};
+    const int mid = x.first + ((x.second - x.first) / 2 / 4) * 4;
+    const std::pair<int, int> l{x.first, mid}, r{mid, x.second};
+    if (at_silent(join(fixed, {l}))) return at_search(fixed, l, depth + 1);
+    if (at_silent(join(fixed, {r}))) return at_search(fixed, r, depth + 1);
+    g_log("auto test: %s needs something from both halves; looking for each part", ranges_text({x}).c_str());
+    const Ranges a = at_search(join(fixed, {r}), l, depth + 1);
+    const Ranges b = at_search(join(fixed, a), r, depth + 1);
+    return join(a, b);
+}
+
+void at_search_main()
+{
+    while (!(g_at.have_base && gcap_ok())) Sleep(500);
+    Sleep(8000);
+    g_log("auto test: SEARCH starting: which of the radio's settings make Custom's stream silent "
+          "(about 5-8 minutes; stay in the car on Custom with the wheel closed)");
+    if (!at_control_ok()) { g_log("auto test: the control was never heard; search stopped"); return; }
+    if (!at_silent({{0, int(kParamsBytes)}})) {
+        g_log("auto test: the radio's full settings are heard this time; nothing to search. Stopped.");
+        return;
+    }
+    const Ranges found = at_search({}, {0, int(kParamsBytes)}, 0);
+    char hex[200];
+    int k = 0;
+    for (const auto& r : found)
+        for (int o = r.first; o < r.second && k < 180; ++o)
+            k += std::snprintf(hex + k, sizeof hex - k, "%02X", g_at.base[o]);
+    g_log("auto test: FOUND: the radio's bytes %s (value %s) make the stream silent", ranges_text(found).c_str(), hex);
+    const int confirm = at_silent(found);
+    AtReq inv;
+    inv.ranges = found;
+    inv.invert = true;
+    const double ri = at_run(inv);
+    g_log("auto test: confirm: fresh + only those bytes -> %s; the radio's settings without them -> %s (match %.2f)",
+          confirm ? "silent" : "heard", ri >= 0.5 ? "HEARD" : "silent", ri);
+    at_control_ok();
+    g_log("auto test: LISTEN NOW: for 60 s the radio's settings without those bytes play the beep. Get out and walk "
+          "around the car: does it stay at the car?");
+    inv.hold_ms = 60000;
+    at_run(inv);
+    g_log("auto test: listening test over. Search finished.");
 }
 
 using RadioUpdateFn = void(__fastcall*)(void* radio);
@@ -1012,6 +1065,7 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
         if (MH_CreateHook(ru, (void*)&d_radio_update, (void**)&o_radio_update) != MH_OK || MH_EnableHook(ru) != MH_OK)
             L("auto test: could not hook the radio update (the auto test is off)");
         gcap_start(L);
+        std::thread(at_search_main).detach();
     }
     std::thread(writer).detach();
     g_enabled = true;
