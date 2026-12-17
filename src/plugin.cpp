@@ -2178,6 +2178,7 @@ void VISE_CALL on_tick(void*, double dt)
     if (!g_engine_started) return;
     g_last_tick_ms = GetTickCount64();
     g_engine.heartbeat();
+    if (g_game_sound && g_cfg.real_station) fm::real_station_tick();
 
     const vise::game::NativeInvoker inv(g_host);
 

@@ -747,10 +747,16 @@ void* at_make(int k)
     return s;
 }
 
-// Runs on the game's radio thread, from Custom's track player's clock check (one call per frame).
+// Runs on the game's script thread, from the plugin's tick (once per frame).
 void at_step(uint8_t* player)
 {
-    if (!kAutoTest || g_at.done || !g_at.have_base || player != g_at.player) return;
+    if (!kAutoTest || g_at.done) return;
+    {
+        static bool ticked = false;
+        if (!ticked) { ticked = true; g_log("auto test: the plugin tick reaches the test"); }
+    }
+    if (!g_at.have_base) return;
+    (void)player;
     const DWORD now = GetTickCount();
     if (now - g_at.base_ms < 8000) return;   // let Custom settle first
     if (!gcap_ok()) {
@@ -810,13 +816,14 @@ void at_step(uint8_t* player)
 
 using ClockFn = uint64_t(__fastcall*)(void* player);
 ClockFn o_clock = nullptr;
-uint64_t __fastcall d_clock(void* player)
-{
-    if (kAutoTest && g_enabled.load()) at_step(static_cast<uint8_t*>(player));
-    return o_clock(player);
-}
+uint64_t __fastcall d_clock(void* player) { return o_clock(player); }
 
 } // namespace
+
+void real_station_tick()
+{
+    if (kAutoTest && g_enabled.load()) at_step(g_at.player);
+}
 
 bool real_station_install(LogFn L, bool long_show, bool full_volume)
 {
@@ -850,13 +857,7 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
     void* at = g_base + kAttachRva;
     if (MH_CreateHook(at, (void*)&d_attach, (void**)&o_attach) != MH_OK || MH_EnableHook(at) != MH_OK)
         L("real station: TV test hook failed (the test is off)");
-    if (kAutoTest) {
-        void* ck = g_base + kClockRva;
-        if (MH_CreateHook(ck, (void*)&d_clock, (void**)&o_clock) != MH_OK || MH_EnableHook(ck) != MH_OK)
-            L("auto test: could not hook the track player clock (the auto test is off)");
-        else
-            gcap_start(L);
-    }
+    if (kAutoTest) gcap_start(L);
     std::thread(writer).detach();
     g_enabled = true;
     L("real station: PROTOTYPE on: Custom's sound will be a stream the plugin feeds (no hidden song)");
