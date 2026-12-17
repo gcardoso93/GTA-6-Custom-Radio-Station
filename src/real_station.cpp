@@ -48,6 +48,9 @@ constexpr uintptr_t kAllocRva = 0x4F97130;
 constexpr uintptr_t kRbCtorRva = 0x4EE9870;
 constexpr uintptr_t kRbInitRva = 0x4EE9AE0;
 constexpr uintptr_t kStopRva = 0x4A7A60;
+constexpr uintptr_t kParamsInitRva = 0x52B3070;
+constexpr uintptr_t kFlagByteRva = 0x6D82750;      // the byte the TV and the radio put at params+0x391
+constexpr uintptr_t kTvAttachRet1 = 0x1AD03E2, kTvAttachRet2 = 0x1AD0647;   // the TV's two attach calls
 // The game's external stream sounds: the TV's, and the TV code's fallback. Tried in turn, one per new
 // Custom sound (each retune), to find one that is heard.
 constexpr uint32_t kStreamSoundHashes[2] = {0xEEA3A4FDu, 0x36E3A96Bu};
@@ -73,6 +76,9 @@ const Check kChecks[] = {
     {kRbCtorRva, {0x48,0x89,0xC8,0x48,0xC7,0x01,0x00,0x00,0x00,0x00,0xB9,0x7F}, "ring buffer constructor"},
     {kRbInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0x8B,0x7C,0x24,0x60,0x4C,0x89}, "ring buffer init"},
     {kStopRva, {0x56,0x48,0x83,0xEC,0x20,0x0F,0xB7,0xB1,0xD4,0x00,0x00,0x00}, "sound stop"},
+    {kParamsInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0xC5,0xFA,0x10,0x0D,0x5A,0x3E}, "sound settings init"},
+    {kTvAttachRet1 - 5, {0xE8,0xCE,0x02,0x00,0x00,0x41,0x80,0x64,0x24,0x3C,0xFD,0x48}, "TV attach call 1"},
+    {kTvAttachRet2 - 5, {0xE8,0x69,0x00,0x00,0x00,0x80,0xA6,0x54,0x01,0x00,0x00,0xFD}, "TV attach call 2"},
 };
 
 using CreateFn = void*(__fastcall*)(void* entity, uint32_t hash, void* handle_at, void* params);
@@ -88,6 +94,8 @@ using AllocFn = void*(__fastcall*)(uint64_t size);
 using RbCtorFn = void*(__fastcall*)(void* rb);
 using RbInitFn = void(__fastcall*)(void* rb, void* buf, uint32_t size, uint8_t owns, uint32_t e);
 using StopFn = void(__fastcall*)(void* sound);
+using ParamsInitFn = void(__fastcall*)(void* params);
+AttachFn o_attach = nullptr;
 
 LogFn g_log = nullptr;
 uint8_t* g_base = nullptr;
@@ -135,6 +143,12 @@ struct Feed {
 };
 std::mutex g_mx;
 std::vector<Feed> g_feeds;
+
+// TV test: a TV's stream sound gets our ring buffer with a 440 Hz tone. Heard: buffer, format and writer
+// are right, and only how Custom's sound is made is wrong.
+struct TvFeed { void* rb; double phase; uint64_t frames; };
+std::vector<TvFeed> g_tv;   // under g_mx
+bool g_tv_test = true;
 void dump_sound(const char* when, Feed& f);
 
 void dump_bytes(const char* tag, const void* p, size_t n)
@@ -206,7 +220,8 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     uint32_t n = 0;
     rd(g_base + kRefTableRva + 0xC, &n, 4);
     uint64_t ref = 0;
-    const uint32_t kStreamSoundHash = kStreamSoundHashes[g_try.fetch_add(1) % 2];
+    const uint32_t kStreamSoundHash = kStreamSoundHashes[0];
+    const unsigned variant = g_try.fetch_add(1) % 2;   // 0: the radio's settings, 1: fresh settings as a TV makes them
     fn<RefLookupFn>(kRefLookupRva)(table, n, &ref, kStreamSoundHash);
     g_log("real station: trying stream sound %08X (ref %llX)", kStreamSoundHash, (unsigned long long)ref);
     uint64_t ok = 0;
@@ -218,7 +233,14 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     }
     // The radio's own settings for the sound (position, mix, fade-in), without a start offset.
     alignas(16) uint8_t p[kParamsBytes];
-    memcpy(p, params, kParamsBytes);
+    if (variant == 0) {
+        memcpy(p, params, kParamsBytes);
+    } else {
+        memset(p, 0, sizeof p);
+        fn<ParamsInitFn>(kParamsInitRva)(p);
+        p[0x391] = g_base[kFlagByteRva];
+    }
+    g_log("real station: settings variant %u (%s)", variant, variant == 0 ? "the radio's" : "fresh, as a TV");
     int32_t offset_ms = 0;
     memcpy(&offset_ms, p + kStartOffsetAt, 4);
     memset(p + kStartOffsetAt, 0, 4);
@@ -278,6 +300,25 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
           "(refs %d), start offset dropped %d ms, start volume %.1f dB%s",
           f->sounds, s, top_type, s21, f->rb, refs, offset_ms, start_db, g_full_volume ? " (set to 0 dB)" : "");
     return true;
+}
+
+void* new_ring_buffer();
+bool __fastcall d_attach(void* sound, void* rb, uint32_t channels, uint32_t rate)
+{
+    const uintptr_t ret = uintptr_t(_ReturnAddress());
+    if (!g_tv_test || (ret != uintptr_t(g_base + kTvAttachRet1) && ret != uintptr_t(g_base + kTvAttachRet2)))
+        return o_attach(sound, rb, channels, rate);
+    void* mine = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        if (g_tv.size() < 16) {
+            mine = new_ring_buffer();
+            if (mine) g_tv.push_back(TvFeed{mine, 0.0, 0});
+        }
+    }
+    g_log("real station: TV test: a TV's stream sound %p (%u ch, %u Hz) gets %s", sound, channels, rate,
+          mine ? "our 440 Hz tone buffer" : "its own buffer (test limit reached)");
+    return o_attach(sound, mine ? mine : rb, mine ? 2 : channels, mine ? 48000 : rate);
 }
 
 void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* params)
@@ -381,6 +422,22 @@ void writer()
             if (f.cursor < slowest) slowest = f.cursor;
         }
         game_feed_set_reader(any ? slowest : 0, any);
+        for (TvFeed& t : g_tv) {   // the TV test tone
+            Section sec{};
+            if (!section(t.rb, &sec)) continue;
+            const int32_t want = kTargetFill - sec.fill;
+            if (want < 4) continue;
+            size_t frames = size_t(want / 4);
+            if (frames > 4800) frames = 4800;
+            for (size_t i = 0; i < frames; ++i) {
+                const int16_t v = int16_t(std::sin(t.phase) * 8000.0);
+                pcm[i * 2] = pcm[i * 2 + 1] = v;
+                t.phase += 2.0 * 3.14159265358979 * 440.0 / 48000.0;
+                if (t.phase > 6.28318530717959) t.phase -= 6.28318530717959;
+            }
+            fn<RbWriteFn>(kRbWriteRva)(t.rb, pcm.data(), uint32_t(frames * 4), 0, 1);
+            t.frames += frames;
+        }
         for (Feed& f : g_feeds) {
             const DWORD age = now - f.created_ms;
             if (!f.dumped1 && age >= 1000) { f.dumped1 = true; dump_sound("1s", f); }
@@ -408,6 +465,12 @@ void writer()
                       f.dry, f.full, f.sounds);
                 f.frames_window = f.read_window = 0;
                 f.dry = f.full = 0;
+            }
+            for (TvFeed& t : g_tv) {
+                Section sec{};
+                section(t.rb, &sec);
+                g_log("real station: TV test buffer %p: %llu tone frames written, read %u write %u fill %d", t.rb,
+                      (unsigned long long)t.frames, sec.read, sec.write, sec.fill);
             }
         }
     }
@@ -444,6 +507,9 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
         L("real station: could not hook the radio sound create; off");
         return false;
     }
+    void* at = g_base + kAttachRva;
+    if (MH_CreateHook(at, (void*)&d_attach, (void**)&o_attach) != MH_OK || MH_EnableHook(at) != MH_OK)
+        L("real station: TV test hook failed (the test is off)");
     std::thread(writer).detach();
     g_enabled = true;
     L("real station: PROTOTYPE on: Custom's sound will be a stream the plugin feeds (no hidden song)");
