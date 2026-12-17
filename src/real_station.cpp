@@ -221,7 +221,10 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     rd(g_base + kRefTableRva + 0xC, &n, 4);
     uint64_t ref = 0;
     const uint32_t kStreamSoundHash = kStreamSoundHashes[0];
-    const unsigned variant = g_try.fetch_add(1) % 2;   // 0: the radio's settings, 1: fresh settings as a TV makes them
+    // Which of the radio's own settings silences a stream sound: each new Custom sound takes the radio's
+    // settings with one group put back to the default (1-5), and 6 puts all of them back. 0 was the radio's
+    // settings as they are (silent in prototype 4); fresh TV settings were heard but had no place.
+    const unsigned variant = 1 + g_try.fetch_add(1) % 6;
     fn<RefLookupFn>(kRefLookupRva)(table, n, &ref, kStreamSoundHash);
     g_log("real station: trying stream sound %08X (ref %llX)", kStreamSoundHash, (unsigned long long)ref);
     uint64_t ok = 0;
@@ -233,14 +236,27 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     }
     // The radio's own settings for the sound (position, mix, fade-in), without a start offset.
     alignas(16) uint8_t p[kParamsBytes];
-    if (variant == 0) {
-        memcpy(p, params, kParamsBytes);
-    } else {
-        memset(p, 0, sizeof p);
-        fn<ParamsInitFn>(kParamsInitRva)(p);
-        p[0x391] = g_base[kFlagByteRva];
-    }
-    g_log("real station: settings variant %u (%s)", variant, variant == 0 ? "the radio's" : "fresh, as a TV");
+    alignas(16) uint8_t def[kParamsBytes];   // the defaults, as the TV starts from
+    memset(def, 0, sizeof def);
+    fn<ParamsInitFn>(kParamsInitRva)(def);
+    memcpy(p, params, kParamsBytes);
+    const auto put_back = [&](size_t from, size_t to) { memcpy(p + from, def + from, to - from); };
+    static const char* const kNames[] = {"", "routing hash list cleared", "+308 mode back to default",
+                                         "+396 flag 20 cleared", "+30..+160 block back to default",
+                                         "+384..+3A8 (station index, flags, player) back to default",
+                                         "all five back to default"};
+    if (variant == 1 || variant == 6) memset(p + 0x36C, 0, 4);
+    if (variant == 2 || variant == 6) put_back(0x308, 0x30C);
+    if (variant == 3 || variant == 6) p[0x396] &= ~0x20;
+    if (variant == 4 || variant == 6) put_back(0x30, 0x160);
+    if (variant == 5 || variant == 6) put_back(0x384, 0x3A8);
+    uint32_t hashes[10] = {};
+    int32_t nh = 0;
+    memcpy(&nh, static_cast<uint8_t*>(params) + 0x36C, 4);
+    if (nh > 0 && nh <= 10) memcpy(hashes, static_cast<uint8_t*>(params) + 0x344, nh * 4);
+    g_log("real station: tune-in variant %u: radio settings with %s (routing hashes %d: %08X %08X %08X, mode %u)",
+          variant, kNames[variant], nh, hashes[0], hashes[1], hashes[2],
+          *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(params) + 0x308));
     int32_t offset_ms = 0;
     memcpy(&offset_ms, p + kStartOffsetAt, 4);
     memset(p + kStartOffsetAt, 0, 4);
