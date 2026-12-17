@@ -191,7 +191,8 @@ std::vector<SongWatch> g_songs;   // under g_mx
 // beeping two-tone in a known on/off pattern into them, records the game's own output and checks if the
 // pattern is in it. Custom's own music is not fed meanwhile, so only the test sounds can be heard.
 constexpr bool kAutoTest = true;
-constexpr bool kAtRun = true;   // runs from the radio's own per-frame update (the audio job), not the plugin tick
+constexpr bool kAtRun = true;
+constexpr bool kListenOnly = true;   // runs from the radio's own per-frame update (the audio job), not the plugin tick
 std::atomic<int> g_stack_logs{0};
 void log_stack(const char* what)
 {
@@ -981,9 +982,29 @@ void at_search_main()
 {
     while (!(g_at.have_base && gcap_ok())) Sleep(500);
     Sleep(8000);
-    g_log("auto test: SEARCH starting: which of the radio's settings make Custom's stream silent "
-          "(about 5-8 minutes; stay in the car on Custom with the wheel closed)");
+    g_log(kListenOnly ? "auto test: LISTENING TEST starting (control, then part A 3 min, then part B 3 min)"
+                      : "auto test: SEARCH starting: which of the radio's settings make Custom's stream silent "
+                        "(about 5-8 minutes; stay in the car on Custom with the wheel closed)");
     if (!at_control_ok()) { g_log("auto test: the control was never heard; search stopped"); return; }
+    if (kListenOnly) {   // the search found +394..+398 (2026-12-17); now only listening tests
+        const struct { Ranges r; const char* name; } parts[2] = {
+            {{{0x394, 0x395}}, "A: the radio's settings with only +394 put back to default"},
+            {{{0x394, 0x398}}, "B: the radio's settings with +394..+397 put back to default"}};
+        for (const auto& part : parts) {
+            AtReq q;
+            q.ranges = part.r;
+            q.invert = true;
+            const double r = at_run(q);
+            g_log("auto test: part %s -> %s (match %.2f)", part.name, r >= 0.5 ? "HEARD" : "silent", r);
+            g_log("auto test: LISTEN NOW (3 minutes): part %s. Get out, walk around the car: does it stay at the car?",
+                  part.name);
+            q.hold_ms = 180000;
+            at_run(q);
+            g_log("auto test: part %s over", part.name);
+        }
+        g_log("auto test: listening tests finished");
+        return;
+    }
     if (!at_silent({{0, int(kParamsBytes)}})) {
         g_log("auto test: the radio's full settings are heard this time; nothing to search. Stopped.");
         return;
