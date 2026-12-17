@@ -195,7 +195,8 @@ std::vector<SongWatch> g_songs;   // under g_mx
 constexpr bool kAutoTest = true;
 constexpr bool kAtRun = true;
 constexpr bool kListenOnly = false;
-constexpr bool kFlagTest = true;     // route flags test: the radio's settings with request bytes +8D/+8E forced   // runs from the radio's own per-frame update (the audio job), not the plugin tick
+constexpr bool kFlagTest = false;
+constexpr bool kRouteTest = true;    // our beeps on each station route while a normal station plays     // route flags test: the radio's settings with request bytes +8D/+8E forced   // runs from the radio's own per-frame update (the audio job), not the plugin tick
 std::atomic<int> g_stack_logs{0};
 void log_stack(const char* what)
 {
@@ -508,6 +509,13 @@ void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* pa
     if (!custom) {
         const int n = g_diag.fetch_add(1);
         if (n < 30) log_player("not Custom:", player, hash);
+        if (n < 400) {
+            const uint64_t slot = rq(player + 0x78);
+            uint16_t idx = 0;
+            if (slot) rd(reinterpret_cast<uint8_t*>(slot) + 8, &idx, 2);
+            g_log("real station: song for station index %u on route %02X (+395 %02X)", idx,
+                  static_cast<uint8_t*>(params)[0x394], static_cast<uint8_t*>(params)[0x395]);
+        }
         void* r = o_create(entity, hash, handle_at, params);
         if (n < 3) {   // a normal radio song's sound and description, to compare with Custom's stream
             void* s = fn<ResolveFn>(kResolveRva)(handle_at);
@@ -759,7 +767,8 @@ struct AtReq {
     Ranges ranges;
     bool invert = false;      // true: the radio's settings with these ranges put back to fresh instead
     int hold_ms = 0;          // >0: just play it this long (for listening), no verdict
-    int f8d = -1, f8e = -1;   // >=0: force the sound request's byte +8D / +8E to this (route flags)
+    int f8d = -1, f8e = -1;
+    int route = -1;           // >=0: params+0x394 (the output route) set to this   // >=0: force the sound request's byte +8D / +8E to this (route flags)
     std::string label;
 };
 std::mutex g_rq_mx;
@@ -787,6 +796,7 @@ void at_build(const AtReq& q, uint8_t* p)
     const float zero = 0.0f;
     memcpy(p + kVolumeAt, &zero, 4);
     p[0x397] |= 8;
+    if (q.route >= 0) p[0x394] = uint8_t(q.route);
 }
 
 void* at_make_p(const uint8_t* p_in)
@@ -998,6 +1008,40 @@ void at_search_main()
                       : "auto test: SEARCH starting: which of the radio's settings make Custom's stream silent "
                         "(about 5-8 minutes; stay in the car on Custom with the wheel closed)");
     if (!at_control_ok()) { g_log("auto test: the control was never heard; search stopped"); return; }
+    if (kRouteTest) {
+        g_log("auto test: ROUTE TEST: our beeps on each station route, while you listen to a normal station");
+        struct Hit { int route; double r; };
+        std::vector<Hit> hits;
+        for (int round = 0; round < 2; ++round)
+            for (int route = 0x5B; route <= 0x6E; ++route) {
+                if (++g_tests_since_control > 10) at_control_ok();
+                AtReq q;
+                q.invert = true;   // the radio's own settings, whole, with only the route changed
+                q.route = route;
+                char lab[64];
+                std::snprintf(lab, sizeof lab, "route %02X", route);
+                q.label = lab;
+                const double r = at_run(q);
+                g_log("auto test: ROUTE round %d route %02X -> %s (match %.2f)", round + 1, route,
+                      r >= 0.5 ? "HEARD" : (r >= 0.35 ? "unclear" : "silent"), r);
+                if (r >= 0.35) hits.push_back({route, r});
+            }
+        if (!hits.empty()) {
+            const Hit best = *std::max_element(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.r < b.r; });
+            AtReq q;
+            q.invert = true;
+            q.route = best.route;
+            q.hold_ms = 120000;
+            g_log("auto test: LISTEN NOW (2 minutes): beeps on route %02X (match %.2f). Are they mixed into the station's "
+                  "music in the car? Get out: do they stay at the car?", best.route, best.r);
+            at_run(q);
+            g_log("auto test: listening over");
+        } else {
+            g_log("auto test: no route was heard");
+        }
+        g_log("auto test: route test finished");
+        return;
+    }
     if (kFlagTest) {
         struct V { int d, e; const char* name; };
         const V vs[] = {{-1, -1, "1: radio settings, nothing forced (expected silent)"},
