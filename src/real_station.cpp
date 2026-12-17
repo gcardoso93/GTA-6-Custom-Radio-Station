@@ -37,7 +37,8 @@ namespace {
 constexpr uintptr_t kCreateRva = 0x149E6E0;       // hooked
 constexpr uintptr_t kPrepareRva = 0x8404B0;       // prepare and play (sound, wave slot or null, allow load, mode)
 constexpr uintptr_t kPrepareRetRadio = 0x245BDC0; // its return address in the radio, right after the create
-constexpr uintptr_t kClockRva = 0x245AEE0;        // track player vtable [12]: per-frame clock check (hooked, auto test)
+constexpr uintptr_t kClockRva = 0x245AEE0;
+constexpr uintptr_t kRadioUpdateRva = 0x245D970;  // the radio's per-frame update (a job in the audio update; hooked, auto test)        // track player vtable [12]: per-frame clock check (hooked, auto test)
 constexpr uintptr_t kCreateRetRva = 0x245BD6D;    // its return address inside 0x245BA80
 constexpr uintptr_t kPlayerVtRva = 0x61DA120;
 constexpr uintptr_t kCreateByRefRva = 0xF29110;
@@ -82,6 +83,7 @@ const Check kChecks[] = {
     {kRbInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0x8B,0x7C,0x24,0x60,0x4C,0x89}, "ring buffer init"},
     {kStopRva, {0x56,0x48,0x83,0xEC,0x20,0x0F,0xB7,0xB1,0xD4,0x00,0x00,0x00}, "sound stop"},
     {kPrepareRva, {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x44,0x89,0xCE}, "prepare and play"},
+    {kRadioUpdateRva, {0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53}, "radio update"},
     {kClockRva, {0x56,0x48,0x83,0xEC,0x20,0x48,0x89,0xCE,0x48,0x8B,0x41,0x78}, "track player clock"},
     {kParamsInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0xC5,0xFA,0x10,0x0D,0x5A,0x3E}, "sound settings init"},
     {kTvAttachRet1 - 5, {0xE8,0xCE,0x02,0x00,0x00,0x41,0x80,0x64,0x24,0x3C,0xFD,0x48}, "TV attach call 1"},
@@ -184,7 +186,7 @@ std::vector<SongWatch> g_songs;   // under g_mx
 // beeping two-tone in a known on/off pattern into them, records the game's own output and checks if the
 // pattern is in it. Custom's own music is not fed meanwhile, so only the test sounds can be heard.
 constexpr bool kAutoTest = true;
-constexpr bool kAtRun = false;   // this build only records which thread and call chain the radio uses
+constexpr bool kAtRun = true;   // runs from the radio's own per-frame update (the audio job), not the plugin tick
 std::atomic<int> g_stack_logs{0};
 void log_stack(const char* what)
 {
@@ -815,7 +817,7 @@ void* at_make(int k)
     return s;
 }
 
-// Runs on the game's script thread, from the plugin's tick (once per frame).
+// Runs inside the radio's per-frame update (an audio job on a worker thread), right after the game's own work.
 void at_step(uint8_t* player)
 {
     if (!kAutoTest || g_at.done) return;
@@ -951,18 +953,20 @@ void at_step(uint8_t* player)
     }
 }
 
+using RadioUpdateFn = void(__fastcall*)(void* radio);
+RadioUpdateFn o_radio_update = nullptr;
+void __fastcall d_radio_update(void* radio)
+{
+    o_radio_update(radio);
+    if (kAutoTest && kAtRun && g_enabled.load()) at_step(g_at.player);
+}
 using ClockFn = uint64_t(__fastcall*)(void* player);
 ClockFn o_clock = nullptr;
 uint64_t __fastcall d_clock(void* player) { return o_clock(player); }
 
 } // namespace
 
-void real_station_tick()
-{
-    static bool once = false;
-    if (!once && g_enabled.load()) { once = true; g_log("thread: the plugin tick runs on thread %lu", GetCurrentThreadId()); }
-    if (kAutoTest && kAtRun && g_enabled.load()) at_step(g_at.player);
-}
+void real_station_tick() {}
 
 bool real_station_install(LogFn L, bool long_show, bool full_volume)
 {
@@ -1000,6 +1004,9 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
         void* pr = g_base + kPrepareRva;
         if (MH_CreateHook(pr, (void*)&d_prepare, (void**)&o_prepare) != MH_OK || MH_EnableHook(pr) != MH_OK)
             L("auto test: could not hook prepare and play (only logging is lost)");
+        void* ru = g_base + kRadioUpdateRva;
+        if (MH_CreateHook(ru, (void*)&d_radio_update, (void**)&o_radio_update) != MH_OK || MH_EnableHook(ru) != MH_OK)
+            L("auto test: could not hook the radio update (the auto test is off)");
         gcap_start(L);
     }
     std::thread(writer).detach();
