@@ -13,6 +13,7 @@
 
 #include "real_station.hpp"
 #include "game_audio.hpp"
+#include "game_capture.hpp"
 #include "wheel_inject.hpp"
 #include "wheel_probe.hpp"
 
@@ -20,6 +21,7 @@
 #include <MinHook.h>
 #include <intrin.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -33,6 +35,7 @@ namespace {
 
 // ---- game 1.0.2.1 -----------------------------------------------------------------------
 constexpr uintptr_t kCreateRva = 0x149E6E0;       // hooked
+constexpr uintptr_t kClockRva = 0x245AEE0;        // track player vtable [12]: per-frame clock check (hooked, auto test)
 constexpr uintptr_t kCreateRetRva = 0x245BD6D;    // its return address inside 0x245BA80
 constexpr uintptr_t kPlayerVtRva = 0x61DA120;
 constexpr uintptr_t kCreateByRefRva = 0xF29110;
@@ -76,6 +79,7 @@ const Check kChecks[] = {
     {kRbCtorRva, {0x48,0x89,0xC8,0x48,0xC7,0x01,0x00,0x00,0x00,0x00,0xB9,0x7F}, "ring buffer constructor"},
     {kRbInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0x8B,0x7C,0x24,0x60,0x4C,0x89}, "ring buffer init"},
     {kStopRva, {0x56,0x48,0x83,0xEC,0x20,0x0F,0xB7,0xB1,0xD4,0x00,0x00,0x00}, "sound stop"},
+    {kClockRva, {0x56,0x48,0x83,0xEC,0x20,0x48,0x89,0xCE,0x48,0x8B,0x41,0x78}, "track player clock"},
     {kParamsInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0xC5,0xFA,0x10,0x0D,0x5A,0x3E}, "sound settings init"},
     {kTvAttachRet1 - 5, {0xE8,0xCE,0x02,0x00,0x00,0x41,0x80,0x64,0x24,0x3C,0xFD,0x48}, "TV attach call 1"},
     {kTvAttachRet2 - 5, {0xE8,0x69,0x00,0x00,0x00,0x80,0xA6,0x54,0x01,0x00,0x00,0xFD}, "TV attach call 2"},
@@ -171,6 +175,50 @@ void* record_of(const void* s)
 // A few normal radio songs, to dump their records again a while after they start.
 struct SongWatch { void* handle_at; DWORD created_ms; int n; bool done; };
 std::vector<SongWatch> g_songs;   // under g_mx
+
+// ---- AUTO TEST (research build) --------------------------------------------------------
+// While you sit in a car on Custom, the plugin makes test sounds by itself (one change each), plays a
+// beeping two-tone in a known on/off pattern into them, records the game's own output and checks if the
+// pattern is in it. Custom's own music is not fed meanwhile, so only the test sounds can be heard.
+constexpr bool kAutoTest = true;
+constexpr int kAtCount = 12, kAtCycles = 3;
+constexpr uint32_t kAtSlotFrames = 12000;          // 250 ms per on/off slot
+constexpr uint32_t kAtPattern = 0xB4E29D17u;       // slot n is on when bit (n % 32) is set
+struct AutoTest {
+    // game thread only
+    bool have_base = false;
+    alignas(16) uint8_t base[0x3D0];   // Custom's radio settings, from its last sound
+    void* entity = nullptr;
+    uint8_t* player = nullptr;
+    DWORD base_ms = 0;
+    int idx = 0, cycle = 0, phase = 0;   // phase 0 idle, 1 playing, 2 gap
+    double t0 = 0;
+    void* sound = nullptr;
+    uint64_t handle = 0;
+    bool done = false, announced = false;
+    double r_sum[kAtCount] = {}, best[kAtCount] = {};
+    int heard[kAtCount] = {};
+    // shared with the writer (under g_mx)
+    void* rb = nullptr;
+    bool active = false;
+    uint64_t frames = 0;
+    std::vector<double> slot_ms;   // estimated play time of each slot's first frame
+};
+AutoTest g_at;
+const char* const kAtNames[kAtCount] = {
+    "control A: fresh settings as a TV makes them (should be heard)",
+    "control B: the radio's settings as they are (silent so far)",
+    "radio settings, mode (+308..+328) back to default",
+    "radio settings, group (+391) FF: the game picks one",
+    "radio settings, +396 bit 10 cleared (sound +7F like a radio song: 02)",
+    "radio settings, sound +7F set to 02 after creation (as a radio song)",
+    "radio settings, sound +78 set to 0A after creation (as a radio song)",
+    "radio settings, sound +7F = 02 and +78 = 0A after creation",
+    "radio settings, routing hash list cleared",
+    "radio settings, station index (+384) FFFF",
+    "radio settings, player pointer (+398) cleared",
+    "radio settings, +396 flags back to default (90)",
+};
 bool g_tv_test = true;
 void dump_sound(const char* when, Feed& f);
 
@@ -415,6 +463,13 @@ void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* pa
         return o_create(entity, hash, handle_at, params);
     }
     g_log("real station: found Custom's player by %s", how);
+    if (kAutoTest) {
+        memcpy(g_at.base, params, kParamsBytes);
+        g_at.entity = entity;
+        g_at.player = player;
+        if (!g_at.have_base) g_at.base_ms = GetTickCount();
+        g_at.have_base = true;
+    }
     if (make_stream(entity, player, handle_at, params)) return nullptr;
     g_log("real station: falling back to the hidden song for this one");
     return o_create(entity, hash, handle_at, params);
@@ -460,7 +515,35 @@ void writer()
         std::lock_guard<std::mutex> lk(g_mx);
         uint64_t slowest = ~0ull;
         bool any = false;
+        if (kAutoTest && g_at.active && g_at.rb) {   // the test pattern
+            Section sec{};
+            if (section(g_at.rb, &sec)) {
+                const int32_t want = kTargetFill - sec.fill;
+                if (want >= 4) {
+                    size_t frames = size_t(want / 4);
+                    if (frames > 4800) frames = 4800;
+                    const double now_ms = gcap_now_ms();
+                    for (size_t i = 0; i < frames; ++i) {
+                        const uint64_t n = g_at.frames + i;
+                        const uint64_t slot = n / kAtSlotFrames;
+                        if (n % kAtSlotFrames == 0) {
+                            if (g_at.slot_ms.size() <= slot) g_at.slot_ms.resize(size_t(slot) + 1, 0.0);
+                            g_at.slot_ms[size_t(slot)] = now_ms + (sec.fill / 4 + double(i)) / 48.0;
+                        }
+                        const bool on = (kAtPattern >> (slot % 32)) & 1;
+                        const double t = double(n) / 48000.0;
+                        const int16_t v = on ? int16_t(5000.0 * std::sin(6.28318530717959 * 440.0 * t) +
+                                                       4000.0 * std::sin(6.28318530717959 * 1320.0 * t))
+                                             : int16_t(0);
+                        pcm[i * 2] = pcm[i * 2 + 1] = v;
+                    }
+                    fn<RbWriteFn>(kRbWriteRva)(g_at.rb, pcm.data(), uint32_t(frames * 4), 0, 1);
+                    g_at.frames += frames;
+                }
+            }
+        }
         for (Feed& f : g_feeds) {
+            if (kAutoTest) break;   // Custom's own music is not fed during the auto test
             const bool alive = fn<ResolveFn>(kResolveRva)(&f.sound_handle) != nullptr;
             if (!alive) continue;
             any = true;
@@ -549,6 +632,190 @@ void writer()
     }
 }
 
+// The auto test's verdict for the last window: Pearson r between the recorded energy and the on/off
+// pattern, best over the delay between writing and hearing.
+void at_judge(double from, double to, double* r_out, double* lag_out, double* ratio_out)
+{
+    std::vector<EnergyBlock> blocks;
+    gcap_blocks(from, to, blocks);
+    std::vector<double> slots;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        slots = g_at.slot_ms;
+    }
+    *r_out = 0; *lag_out = 0; *ratio_out = 0;
+    if (blocks.size() < 100 || slots.size() < 8) return;
+    double best = -2, best_lag = 0, best_ratio = 0;
+    for (double lag = -200; lag <= 1500; lag += 10) {
+        double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, on_e = 0, off_e = 0;
+        int n = 0, n_on = 0, n_off = 0;
+        for (const EnergyBlock& b : blocks) {
+            const double tt = b.t_ms - lag;
+            auto it = std::upper_bound(slots.begin(), slots.end(), tt);
+            if (it == slots.begin()) continue;
+            const size_t si = size_t(it - slots.begin()) - 1;
+            if (slots[si] <= 0 || tt - slots[si] > 260) continue;
+            const double x = ((kAtPattern >> (si % 32)) & 1) ? 1.0 : 0.0;
+            const double y = std::sqrt(double(b.e));
+            sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y; ++n;
+            if (x > 0) { on_e += y; ++n_on; } else { off_e += y; ++n_off; }
+        }
+        if (n < 100 || !n_on || !n_off) continue;
+        const double vx = sxx - sx * sx / n, vy = syy - sy * sy / n;
+        if (vx <= 0 || vy <= 1e-12) continue;
+        const double r = (sxy - sx * sy / n) / std::sqrt(vx * vy);
+        if (r > best) {
+            best = r;
+            best_lag = lag;
+            best_ratio = (on_e / n_on) / std::max(1e-9, off_e / n_off);
+        }
+    }
+    *r_out = best < -1 ? 0 : best;
+    *lag_out = best_lag;
+    *ratio_out = best_ratio;
+}
+
+void* at_make(int k)
+{
+    const uint64_t table = rq(g_base + kRefTableRva);
+    uint32_t n = 0;
+    rd(g_base + kRefTableRva + 0xC, &n, 4);
+    uint64_t ref = 0;
+    fn<RefLookupFn>(kRefLookupRva)(table, n, &ref, kStreamSoundHashes[0]);
+    uint64_t ok = 0;
+    fn<RefCheckFn>(kRefCheckRva)(&ref, &ok);
+    if (!ref || uint32_t(ok) - 1u > 0xFFFFFFFCu) { g_log("auto test: stream sound not known to the game"); return nullptr; }
+    alignas(16) uint8_t p[kParamsBytes];
+    alignas(16) uint8_t def[kParamsBytes];
+    memset(def, 0, sizeof def);
+    fn<ParamsInitFn>(kParamsInitRva)(def);
+    if (k == 0) {
+        memcpy(p, def, kParamsBytes);
+        p[0x391] = g_base[kFlagByteRva];
+    } else {
+        memcpy(p, g_at.base, kParamsBytes);
+    }
+    switch (k) {
+    case 2: memcpy(p + 0x308, def + 0x308, 0x20); break;
+    case 3: p[0x391] = 0xFF; break;
+    case 4: p[0x396] &= ~0x10; break;
+    case 8: memset(p + 0x36C, 0, 4); break;
+    case 9: p[0x384] = 0xFF; p[0x385] = 0xFF; break;
+    case 10: memset(p + 0x398, 0, 8); break;
+    case 11: p[0x396] = def[0x396]; break;
+    }
+    memset(p + kStartOffsetAt, 0, 4);
+    const float zero = 0.0f;
+    memcpy(p + kVolumeAt, &zero, 4);
+    p[0x397] |= 8;
+    g_at.handle = 0;
+    if (!fn<CreateByRefFn>(kCreateByRefRva)(g_at.entity, ref, &g_at.handle, p)) {
+        g_log("auto test: #%d: the game did not create the sound", k + 1);
+        return nullptr;
+    }
+    void* s = fn<ResolveFn>(kResolveRva)(&g_at.handle);
+    void* s21 = s && sound_type(s) == 0x21 ? s : (s ? fn<FindChildFn>(kFindChildRva)(s, 0x21, true) : nullptr);
+    if (!s21) {
+        g_log("auto test: #%d: no stream part", k + 1);
+        if (s) fn<StopFn>(kStopRva)(s);
+        return nullptr;
+    }
+    uint8_t* b = static_cast<uint8_t*>(s21);
+    if (k == 5 || k == 7) b[0x7F] = 0x02;
+    if (k == 6 || k == 7) { const uint32_t a = 0x0A; memcpy(b + 0x78, &a, 4); }
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        if (!g_at.rb) g_at.rb = new_ring_buffer();
+        if (!g_at.rb) return s;
+        g_at.frames = 0;
+        g_at.slot_ms.clear();
+        g_at.active = false;
+    }
+    if (!fn<AttachFn>(kAttachRva)(s21, g_at.rb, 2, 48000)) {
+        g_log("auto test: #%d: could not attach the buffer", k + 1);
+        fn<StopFn>(kStopRva)(s);
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        g_at.active = true;
+    }
+    uint32_t w78 = 0;
+    rd(b + 0x78, &w78, 4);
+    g_log("auto test: #%d (cycle %d) playing: %s  [sound +7E/+7F %02X %02X, +78 %08X]", k + 1, g_at.cycle + 1,
+          kAtNames[k], b[0x7E], b[0x7F], w78);
+    return s;
+}
+
+// Runs on the game's radio thread, from Custom's track player's clock check (one call per frame).
+void at_step(uint8_t* player)
+{
+    if (!kAutoTest || g_at.done || !g_at.have_base || player != g_at.player) return;
+    const DWORD now = GetTickCount();
+    if (now - g_at.base_ms < 8000) return;   // let Custom settle first
+    if (!gcap_ok()) {
+        if (!g_at.announced) { g_at.announced = true; g_log("auto test: waiting for the game sound recording"); }
+        return;
+    }
+    {
+        static bool hello = false;
+        if (!hello) {
+            hello = true;
+            g_log("auto test: starting: %d test sounds, %d rounds, about 8 s each (stay in the car on Custom)",
+                  kAtCount, kAtCycles);
+        }
+    }
+    const double t = gcap_now_ms();
+    if (g_at.phase == 0) {
+        g_at.sound = at_make(g_at.idx);
+        g_at.t0 = t;
+        g_at.phase = g_at.sound ? 1 : 2;
+        return;
+    }
+    if (g_at.phase == 1 && t - g_at.t0 >= 7500) {
+        double r = 0, lag = 0, ratio = 0;
+        at_judge(g_at.t0 + 1200, g_at.t0 + 7300, &r, &lag, &ratio);
+        const char* verdict = r >= 0.45 ? "HEARD" : r >= 0.25 ? "maybe" : "silent";
+        g_log("auto test: #%d (cycle %d): %s (match %.2f at %.0f ms, beep on/off level %.2f)", g_at.idx + 1,
+              g_at.cycle + 1, verdict, r, lag, ratio);
+        g_at.r_sum[g_at.idx] += r;
+        if (r > g_at.best[g_at.idx]) g_at.best[g_at.idx] = r;
+        if (r >= 0.45) ++g_at.heard[g_at.idx];
+        {
+            std::lock_guard<std::mutex> lk(g_mx);
+            g_at.active = false;
+        }
+        void* s = fn<ResolveFn>(kResolveRva)(&g_at.handle);
+        if (s) fn<StopFn>(kStopRva)(s);
+        g_at.sound = nullptr;
+        g_at.phase = 2;
+        g_at.t0 = t;
+        return;
+    }
+    if (g_at.phase == 2 && t - g_at.t0 >= 1000) {
+        if (++g_at.idx >= kAtCount) {
+            g_at.idx = 0;
+            if (++g_at.cycle >= kAtCycles) {
+                g_at.done = true;
+                g_log("auto test: FINISHED. Summary (heard in how many of %d rounds, average match):", kAtCycles);
+                for (int k = 0; k < kAtCount; ++k)
+                    g_log("auto test:   #%d %d/%d  avg %.2f  best %.2f  %s", k + 1, g_at.heard[k], kAtCycles,
+                          g_at.r_sum[k] / kAtCycles, g_at.best[k], kAtNames[k]);
+                return;
+            }
+        }
+        g_at.phase = 0;
+    }
+}
+
+using ClockFn = uint64_t(__fastcall*)(void* player);
+ClockFn o_clock = nullptr;
+uint64_t __fastcall d_clock(void* player)
+{
+    if (kAutoTest && g_enabled.load()) at_step(static_cast<uint8_t*>(player));
+    return o_clock(player);
+}
+
 } // namespace
 
 bool real_station_install(LogFn L, bool long_show, bool full_volume)
@@ -583,6 +850,13 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
     void* at = g_base + kAttachRva;
     if (MH_CreateHook(at, (void*)&d_attach, (void**)&o_attach) != MH_OK || MH_EnableHook(at) != MH_OK)
         L("real station: TV test hook failed (the test is off)");
+    if (kAutoTest) {
+        void* ck = g_base + kClockRva;
+        if (MH_CreateHook(ck, (void*)&d_clock, (void**)&o_clock) != MH_OK || MH_EnableHook(ck) != MH_OK)
+            L("auto test: could not hook the track player clock (the auto test is off)");
+        else
+            gcap_start(L);
+    }
     std::thread(writer).detach();
     g_enabled = true;
     L("real station: PROTOTYPE on: Custom's sound will be a stream the plugin feeds (no hidden song)");
