@@ -58,6 +58,7 @@ constexpr uintptr_t kRbInitRva = 0x4EE9AE0;
 constexpr uintptr_t kPlayRva = 0x4A7A60;          // play: request bit 1 (was wrongly called "stop" before)
 constexpr uintptr_t kStopRva = 0x318010;          // stop (sound, release ms): request bit 2
 constexpr uintptr_t kParamsInitRva = 0x52B3070;
+constexpr uintptr_t kApplyReqRva = 0x520A870;     // sound vtable [12]: applies the creation request (route at request+0x8C)
 constexpr uintptr_t kFlagByteRva = 0x6D82750;      // the byte the TV and the radio put at params+0x391
 constexpr uintptr_t kTvAttachRet1 = 0x1AD03E2, kTvAttachRet2 = 0x1AD0647;   // the TV's two attach calls
 // The game's external stream sounds: the TV's, and the TV code's fallback. Tried in turn, one per new
@@ -90,6 +91,7 @@ const Check kChecks[] = {
     {kRadioUpdateRva, {0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53}, "radio update"},
     {kClockRva, {0x56,0x48,0x83,0xEC,0x20,0x48,0x89,0xCE,0x48,0x8B,0x41,0x78}, "track player clock"},
     {kParamsInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0xC5,0xFA,0x10,0x0D,0x5A,0x3E}, "sound settings init"},
+    {kApplyReqRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x28,0xF6,0x82,0x8F,0x00}, "sound request apply"},
     {kTvAttachRet1 - 5, {0xE8,0xCE,0x02,0x00,0x00,0x41,0x80,0x64,0x24,0x3C,0xFD,0x48}, "TV attach call 1"},
     {kTvAttachRet2 - 5, {0xE8,0x69,0x00,0x00,0x00,0x80,0xA6,0x54,0x01,0x00,0x00,0xFD}, "TV attach call 2"},
 };
@@ -190,7 +192,7 @@ std::vector<SongWatch> g_songs;   // under g_mx
 // While you sit in a car on Custom, the plugin makes test sounds by itself (one change each), plays a
 // beeping two-tone in a known on/off pattern into them, records the game's own output and checks if the
 // pattern is in it. Custom's own music is not fed meanwhile, so only the test sounds can be heard.
-constexpr bool kAutoTest = true;
+constexpr bool kAutoTest = false;   // route probe build: no beeps
 constexpr bool kAtRun = true;
 constexpr bool kListenOnly = true;   // runs from the radio's own per-frame update (the audio job), not the plugin tick
 std::atomic<int> g_stack_logs{0};
@@ -357,7 +359,8 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     const uint32_t kStreamSoundHash = kStreamSoundHashes[0];
     // Prototype 6: only resetting +384..+38C and +391..+397 together made it audible (still not in the
     // car). The stream path (0x4674D0) copies each of these into the sound's request; one at a time now.
-    const unsigned variant = 1 + g_try.fetch_add(1) % 8;
+    // Route probe: odd tune-ins keep the radio's route (expected silent), even ones reset +394 (heard, 2D).
+    const unsigned variant = (g_try.fetch_add(1) % 2) ? 6u : 0u;
     fn<RefLookupFn>(kRefLookupRva)(table, n, &ref, kStreamSoundHash);
     g_log("real station: trying stream sound %08X (ref %llX)", kStreamSoundHash, (unsigned long long)ref);
     uint64_t ok = 0;
@@ -373,7 +376,7 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     fn<ParamsInitFn>(kParamsInitRva)(def);
     memcpy(p, params, kParamsBytes);
     const auto put_back = [&](size_t from, size_t to) { memcpy(p + from, def + from, to - from); };
-    static const char* const kNames[] = {"",
+    static const char* const kNames[] = {"nothing changed (radio route kept, expected silent)",
                                          "+384 word (station index) back to default",
                                          "+386..+388 back to default",
                                          "+388 float back to default",
@@ -1031,6 +1034,70 @@ void at_search_main()
     g_log("auto test: listening test over. Search finished.");
 }
 
+// ---- ROUTE PROBE: which sounds the game puts on which output route ---------------------
+// 0x520A870 (every sound's request apply) settles request+0x8C & 0x7F: the request's own value, or the
+// sound type's default. The radio asks for 0x5B + station slot ("station N in the car"). Logged: every new
+// (class, type, route, parent type) combination once, every sound on a radio route (limited), memory of the
+// first two of each radio-route kind, and a count table each minute.
+constexpr bool kRouteProbe = true;
+using ApplyReqFn = uint64_t(__fastcall*)(void* sound, uint8_t* req, void* local, void* a4);
+ApplyReqFn o_apply = nullptr;
+struct RouteKey { uint32_t vt; int type; uint8_t route; int ptype; uint32_t n; uint32_t dumps; };
+std::mutex g_rmx;
+std::vector<RouteKey> g_routes;   // under g_rmx
+std::atomic<int> g_route_lines{0};
+std::atomic<DWORD> g_route_sum{0};
+bool radio_route(uint8_t r) { return r >= 0x5B && r <= 0x72; }
+uint64_t __fastcall d_apply(void* sound, uint8_t* req, void* local, void* a4)
+{
+    const uint64_t r = o_apply(sound, req, local, a4);
+    uint8_t rq8[4] = {};
+    if (!sound || !rd(req + 0x8C, rq8, 4)) return r;
+    const uint8_t route = rq8[0] & 0x7F;
+    const uint32_t vt = uint32_t(uintptr_t(rq(sound)) - uintptr_t(g_base));
+    const int type = sound_type(sound);
+    void* parent = reinterpret_cast<void*>(rq(static_cast<uint8_t*>(sound) + 0x78));
+    const int ptype = sound_type(parent);
+    const bool radio = radio_route(route);
+    bool first = false, dump = false;
+    uint32_t n = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_rmx);
+        RouteKey* k = nullptr;
+        for (RouteKey& x : g_routes)
+            if (x.vt == vt && x.type == type && x.route == route && x.ptype == ptype) { k = &x; break; }
+        if (!k && g_routes.size() < 400) { g_routes.push_back({vt, type, route, ptype, 0, 0}); k = &g_routes.back(); first = true; }
+        if (k) { n = ++k->n; if (radio && k->dumps < 2) { ++k->dumps; dump = true; } }
+    }
+    uint8_t b7e[2] = {};
+    rd(static_cast<uint8_t*>(sound) + 0x7E, b7e, 2);
+    if (first || (radio && g_route_lines.fetch_add(1) < 400))
+        g_log("route: %s sound %p class %X type %d route %02X%s (req 8C..8F %02X %02X %02X %02X, +7E %02X +7F %02X) "
+              "+78 %p (type %d), #%u",
+              first ? "NEW" : "radio", sound, vt, type, route, radio ? " RADIO" : "", rq8[0], rq8[1], rq8[2], rq8[3],
+              b7e[0], b7e[1], parent, ptype, n);
+    if (dump) {
+        char tag[64];
+        std::snprintf(tag, sizeof tag, "route sound %X type %d route %02X", vt, type, route);
+        dump_bytes(tag, sound, 0x140);
+        std::snprintf(tag, sizeof tag, "route request %X type %d", vt, type);
+        dump_bytes(tag, req, 0xA0);
+        std::snprintf(tag, sizeof tag, "route meta %X type %d", vt, type);
+        dump_bytes(tag, reinterpret_cast<void*>(rq(static_cast<uint8_t*>(sound) + 0x18)), 0x80);
+    }
+    const DWORD now = GetTickCount();
+    DWORD last = g_route_sum.load();
+    if (now - last > 60000 && g_route_sum.compare_exchange_strong(last, now)) {
+        std::vector<RouteKey> copy;
+        { std::lock_guard<std::mutex> lk(g_rmx); copy = g_routes; }
+        g_log("route: table (%zu kinds)", copy.size());
+        for (const RouteKey& x : copy)
+            g_log("route:   class %X type %d route %02X%s parent type %d: %u", x.vt, x.type, x.route,
+                  radio_route(x.route) ? " RADIO" : "", x.ptype, x.n);
+    }
+    return r;
+}
+
 using RadioUpdateFn = void(__fastcall*)(void* radio);
 RadioUpdateFn o_radio_update = nullptr;
 void __fastcall d_radio_update(void* radio)
@@ -1087,6 +1154,14 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
             L("auto test: could not hook the radio update (the auto test is off)");
         gcap_start(L);
         std::thread(at_search_main).detach();
+    }
+    if (kRouteProbe) {
+        void* ap = g_base + kApplyReqRva;
+        g_route_sum = GetTickCount();
+        if (MH_CreateHook(ap, (void*)&d_apply, (void**)&o_apply) != MH_OK || MH_EnableHook(ap) != MH_OK)
+            L("route probe: could not hook the request apply (probe off)");
+        else
+            L("route probe: on");
     }
     std::thread(writer).detach();
     g_enabled = true;
