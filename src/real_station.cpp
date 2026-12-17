@@ -192,9 +192,10 @@ std::vector<SongWatch> g_songs;   // under g_mx
 // While you sit in a car on Custom, the plugin makes test sounds by itself (one change each), plays a
 // beeping two-tone in a known on/off pattern into them, records the game's own output and checks if the
 // pattern is in it. Custom's own music is not fed meanwhile, so only the test sounds can be heard.
-constexpr bool kAutoTest = false;   // route probe build: no beeps
+constexpr bool kAutoTest = true;
 constexpr bool kAtRun = true;
-constexpr bool kListenOnly = true;   // runs from the radio's own per-frame update (the audio job), not the plugin tick
+constexpr bool kListenOnly = false;
+constexpr bool kFlagTest = true;     // route flags test: the radio's settings with request bytes +8D/+8E forced   // runs from the radio's own per-frame update (the audio job), not the plugin tick
 std::atomic<int> g_stack_logs{0};
 void log_stack(const char* what)
 {
@@ -758,6 +759,7 @@ struct AtReq {
     Ranges ranges;
     bool invert = false;      // true: the radio's settings with these ranges put back to fresh instead
     int hold_ms = 0;          // >0: just play it this long (for listening), no verdict
+    int f8d = -1, f8e = -1;   // >=0: force the sound request's byte +8D / +8E to this (route flags)
     std::string label;
 };
 std::mutex g_rq_mx;
@@ -766,6 +768,8 @@ bool g_rq_pending = false, g_rq_done = false;
 AtReq g_rq;
 double g_rq_r = 0;
 
+thread_local int t_f8d = -1, t_f8e = -1;
+thread_local bool t_ours = false;   // inside our own test sound's create
 void at_build(const AtReq& q, uint8_t* p)
 {
     alignas(16) uint8_t fresh[kParamsBytes];
@@ -798,7 +802,10 @@ void* at_make_p(const uint8_t* p_in)
     alignas(16) uint8_t p[kParamsBytes];
     memcpy(p, p_in, kParamsBytes);
     g_at.handle = 0;
-    if (!fn<CreateByRefFn>(kCreateByRefRva)(g_at.entity, ref, &g_at.handle, p)) {
+    t_ours = true;
+    const bool made_ok = fn<CreateByRefFn>(kCreateByRefRva)(g_at.entity, ref, &g_at.handle, p);
+    t_ours = false;
+    if (!made_ok) {
         g_log("auto test: the game did not create the sound");
         return nullptr;
     }
@@ -849,6 +856,8 @@ void at_step(uint8_t*)
         }
         alignas(16) uint8_t p[kParamsBytes];
         at_build(q, p);
+        t_f8d = q.f8d;
+        t_f8e = q.f8e;
         g_at.hold = q.hold_ms;
         g_at.sound = at_make_p(p);
         g_at.t0 = t;
@@ -989,6 +998,45 @@ void at_search_main()
                       : "auto test: SEARCH starting: which of the radio's settings make Custom's stream silent "
                         "(about 5-8 minutes; stay in the car on Custom with the wheel closed)");
     if (!at_control_ok()) { g_log("auto test: the control was never heard; search stopped"); return; }
+    if (kFlagTest) {
+        struct V { int d, e; const char* name; };
+        const V vs[] = {{-1, -1, "1: radio settings, nothing forced (expected silent)"},
+                        {0x80, 0x0A, "2: radio settings + flags 80/0A (as radio songs)"},
+                        {0x40, 0x05, "3: radio settings + flags 40/05 (as the TV's stream)"},
+                        {0x80, -1, "4: radio settings + 8D=80 only"},
+                        {-1, 0x0A, "5: radio settings + 8E=0A only"},
+                        {0x40, -1, "6: radio settings + 8D=40 only"},
+                        {-1, 0x05, "7: radio settings + 8E=05 only"}};
+        int heard_first = -1;
+        for (int round = 0; round < 2; ++round)
+            for (int i = 0; i < int(sizeof vs / sizeof vs[0]); ++i) {
+                if (++g_tests_since_control > 6) at_control_ok();
+                AtReq q;
+                q.invert = true;   // no ranges: the radio's own settings, whole
+                q.f8d = vs[i].d;
+                q.f8e = vs[i].e;
+                q.label = vs[i].name;
+                const double r = at_run(q);
+                g_log("auto test: FLAGS round %d variant %s -> %s (match %.2f)", round + 1, vs[i].name,
+                      r >= 0.5 ? "HEARD" : (r >= 0.42 ? "unclear" : "silent"), r);
+                if (r >= 0.5 && heard_first < 0 && i > 0) heard_first = i;
+            }
+        if (heard_first > 0) {
+            AtReq q;
+            q.invert = true;
+            q.f8d = vs[heard_first].d;
+            q.f8e = vs[heard_first].e;
+            q.hold_ms = 180000;
+            g_log("auto test: LISTEN NOW (3 minutes): variant %s. Get out, walk around the car: does it stay at the car?",
+                  vs[heard_first].name);
+            at_run(q);
+            g_log("auto test: listening over");
+        } else {
+            g_log("auto test: no forced variant was heard");
+        }
+        g_log("auto test: flags test finished");
+        return;
+    }
     if (kListenOnly) {   // the search found +394..+398 (2026-12-17); now only listening tests
         const struct { Ranges r; const char* name; } parts[2] = {
             {{{0x394, 0x395}}, "A: the radio's settings with only +394 put back to default"},
@@ -1050,7 +1098,20 @@ std::atomic<DWORD> g_route_sum{0};
 bool radio_route(uint8_t r) { return r >= 0x5B && r <= 0x72; }
 uint64_t __fastcall d_apply(void* sound, uint8_t* req, void* local, void* a4)
 {
+    if (t_ours && sound && req) {   // our test sound: force the route flags before and after the game's apply
+        if (t_f8d >= 0) req[0x8D] = uint8_t(t_f8d);
+        if (t_f8e >= 0) req[0x8E] = uint8_t(t_f8e);
+    }
     const uint64_t r = o_apply(sound, req, local, a4);
+    if (t_ours && sound && req) {
+        uint8_t before[4] = {};
+        rd(req + 0x8C, before, 4);
+        if (t_f8d >= 0) req[0x8D] = uint8_t(t_f8d);
+        if (t_f8e >= 0) req[0x8E] = uint8_t(t_f8e);
+        g_log("route: OURS sound %p class %X type %d: after apply 8C..8F %02X %02X %02X %02X%s", sound,
+              unsigned(uintptr_t(rq(sound)) - uintptr_t(g_base)), sound_type(sound), before[0], before[1], before[2],
+              before[3], (t_f8d >= 0 || t_f8e >= 0) ? " (forced back)" : "");
+    }
     uint8_t rq8[4] = {};
     if (!sound || !rd(req + 0x8C, rq8, 4)) return r;
     const uint8_t route = rq8[0] & 0x7F;
@@ -1071,7 +1132,7 @@ uint64_t __fastcall d_apply(void* sound, uint8_t* req, void* local, void* a4)
     }
     uint8_t b7e[2] = {};
     rd(static_cast<uint8_t*>(sound) + 0x7E, b7e, 2);
-    if (first || (radio && g_route_lines.fetch_add(1) < 400))
+    if (first || (radio && g_route_lines.fetch_add(1) < 60))
         g_log("route: %s sound %p class %X type %d route %02X%s (req 8C..8F %02X %02X %02X %02X, +7E %02X +7F %02X) "
               "+78 %p (type %d), #%u",
               first ? "NEW" : "radio", sound, vt, type, route, radio ? " RADIO" : "", rq8[0], rq8[1], rq8[2], rq8[3],
