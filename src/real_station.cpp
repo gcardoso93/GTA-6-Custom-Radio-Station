@@ -48,7 +48,10 @@ constexpr uintptr_t kAllocRva = 0x4F97130;
 constexpr uintptr_t kRbCtorRva = 0x4EE9870;
 constexpr uintptr_t kRbInitRva = 0x4EE9AE0;
 constexpr uintptr_t kStopRva = 0x4A7A60;
-constexpr uint32_t kStreamSoundHash = 0xEEA3A4FDu; // the TV's external stream sound
+// The game's external stream sounds: the TV's, and the TV code's fallback. Tried in turn, one per new
+// Custom sound (each retune), to find one that is heard.
+constexpr uint32_t kStreamSoundHashes[2] = {0xEEA3A4FDu, 0x36E3A96Bu};
+std::atomic<unsigned> g_try{0};
 constexpr uint32_t kRbBytes = 96000;               // 0.5 s of 48 kHz stereo 16-bit
 constexpr size_t kParamsBytes = 0x3D0;
 constexpr size_t kStartOffsetAt = 0x2F0;           // params+0x30 (sub-struct) +0x2C0: start offset, ms
@@ -134,6 +137,24 @@ std::mutex g_mx;
 std::vector<Feed> g_feeds;
 void dump_sound(const char* when, Feed& f);
 
+void dump_bytes(const char* tag, const void* p, size_t n)
+{
+    uint8_t b[0x400];
+    if (n > sizeof b) n = sizeof b;
+    if (!p || !rd(p, b, n)) { g_log("real station: %s %p unreadable", tag, p); return; }
+    g_log("real station: %s at %p", tag, p);
+    for (size_t o = 0; o < n; o += 32) {
+        char line[220];
+        int k = std::snprintf(line, sizeof line, "real station: %s +%03zX:", tag, o);
+        for (size_t i = o; i < o + 32 && i < n; i += 4) {
+            uint32_t d = 0;
+            memcpy(&d, b + i, (n - i) < 4 ? (n - i) : 4);
+            k += std::snprintf(line + k, sizeof line - k, " %08X", d);
+        }
+        g_log("%s", line);
+    }
+}
+
 void* new_ring_buffer()
 {
     void* buf = fn<AllocAlignedFn>(kAllocAlignedRva)(0x10, kRbBytes);
@@ -185,7 +206,9 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     uint32_t n = 0;
     rd(g_base + kRefTableRva + 0xC, &n, 4);
     uint64_t ref = 0;
+    const uint32_t kStreamSoundHash = kStreamSoundHashes[g_try.fetch_add(1) % 2];
     fn<RefLookupFn>(kRefLookupRva)(table, n, &ref, kStreamSoundHash);
+    g_log("real station: trying stream sound %08X (ref %llX)", kStreamSoundHash, (unsigned long long)ref);
     uint64_t ok = 0;
     fn<RefCheckFn>(kRefCheckRva)(&ref, &ok);
     if (!ref || uint32_t(ok) - 1u > 0xFFFFFFFCu) {   // as the TV: valid when 1..0xFFFFFFFD
@@ -247,6 +270,8 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     f->last_fill = 0;
     g_log("real station: settings flags +397 were %02X (now %02X)", flags397, flags397 | 8);
     dump_sound("new", *f);
+    dump_bytes("stream meta", reinterpret_cast<void*>(rq(static_cast<uint8_t*>(s) + 0x18)), 0x100);
+    dump_bytes("custom params", params, kParamsBytes);
     int32_t refs = 0;
     rd(static_cast<uint8_t*>(f->rb) + 0x58, &refs, 4);
     g_log("real station: Custom's sound #%u is a stream: sound %p (type %d), stream part %p, ring buffer %p "
@@ -266,8 +291,20 @@ void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* pa
     const char* how = nullptr;
     const bool custom = is_custom(player, &how);
     if (!custom) {
-        if (g_diag.fetch_add(1) < 30) log_player("not Custom:", player, hash);
-        return o_create(entity, hash, handle_at, params);
+        const int n = g_diag.fetch_add(1);
+        if (n < 30) log_player("not Custom:", player, hash);
+        void* r = o_create(entity, hash, handle_at, params);
+        if (n < 3) {   // a normal radio song's sound and description, to compare with Custom's stream
+            void* s = fn<ResolveFn>(kResolveRva)(handle_at);
+            char tag[48];
+            std::snprintf(tag, sizeof tag, "radio song %d", n + 1);
+            dump_bytes(tag, s, 0x120);
+            std::snprintf(tag, sizeof tag, "radio song %d meta", n + 1);
+            dump_bytes(tag, s ? reinterpret_cast<void*>(rq(static_cast<uint8_t*>(s) + 0x18)) : nullptr, 0x100);
+            std::snprintf(tag, sizeof tag, "radio song %d params", n + 1);
+            dump_bytes(tag, params, kParamsBytes);
+        }
+        return r;
     }
     log_player(second ? "Custom (second sound):" : "Custom:", player, hash);
     if (second) {
