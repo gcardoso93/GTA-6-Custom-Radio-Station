@@ -196,7 +196,9 @@ struct AutoTest {
     void* radio_slot = nullptr;   // the wave slot the radio prepares Custom's sound with
     DWORD base_ms = 0;
     int idx = 0, cycle = 0, phase = 0;   // phase 0 idle, 1 playing, 2 gap
-    double t0 = 0;
+    double t0 = 0, last_stop = 0;
+    int stops = 0, leftovers = 0;
+    bool warm = false;
     void* sound = nullptr;
     uint64_t handle = 0;
     bool done = false, announced = false;
@@ -750,7 +752,7 @@ void* at_make(int k)
     if (k == 6 || k == 7) { const uint32_t a = 0x0A; memcpy(b + 0x78, &a, 4); }
     {
         std::lock_guard<std::mutex> lk(g_mx);
-        if (!g_at.rb) g_at.rb = new_ring_buffer();
+        g_at.rb = new_ring_buffer();   // a fresh one each time: a sound that outlives its test can't share it
         if (!g_at.rb) return s;
         g_at.frames = 0;
         g_at.slot_ms.clear();
@@ -810,6 +812,21 @@ void at_step(uint8_t* player)
         double r = 0, lag = 0, ratio = 0;
         at_judge(g_at.t0 + 1200, g_at.t0 + 7300, &r, &lag, &ratio);
         const char* verdict = r >= 0.45 ? "HEARD" : r >= 0.25 ? "maybe" : "silent";
+        if (!g_at.warm) {   // the very first test sound only warms up; its result is not counted
+            g_at.warm = true;
+            g_log("auto test: warm-up done (%s, match %.2f); now the real tests", verdict, r);
+            {
+                std::lock_guard<std::mutex> lk(g_mx);
+                g_at.active = false;
+            }
+            void* ws = fn<ResolveFn>(kResolveRva)(&g_at.handle);
+            if (ws) fn<StopFn>(kStopRva)(ws);
+            g_at.phase = 2;
+            g_at.t0 = t;
+            g_at.stops = 1;
+            g_at.idx = -1;   // the next one is #1 again
+            return;
+        }
         g_log("auto test: #%d (cycle %d): %s (match %.2f at %.0f ms, beep on/off level %.2f)", g_at.idx + 1,
               g_at.cycle + 1, verdict, r, lag, ratio);
         g_at.r_sum[g_at.idx] += r;
@@ -824,14 +841,29 @@ void at_step(uint8_t* player)
         g_at.sound = nullptr;
         g_at.phase = 2;
         g_at.t0 = t;
+        g_at.stops = 1;
         return;
     }
-    if (g_at.phase == 2 && t - g_at.t0 >= 1000) {
+    if (g_at.phase == 2) {   // stop again every 100 ms until the game has let the sound go
+        void* s = fn<ResolveFn>(kResolveRva)(&g_at.handle);
+        if (s && t - g_at.last_stop >= 100) {
+            fn<StopFn>(kStopRva)(s);
+            g_at.last_stop = t;
+            ++g_at.stops;
+        }
+        if (s && t - g_at.t0 < 5000) return;
+        if (!s && t - g_at.t0 < 800) return;
+        g_log("auto test: #%d %s after %d stop request(s), %.0f ms", g_at.idx + 1,
+              s ? "is STILL ALIVE (given up)" : "has ended", g_at.stops, t - g_at.t0);
+        if (s) ++g_at.leftovers;
+    }
+    if (g_at.phase == 2) {
         if (++g_at.idx >= kAtCount) {
             g_at.idx = 0;
             if (++g_at.cycle >= kAtCycles) {
                 g_at.done = true;
-                g_log("auto test: FINISHED. Summary (heard in how many of %d rounds, average match):", kAtCycles);
+                g_log("auto test: FINISHED. %d test sound(s) would not stop. Summary (heard in how many of %d rounds, "
+                      "average match):", g_at.leftovers, kAtCycles);
                 for (int k = 0; k < kAtCount; ++k)
                     g_log("auto test:   #%d %d/%d  avg %.2f  best %.2f  %s", k + 1, g_at.heard[k], kAtCycles,
                           g_at.r_sum[k] / kAtCycles, g_at.best[k], kAtNames[k]);
