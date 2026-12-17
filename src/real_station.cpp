@@ -244,9 +244,9 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     rd(g_base + kRefTableRva + 0xC, &n, 4);
     uint64_t ref = 0;
     const uint32_t kStreamSoundHash = kStreamSoundHashes[0];
-    // Prototype 5: resetting the +30..+160 block, or the +384..+3A8 block, made it audible (but not in
-    // the car). Now one field at a time inside those two blocks, to find the exact one.
-    const unsigned variant = 1 + g_try.fetch_add(1) % 7;
+    // Prototype 6: only resetting +384..+38C and +391..+397 together made it audible (still not in the
+    // car). The stream path (0x4674D0) copies each of these into the sound's request; one at a time now.
+    const unsigned variant = 1 + g_try.fetch_add(1) % 8;
     fn<RefLookupFn>(kRefLookupRva)(table, n, &ref, kStreamSoundHash);
     g_log("real station: trying stream sound %08X (ref %llX)", kStreamSoundHash, (unsigned long long)ref);
     uint64_t ok = 0;
@@ -263,25 +263,33 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     memcpy(p, params, kParamsBytes);
     const auto put_back = [&](size_t from, size_t to) { memcpy(p + from, def + from, to - from); };
     static const char* const kNames[] = {"",
-                                         "+30..+40 (the time copied into the sound) zeroed",
-                                         "+140..+160 back to default",
-                                         "+390 byte back to default",
-                                         "+38C float and +397 byte back to default",
-                                         "+398..+3A8 (player, +3A0 double) back to default",
-                                         "+384..+38C and +391..+397 (station index, flags) back to default",
-                                         "+40..+140 back to default"};
+                                         "+384 word (station index) back to default",
+                                         "+386..+388 back to default",
+                                         "+388 float back to default",
+                                         "+391 byte (sound group) back to default",
+                                         "+392..+394 bytes back to default",
+                                         "+394 byte back to default",
+                                         "+395 byte back to default",
+                                         "+396 byte (flags) back to default"};
     switch (variant) {
-    case 1: memset(p + 0x30, 0, 0x10); break;
-    case 2: put_back(0x140, 0x160); break;
-    case 3: put_back(0x390, 0x391); break;
-    case 4: put_back(0x38C, 0x390); put_back(0x397, 0x398); break;
-    case 5: put_back(0x398, 0x3A8); break;
-    case 6: put_back(0x384, 0x38C); put_back(0x391, 0x397); break;
-    case 7: put_back(0x40, 0x140); break;
+    case 1: put_back(0x384, 0x386); break;
+    case 2: put_back(0x386, 0x388); break;
+    case 3: put_back(0x388, 0x38C); break;
+    case 4: put_back(0x391, 0x392); break;
+    case 5: put_back(0x392, 0x394); break;
+    case 6: put_back(0x394, 0x395); break;
+    case 7: put_back(0x395, 0x396); break;
+    case 8: put_back(0x396, 0x397); break;
     }
-    g_log("real station: defaults +30: %016llX +140: %08X +390: %02X +38C: %08X +397: %02X +398: %016llX",
-          *reinterpret_cast<unsigned long long*>(def + 0x30), *reinterpret_cast<uint32_t*>(def + 0x140), def[0x390],
-          *reinterpret_cast<uint32_t*>(def + 0x38C), def[0x397], *reinterpret_cast<unsigned long long*>(def + 0x398));
+    {
+        char a[80], b[80];
+        int ka = 0, kb = 0;
+        for (size_t o = 0x384; o < 0x398; ++o) {
+            ka += std::snprintf(a + ka, sizeof a - ka, "%02X", static_cast<uint8_t*>(params)[o]);
+            kb += std::snprintf(b + kb, sizeof b - kb, "%02X", def[o]);
+        }
+        g_log("real station: +384..+397 radio %s, default %s", a, b);
+    }
     uint32_t hashes[10] = {};
     int32_t nh = 0;
     memcpy(&nh, static_cast<uint8_t*>(params) + 0x36C, 4);
