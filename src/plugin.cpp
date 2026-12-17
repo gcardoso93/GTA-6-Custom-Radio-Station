@@ -33,6 +33,7 @@
 #include <objbase.h>
 #include <shobjidl.h>
 #include "radio_volume_hook.hpp"
+#include "station_probe.hpp"
 #include "radio_objects.hpp"
 #include "game_audio.hpp"
 #include "ds_pad.hpp"
@@ -3358,6 +3359,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info)
     if (g_cfg.media_slider >= 0 && g_cfg.media_slider < 6)
         fm::radio_volume_hook_install(&logf, fm::kSliderVars[g_cfg.media_slider]);
     if (g_cfg.wheel_mode && (g_cfg.play_from_radios || g_game_sound)) fm::radio_objects_install(&logf);
+    fm::station_probe_install(&logf, g_dir);   // research build only: read-only probe
     logf("custom-radio: remembered: last choice %s", g_last_custom ? "Custom" : "another station");
     g_engine_started = true;
 
