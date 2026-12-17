@@ -247,6 +247,15 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     // Prototype 5: resetting the +30..+160 block, or the +384..+3A8 block, made it audible (but not in
     // the car). Now one field at a time inside those two blocks, to find the exact one.
     const unsigned variant = 1 + g_try.fetch_add(1) % 7;
+    fn<RefLookupFn>(kRefLookupRva)(table, n, &ref, kStreamSoundHash);
+    g_log("real station: trying stream sound %08X (ref %llX)", kStreamSoundHash, (unsigned long long)ref);
+    uint64_t ok = 0;
+    fn<RefCheckFn>(kRefCheckRva)(&ref, &ok);
+    if (!ref || uint32_t(ok) - 1u > 0xFFFFFFFCu) {   // as the TV: valid when 1..0xFFFFFFFD
+        g_log("real station: the stream sound %08X is not known to the game (ref %llX, check %llX)", kStreamSoundHash,
+              (unsigned long long)ref, (unsigned long long)ok);
+        return false;
+    }
     alignas(16) uint8_t p[kParamsBytes];
     alignas(16) uint8_t def[kParamsBytes];   // the defaults, as the TV starts from
     memset(def, 0, sizeof def);
