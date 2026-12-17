@@ -184,6 +184,25 @@ std::vector<SongWatch> g_songs;   // under g_mx
 // beeping two-tone in a known on/off pattern into them, records the game's own output and checks if the
 // pattern is in it. Custom's own music is not fed meanwhile, so only the test sounds can be heard.
 constexpr bool kAutoTest = true;
+constexpr bool kAtRun = false;   // this build only records which thread and call chain the radio uses
+std::atomic<int> g_stack_logs{0};
+void log_stack(const char* what)
+{
+    if (g_stack_logs.fetch_add(1) >= 12) return;
+    void* frames[24] = {};
+    const USHORT n = RtlCaptureStackBackTrace(1, 24, frames, nullptr);
+    char line[700];
+    int k = std::snprintf(line, sizeof line, "thread: %s on thread %lu, callers:", what, GetCurrentThreadId());
+    for (USHORT i = 0; i < n && k < int(sizeof line) - 24; ++i) {
+        const uintptr_t a = uintptr_t(frames[i]);
+        const uintptr_t b = uintptr_t(g_base);
+        if (a >= b && a < b + 0x10000000)
+            k += std::snprintf(line + k, sizeof line - k, " game+%llX", (unsigned long long)(a - b));
+        else
+            k += std::snprintf(line + k, sizeof line - k, " %p", frames[i]);
+    }
+    g_log("%s", line);
+}
 constexpr int kAtCount = 14, kAtCycles = 3;
 constexpr uint32_t kAtSlotFrames = 12000;          // 250 ms per on/off slot
 constexpr uint32_t kAtPattern = 0xB4E29D17u;       // slot n is on when bit (n % 32) is set
@@ -471,6 +490,7 @@ void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* pa
     if (rq(player) != uint64_t(uintptr_t(g_base + kPlayerVtRva))) return o_create(entity, hash, handle_at, params);
     const char* how = nullptr;
     const bool custom = is_custom(player, &how);
+    log_stack(custom ? "radio creates Custom's sound" : "radio creates a song sound");
     if (!custom) {
         const int n = g_diag.fetch_add(1);
         if (n < 30) log_player("not Custom:", player, hash);
@@ -939,7 +959,9 @@ uint64_t __fastcall d_clock(void* player) { return o_clock(player); }
 
 void real_station_tick()
 {
-    if (kAutoTest && g_enabled.load()) at_step(g_at.player);
+    static bool once = false;
+    if (!once && g_enabled.load()) { once = true; g_log("thread: the plugin tick runs on thread %lu", GetCurrentThreadId()); }
+    if (kAutoTest && kAtRun && g_enabled.load()) at_step(g_at.player);
 }
 
 bool real_station_install(LogFn L, bool long_show, bool full_volume)
