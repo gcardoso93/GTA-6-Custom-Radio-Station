@@ -1007,39 +1007,51 @@ void at_search_main()
     g_log(kListenOnly ? "auto test: LISTENING TEST starting (control, then part A 3 min, then part B 3 min)"
                       : "auto test: SEARCH starting: which of the radio's settings make Custom's stream silent "
                         "(about 5-8 minutes; stay in the car on Custom with the wheel closed)");
-    if (!at_control_ok()) { g_log("auto test: the control was never heard; search stopped"); return; }
+    if (!kRouteTest && !at_control_ok()) { g_log("auto test: the control was never heard; search stopped"); return; }
     if (kRouteTest) {
-        g_log("auto test: ROUTE TEST: our beeps on each station route, while you listen to a normal station");
-        struct Hit { int route; double r; };
-        std::vector<Hit> hits;
-        for (int round = 0; round < 2; ++round)
-            for (int route = 0x5B; route <= 0x6E; ++route) {
-                if (++g_tests_since_control > 10) at_control_ok();
+        g_log("auto test: ROUTE TEST 2: our beeps on the radio's 5 channels (5E..62) while a normal station plays");
+        constexpr int kFirst = 0x5E, kLast = 0x62, kN = kLast - kFirst + 1;
+        double sum[kN] = {}, ctl = 0;
+        int cnt[kN] = {}, nctl = 0;
+        for (int round = 0; round < 4; ++round) {
+            AtReq c;
+            c.label = "control (fresh TV settings, follows you)";
+            const double rc = at_run(c);
+            ctl += rc < 0 ? 0 : rc;
+            ++nctl;
+            g_log("auto test: ROUTE round %d control -> match %.2f", round + 1, rc);
+            for (int k = 0; k < kN; ++k) {
+                const int i = (k + round * 2) % kN;   // a different order each round
                 AtReq q;
                 q.invert = true;   // the radio's own settings, whole, with only the route changed
-                q.route = route;
+                q.route = kFirst + i;
                 char lab[64];
-                std::snprintf(lab, sizeof lab, "route %02X", route);
+                std::snprintf(lab, sizeof lab, "route %02X", kFirst + i);
                 q.label = lab;
                 const double r = at_run(q);
-                g_log("auto test: ROUTE round %d route %02X -> %s (match %.2f)", round + 1, route,
-                      r >= 0.5 ? "HEARD" : (r >= 0.35 ? "unclear" : "silent"), r);
-                if (r >= 0.35) hits.push_back({route, r});
+                sum[i] += r < 0 ? 0 : r;
+                ++cnt[i];
+                g_log("auto test: ROUTE round %d route %02X -> match %.2f", round + 1, kFirst + i, r);
             }
-        if (!hits.empty()) {
-            const Hit best = *std::max_element(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.r < b.r; });
+        }
+        g_log("auto test: ROUTE averages: control %.2f", ctl / (nctl ? nctl : 1));
+        int best = 0;
+        for (int i = 0; i < kN; ++i) {
+            g_log("auto test: ROUTE average route %02X: %.2f", kFirst + i, sum[i] / (cnt[i] ? cnt[i] : 1));
+            if (sum[i] / cnt[i] > sum[best] / cnt[best]) best = i;
+        }
+        g_log("auto test: LISTENING TOUR: each channel 25 s, 10 s quiet between. Listen in the car, then get out.");
+        for (int i = 0; i < kN; ++i) {
             AtReq q;
             q.invert = true;
-            q.route = best.route;
-            q.hold_ms = 120000;
-            g_log("auto test: LISTEN NOW (2 minutes): beeps on route %02X (match %.2f). Are they mixed into the station's "
-                  "music in the car? Get out: do they stay at the car?", best.route, best.r);
+            q.route = kFirst + i;
+            q.hold_ms = 25000;
+            g_log("auto test: TOUR channel %02X playing now (25 s)", kFirst + i);
             at_run(q);
-            g_log("auto test: listening over");
-        } else {
-            g_log("auto test: no route was heard");
+            g_log("auto test: TOUR channel %02X over", kFirst + i);
+            Sleep(10000);
         }
-        g_log("auto test: route test finished");
+        g_log("auto test: route test finished (best channel by average %02X)", kFirst + best);
         return;
     }
     if (kFlagTest) {
