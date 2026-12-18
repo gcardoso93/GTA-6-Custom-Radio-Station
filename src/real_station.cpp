@@ -1585,6 +1585,11 @@ void own_decoder_init()
 }
 constexpr uint32_t kOwnAsset = 0xFF7E;      // Custom's own song number (no game song uses it)
 constexpr uint32_t kOwnHash = 0x5C0570DEu;  // Custom's own sound name
+// own_rec2: Custom's own wave name. The game's names keep flags in the top 3 bits (The Vault's wave 69B3F224, its
+// stream 29B3F224 and 09B3F224 in the song header share the low 29 bits); the plugin's keep the same flags.
+constexpr bool kOwnWave = true;
+constexpr uint32_t kOwnWaveLow = 0x05C070DEu;
+constexpr uint32_t wave_name(uint32_t game) { return kOwnWave ? ((game & 0xE0000000u) | kOwnWaveLow) : game; }
 alignas(16) uint8_t g_hdr_blk[0xB0];   // header probe: the plugin's copy of the song's header block
 void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
 {
@@ -1713,12 +1718,12 @@ void own_build_header()
     g_own_hdr = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x6000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!g_own_hdr) return;
     static const uint32_t table[18] = {0x54414441, 0xFF250001, 0x00000002, 0x00000048, 0x00030000, 0x04408737,
-                                       0x00000000, 0xE38FAA84, 0x60000000, 0x29B3F224, 0xC00002DC, 0x48000001,
+                                       0x00000000, 0xE38FAA84, 0x60000000, wave_name(0x29B3F224), 0xC00002DC, 0x48000001,
                                        0x00002290, 0x55524100, 0x40000048, 0xA3000029, 0x000002F8, 0xBD000000};
     memcpy(g_own_hdr, table, sizeof table);   // the last entry: the marker chunk, with size 0
     uint32_t* seek = reinterpret_cast<uint32_t*>(g_own_hdr + 0x48);
     for (uint32_t i = 0; i < kOwnBlockCount; ++i) seek[i] = i * 0x2CA600u;
-    const uint32_t fmt[7] = {kOwnBlockCount, 0x80000, 1, 0x09B3F224, 0x1CB0D940, 0xBB80FF9A, 0xFFFF020B};
+    const uint32_t fmt[7] = {kOwnBlockCount, 0x80000, 1, wave_name(0x09B3F224), 0x1CB0D940, 0xBB80FF9A, 0xFFFF020B};
     memcpy(g_own_hdr + 0x2DC, fmt, sizeof fmt);
     uint8_t* o = g_own_hdr_blk;
     memset(o, 0, 0xB0);
@@ -1741,6 +1746,8 @@ void own_build_header()
 // for Custom's track (flag set around the track start on this thread) the streaming-wave child (type 0xC) gets
 // Custom's song number before the sound opens its song (43D3310 reads child +0x130 while sound +0x1C0 is unset).
 thread_local bool tl_custom_start = false;
+std::atomic<bool> g_rec_ready{false};
+std::atomic<bool> g_rec_off{false};
 using SongPrepareFn = uint64_t(__fastcall*)(void* sound, void* slot, uint64_t a3, uint64_t a4);
 SongPrepareFn o_song_prepare = nullptr;
 uint64_t __fastcall d_song_prepare(void* sound, void* slot, uint64_t a3, uint64_t a4)
@@ -1752,7 +1759,10 @@ uint64_t __fastcall d_song_prepare(void* sound, void* slot, uint64_t a3, uint64_
         rd(static_cast<uint8_t*>(sound) + 0x1C0, &s1c0, 4);
         static std::atomic<int> k{0};
         const bool kk = k.fetch_add(1) < 12;
-        if (ch && a130 == kCustomAsset) {
+        static std::atomic<int> dumps{0};
+        if (ch && dumps.fetch_add(1) < 2) dump_bytes("own song: wave child +100 (before prepare)", ch + 0x100, 0x38);
+        const bool rec_on = kOwnRec && g_rec_ready.load() && !g_rec_off.load();
+        if (ch && (a130 == kCustomAsset || (rec_on && a130 != kOwnAsset))) {
             const uint32_t own = kOwnAsset;
             memcpy(ch + 0x130, &own, 4);
             if (a100 == kCustomAsset) memcpy(ch + 0x100, &own, 4);
@@ -2231,8 +2241,6 @@ constexpr uint32_t kOwnSoundId = 0x002FFE96u;
 constexpr uint32_t kOwnSoundName = 0x5C0570DEu;
 constexpr uint32_t kOwnSoundRef = 0xFE000100u;
 uint8_t* g_rec_mem = nullptr;
-std::atomic<bool> g_rec_ready{false};
-std::atomic<bool> g_rec_off{false};
 std::atomic<bool> g_rec_tried{false};
 std::atomic<uint32_t> g_rec_from{0};
 std::atomic<int> g_rec_logs{0};
@@ -2269,6 +2277,11 @@ void own_rec_prepare(uint32_t id)
     memcpy(g_rec_mem + 0x100, h, 0x2E);
     const uint16_t own = uint16_t(kOwnAsset);
     memcpy(g_rec_mem + 0x100 + 0x1B, &own, 2);
+    uint32_t wv = 0;
+    memcpy(&wv, h + 0x1F, 4);
+    const uint32_t nw = wave_name(wv);
+    memcpy(g_rec_mem + 0x100 + 0x1F, &nw, 4);
+    g_log("own record: wave name %08X -> %08X (header streams %08X / %08X)", wv, nw, wave_name(0x29B3F224), wave_name(0x09B3F224));
     g_rec_from = id;
     g_rec_ready = true;
     dump_bytes("own record: Custom's own sound record", g_rec_mem + 0x100, 0x2E);
