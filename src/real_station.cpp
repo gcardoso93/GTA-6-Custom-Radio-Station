@@ -1356,13 +1356,12 @@ struct Taken {
     std::atomic<uint64_t> cursor{0};     // this voice's place in your music (like a listener of a live station)
     std::atomic<bool> cursor_set{false};
     std::atomic<DWORD> last_pump{0};
-    std::atomic<uint32_t> total{0};
-    std::atomic<bool> rebuf{false};      // refilling its reserve (source ran dry, e.g. Spotify resuming late)      // the song file's length (samples, both channels): the voice ends there
+    std::atomic<uint32_t> total{0};      // the song file's length (samples, both channels): the voice ends there
 };
 Taken g_tk[8];
 std::atomic<uint32_t> g_tk_n{0};
 std::atomic<DWORD> g_last_pump{0};
-std::atomic<uint32_t> g_pump_rebuf{0};
+std::atomic<uint32_t> g_pump_low{0};
 std::atomic<uint64_t> g_last_dec{0};
 using Fn4 = uint64_t(__fastcall*)(void*, void*, void*, void*);
 Taken* taken_by_dec(uint64_t dec)
@@ -1502,23 +1501,14 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
                     t->cursor_set = true;
                 }
                 uint64_t c = t->cursor.load();
-                // Reserve: the music between this voice and the newest music (plus what sits in the game's 120 ms
-                // buffer) absorbs hiccups of the source. The game's buffer is always kept full from it. A live source
-                // (Spotify) cannot get ahead again by itself: if the reserve runs nearly dry (under 50 ms, e.g. Spotify
-                // resuming a second after the game unpauses), the voice waits until 0.3 s is there again: one short
-                // clean gap instead of a long stutter on an empty reserve.
-                const long long raw = game_feed_reader_ahead(c);
-                size_t allow = 0;
-                if (t->rebuf.load()) {
-                    if (raw >= 48000LL * 30 / 100) t->rebuf = false;
-                } else if (raw + fill / 4 < 2400) {
-                    t->rebuf = true;
-                    g_pump_rebuf.fetch_add(1);
-                }
-                if (!t->rebuf.load()) {
-                    allow = raw > 0 ? size_t(raw) : 0;
-                    if (allow > size_t(frames)) allow = size_t(frames);
-                }
+                // Safety margin: stay at least 0.3 s behind the newest music, so a hiccup of the source
+                // (Spotify's recording comes in bursts) never empties the game's buffer. The margin is there to be
+                // used: when the game's own buffer (120 ms) is under a third full, the voice may read into it.
+                const bool low = fill < int32_t(cap / 3);
+                const long long ahead = game_feed_reader_ahead(c) - (low ? 0 : 48000LL * 30 / 100);
+                if (low) g_pump_low.fetch_add(1);
+                size_t allow = ahead > 0 ? size_t(ahead) : 0;
+                if (allow > size_t(frames)) allow = size_t(frames);
                 got = allow ? game_feed_peek(&c, buf, allow) : 0;
                 t->cursor = c + got;
                 t->last_pump = GetTickCount();
@@ -1556,8 +1546,8 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
     if (now - last > 30000 && g_pump_sum.compare_exchange_strong(last, now)) {
         Taken* t = taken_by_dec(uint64_t(uintptr_t(dec)));
         g_log("own decoder: %u pumps, %llu bytes written so far (%.1f s of audio), lowest fill since last %d bytes, short pumps %u, "
-              "reserve refills %u, music ready ahead of this voice %lld frames", calls, (unsigned long long)g_pump_bytes.load(),
-              double(g_pump_bytes.load()) / 192000.0, g_pump_minfill.load(), g_pump_dry.exchange(0), g_pump_rebuf.exchange(0),
+              "margin used %u, music ready ahead of this voice %lld frames", calls, (unsigned long long)g_pump_bytes.load(),
+              double(g_pump_bytes.load()) / 192000.0, g_pump_minfill.load(), g_pump_dry.exchange(0), g_pump_low.exchange(0),
               t ? game_feed_reader_ahead(t->cursor.load()) : -1ll);
         g_pump_minfill = 0x7FFFFFFF;
     }
@@ -1609,7 +1599,6 @@ void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
         t.sid = sid;
         t.entry = v[0xBE];
         t.cursor_set = false;
-        t.rebuf = false;
         t.last_pump = 0;
         t.dec = dec;
         t.voice = v;
