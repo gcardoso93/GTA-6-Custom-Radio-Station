@@ -137,6 +137,7 @@ constexpr bool kMixProbe = false;
 constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
+constexpr bool kTrackProbe = true;   // probe: dump Custom's track table (station +0x3B8: buckets, nodes, values, entries)
 constexpr bool kOwnSongRecords = false;  // own_song1: a copied sound record in a plugin chunk -> creation failed, then a crash
 constexpr bool kOwnSong = true;     // prototype: Custom plays its own song (own sound record, song number and header), not The Vault's
 constexpr bool kRecordProbe = false; // probe: follow Custom's track record through the game's metadata (where does asset F8D come from)
@@ -2132,6 +2133,63 @@ void record_probe(uint8_t* pl)
     rec_walk(store, reinterpret_cast<uint8_t*>(uintptr_t(trk)), "track", 1);
     g_log("record probe: done (%d records followed)", g_rec_found);
 }
+// Track probe: the station's runtime track lists (pointer +0x3B8 / count +0x3C0 / +0x3C8, and +0x3D0/+0x3D8/+0x3E0).
+// The first is a hash table: buckets of nodes {u32 key, +8 value, +0x10 next}; a value is {+4 count, +8 entries of
+// 0x10 bytes}, an entry starts with a pointer to an object with a name hash at +0x44 (1CC4A0).
+uint32_t rd32p(uintptr_t a) { uint32_t v = 0; rd(reinterpret_cast<void*>(a), &v, 4); return v; }
+void track_probe_list(const char* tag, uintptr_t tab, uint32_t cnt)
+{
+    g_log("track probe: %s: table %llX, %u buckets", tag, (unsigned long long)tab, cnt);
+    if (!tab || cnt > 64) return;
+    int nodes = 0;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        uint64_t nd = rq(reinterpret_cast<void*>(tab + 8ull * i));
+        for (int depth = 0; nd && depth < 8 && nodes < 24; ++depth, ++nodes) {
+            uint32_t key = 0;
+            rd(reinterpret_cast<void*>(uintptr_t(nd)), &key, 4);
+            const uint64_t val = rq(reinterpret_cast<void*>(uintptr_t(nd + 8)));
+            g_log("track probe: %s bucket %u node %llX key %08X value %llX", tag, i, (unsigned long long)nd, key, (unsigned long long)val);
+            char t[96];
+            snprintf(t, sizeof t, "track probe: %s node %08X", tag, key);
+            dump_bytes(t, reinterpret_cast<void*>(uintptr_t(nd)), 0x20);
+            if (val) {
+                snprintf(t, sizeof t, "track probe: %s value of %08X", tag, key);
+                dump_bytes(t, reinterpret_cast<void*>(uintptr_t(val)), 0x20);
+                uint32_t n = 0;
+                rd(reinterpret_cast<void*>(uintptr_t(val + 4)), &n, 4);
+                const uint64_t arr = rq(reinterpret_cast<void*>(uintptr_t(val + 8)));
+                for (uint32_t j = 0; arr && j < n && j < 6; ++j) {
+                    const uint64_t ent = arr + 0x10ull * j;
+                    snprintf(t, sizeof t, "track probe: %s %08X entry %u", tag, key, j);
+                    dump_bytes(t, reinterpret_cast<void*>(uintptr_t(ent)), 0x10);
+                    const uint64_t obj = rq(reinterpret_cast<void*>(uintptr_t(ent)));
+                    if (obj) {
+                        snprintf(t, sizeof t, "track probe: %s %08X entry %u object", tag, key, j);
+                        dump_bytes(t, reinterpret_cast<void*>(uintptr_t(obj)), 0x80);
+                    }
+                }
+            }
+            nd = rq(reinterpret_cast<void*>(uintptr_t(nd + 0x10)));
+        }
+    }
+}
+void track_probe(uint8_t* pl)
+{
+    static std::atomic<int> k{0};
+    if (k.fetch_add(1) >= 1) return;
+    const uintptr_t st = wheel_clone();
+    if (!st) return;
+    dump_bytes("track probe: Custom station +3A0", reinterpret_cast<void*>(st + 0x3A0), 0x60);
+    track_probe_list("list 1", uintptr_t(rq(reinterpret_cast<void*>(st + 0x3B8))), rd32p(st + 0x3C0));
+    track_probe_list("list 2", uintptr_t(rq(reinterpret_cast<void*>(st + 0x3D0))), rd32p(st + 0x3D8));
+    dump_bytes("track probe: Custom's player +2C0", pl + 0x2C0, 0xA0);
+    const uint64_t trk = rq(pl + 0x2F8);
+    if (trk) dump_bytes("track probe: track record", reinterpret_cast<void*>(uintptr_t(trk)), 0x60);
+    double len = 0, start = 0;
+    rd(pl + 0x350, &len, 8);
+    rd(pl + 0x80, &start, 8);
+    g_log("track probe: player length %.2f start %.2f, track record %llX", len, start, (unsigned long long)trk);
+}
 uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
                                   uint64_t a8)
 {
@@ -2166,6 +2224,7 @@ uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64
         }
     }
     if (custom && kRecordProbe) record_probe(pl);
+    if (custom && kTrackProbe) track_probe(pl);
     if (custom && kOwnSong) {
         own_song_prepare(uint32_t(a2));
         if (g_own_ready.load() && kOwnSongRecords) {
