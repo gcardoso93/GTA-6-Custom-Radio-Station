@@ -135,7 +135,7 @@ constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
 constexpr bool kOwnBlocks = true;    // clean-up: the plugin answers the block reads of Custom's song (no disk read)
-constexpr bool kFastEnd = true;     // test: Custom's song jumps to 90 s before its end (track end + song end within minutes)
+constexpr bool kFastEnd = false;    // test: Custom's song jumps to 90 s before its end (track end + song end within minutes)
 constexpr bool kKeepTrack = false;   // off: the end check runs only after the voice has ended; blocking it left Custom silent (fastend2)    // clean-up: Custom's track never ends (no song change every 84 minutes)     // own decoder plays the test beep instead of your music   // test: Custom's song voice gets the plugin's decoder pump (test tone)    // option 2: read Custom's wave slot (block loader) details
 constexpr bool kMonoTest = false;   // mix3: our stream attached as mono   // compare our stream's leaf with a song's leaf on the radio route
 thread_local int t_f8d = -1, t_f8e = -1;
@@ -1361,6 +1361,7 @@ struct Taken {
 Taken g_tk[8];
 std::atomic<uint32_t> g_tk_n{0};
 std::atomic<DWORD> g_last_pump{0};
+std::atomic<uint32_t> g_pump_low{0};
 std::atomic<uint64_t> g_last_dec{0};
 using Fn4 = uint64_t(__fastcall*)(void*, void*, void*, void*);
 Taken* taken_by_dec(uint64_t dec)
@@ -1501,8 +1502,11 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
                 }
                 uint64_t c = t->cursor.load();
                 // Safety margin: stay at least 0.3 s behind the newest music, so a hiccup of the source
-                // (Spotify's recording comes in bursts) never empties the game's buffer.
-                const long long ahead = game_feed_reader_ahead(c) - 48000LL * 30 / 100;
+                // (Spotify's recording comes in bursts) never empties the game's buffer. The margin is there to be
+                // used: when the game's own buffer (120 ms) is under a third full, the voice may read into it.
+                const bool low = fill < int32_t(cap / 3);
+                const long long ahead = game_feed_reader_ahead(c) - (low ? 0 : 48000LL * 30 / 100);
+                if (low) g_pump_low.fetch_add(1);
                 size_t allow = ahead > 0 ? size_t(ahead) : 0;
                 if (allow > size_t(frames)) allow = size_t(frames);
                 got = allow ? game_feed_peek(&c, buf, allow) : 0;
@@ -1542,8 +1546,8 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
     if (now - last > 30000 && g_pump_sum.compare_exchange_strong(last, now)) {
         Taken* t = taken_by_dec(uint64_t(uintptr_t(dec)));
         g_log("own decoder: %u pumps, %llu bytes written so far (%.1f s of audio), lowest fill since last %d bytes, short pumps %u, "
-              "music ready ahead of this voice %lld frames", calls, (unsigned long long)g_pump_bytes.load(),
-              double(g_pump_bytes.load()) / 192000.0, g_pump_minfill.load(), g_pump_dry.exchange(0),
+              "margin used %u, music ready ahead of this voice %lld frames", calls, (unsigned long long)g_pump_bytes.load(),
+              double(g_pump_bytes.load()) / 192000.0, g_pump_minfill.load(), g_pump_dry.exchange(0), g_pump_low.exchange(0),
               t ? game_feed_reader_ahead(t->cursor.load()) : -1ll);
         g_pump_minfill = 0x7FFFFFFF;
     }
