@@ -1821,6 +1821,49 @@ using HashRefFn = void(__fastcall*)(uint32_t hash, uint32_t* ref);
 std::atomic<int> g_rec_runs{0};
 int g_rec_found = 0;
 uint8_t* rec_find(void* store, uint32_t ref) { return ref + 2 >= 3 ? fn<RefFindFn>(0x4DD3390)(store, ref) : nullptr; }
+// The record stores (4DDB100(i), filled at runtime): those that look sane (chunk table and a small chunk count).
+void* rec_store(int i)
+{
+    void* st = fn<void*(__fastcall*)(int)>(0x4DDB100)(i);
+    if (!st) return nullptr;
+    uint16_t n = 0;
+    uint64_t tab = 0;
+    if (!rd(static_cast<uint8_t*>(st) + 0x60, &n, 2) || !rd(static_cast<uint8_t*>(st) + 0x58, &tab, 8) || !n || n > 64 || !tab)
+        return nullptr;
+    return st;
+}
+uint8_t* rec_find_any(uint32_t ref, int* which)
+{
+    for (int i = 0; i < 8; ++i)
+        if (void* st = rec_store(i))
+            if (uint8_t* r = rec_find(st, ref)) { if (which) *which = i; return r; }
+    return nullptr;
+}
+using HandleSoundFn = uint8_t*(__fastcall*)(void* handle);
+using ChildFn = uint8_t*(__fastcall*)(void* sound, uint32_t type, uint32_t flag);
+// After the track start: the game's own sound object for Custom's track, its metadata and its streaming-wave child
+// (type 0xC, asset at +0x130), with their metadata.
+void record_probe_after(uint8_t* pl)
+{
+    static std::atomic<int> k{0};
+    if (k.fetch_add(1) >= 2) return;
+    uint8_t* snd = fn<HandleSoundFn>(0x4DA31B0)(pl + 0x340);
+    g_log("record probe: Custom's sound object %p", snd);
+    if (!snd) return;
+    dump_bytes("record probe: sound object", snd, 0x40);
+    const uint64_t md = rq(snd + 0x18);
+    g_log("record probe: sound metadata %llX", (unsigned long long)md);
+    if (md) dump_bytes("record probe: sound metadata", reinterpret_cast<void*>(uintptr_t(md)), 0x80);
+    uint8_t* ch = fn<ChildFn>(0x5181870)(snd, 0xC, 0);
+    uint32_t asset = 0;
+    if (ch) rd(ch + 0x130, &asset, 4);
+    g_log("record probe: streaming-wave child %p, asset %X", ch, asset);
+    if (!ch) return;
+    dump_bytes("record probe: wave child object", ch, 0x140);
+    const uint64_t cmd = rq(ch + 0x18);
+    g_log("record probe: wave child metadata %llX", (unsigned long long)cmd);
+    if (cmd) dump_bytes("record probe: wave child metadata", reinterpret_cast<void*>(uintptr_t(cmd)), 0x80);
+}
 void rec_walk(void* store, uint8_t* rec, const char* path, int depth)
 {
     uint8_t b[0x200] = {};
@@ -1838,10 +1881,12 @@ void rec_walk(void* store, uint8_t* rec, const char* path, int depth)
         if (!d || d == 0xFFFFFFFFu) continue;
         uint8_t* c = rec_find(store, d);
         const char* how = "ref";
+        int which = -1;
+        if (!c) { c = rec_find_any(d, &which); how = "ref (other store)"; }
         if (!c) {
             uint32_t ref = 0xFFFFFFFFu;
             fn<HashRefFn>(0x4DD3330)(d, &ref);
-            if (ref != 0xFFFFFFFFu) { c = rec_find(store, ref); how = "hash"; }
+            if (ref != 0xFFFFFFFFu) { c = rec_find(store, ref); how = "hash"; if (!c) { c = rec_find_any(ref, &which); how = "hash (other store)"; } }
         }
         if (!c || c == rec || g_rec_found > 40) continue;
         ++g_rec_found;
@@ -1871,6 +1916,16 @@ void record_probe(uint8_t* pl)
     uint16_t nchunks = 0;
     if (store) rd(static_cast<uint8_t*>(store) + 0x60, &nchunks, 2);
     g_log("record probe: store %p (%u chunks), sound hash %08X -> ref %08X -> record %p", store, nchunks, hash, ref, rec);
+    for (int i = 0; i < 8; ++i) {
+        void* st = rec_store(i);
+        uint16_t n = 0;
+        if (st) rd(static_cast<uint8_t*>(st) + 0x60, &n, 2);
+        uint8_t* direct = st ? rec_find(st, hash) : nullptr;
+        uint8_t* viahash = (st && ref != 0xFFFFFFFFu) ? rec_find(st, ref) : nullptr;
+        g_log("record probe: store %d %p (%u chunks): sound id as ref -> %p, via hash -> %p", i, st, n, direct, viahash);
+        if (direct) dump_bytes("record probe: sound record (direct)", direct, 0x80);
+        if (direct && !rec) { rec = direct; store = st; }
+    }
     if (!rec) return;
     dump_bytes("record probe: sound record", rec, 0x80);
     rec_walk(store, rec, "sound", 0);
@@ -1912,6 +1967,7 @@ uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64
     }
     if (custom && kRecordProbe) record_probe(pl);
     const uint64_t r = o_track_start(player, a2, a3, a4, a5, a6, a7, a8);
+    if (custom && kRecordProbe) record_probe_after(pl);
     if (custom) {
         static std::atomic<int> k{0};
         if (k.fetch_add(1) < 20) fe_log("Custom's track started (after)", pl, clk);
