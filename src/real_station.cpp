@@ -1419,7 +1419,6 @@ void fe_pull_end();
 void life_watch()
 {
     bool stopped = false;
-    int after_resume = 0;
     DWORD last_beat = GetTickCount();
     for (;;) {
         Sleep(500);
@@ -1433,19 +1432,6 @@ void life_watch()
         } else if (stopped && now - lp < 500) {
             stopped = false;
             g_log("own decoder: pumps RESUMED");
-            after_resume = 7;
-        }
-        if (after_resume > 0) {
-            // The first 3 s after a pause: is the reserve enough until the source comes back?
-            --after_resume;
-            const uint64_t dec = g_last_dec.load();
-            Taken* t = taken_by_dec(dec);
-            int32_t fill = -1;
-            uint64_t arr = 0;
-            if (dec && rd(reinterpret_cast<uint8_t*>(uintptr_t(dec)) + 0x100 + 0x38, &arr, 8) && arr)
-                rd(reinterpret_cast<uint8_t*>(uintptr_t(arr)) + 8, &fill, 4);
-            g_log("own decoder: after resume: music ready ahead %lld frames, game buffer %d bytes%s",
-                  t ? game_feed_reader_ahead(t->cursor.load()) : -1ll, fill, t && t->rebuf.load() ? ", REFILLING" : "");
         }
         if (kFastEnd) fe_pull_end();
         if (!stopped && now - last_beat > (kFastEnd ? 15000u : 60000u)) {
