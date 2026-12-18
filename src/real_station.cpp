@@ -134,6 +134,7 @@ constexpr bool kMixProbe = false;
 constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
+constexpr bool kHeaderProbe = true; // probe: log the song's header block (block -1); once it has loaded, the plugin answers it from its own copy
 constexpr bool kOwnBlocks = true;    // clean-up: the plugin answers the block reads of Custom's song (no disk read)
 constexpr bool kFastEnd = false;    // test: Custom's song jumps to 90 s before its end (track end + song end within minutes)
 constexpr bool kKeepTrack = false;   // off: the end check runs only after the voice has ended; blocking it left Custom silent (fastend2)    // clean-up: Custom's track never ends (no song change every 84 minutes)     // own decoder plays the test beep instead of your music   // test: Custom's song voice gets the plugin's decoder pump (test tone)    // option 2: read Custom's wave slot (block loader) details
@@ -1571,6 +1572,7 @@ void own_decoder_init()
     g_log("own decoder: ready (Custom's song voice, asset %X, gets the plugin's pump: %s)", kCustomAsset,
           kOwnTone ? "440 Hz tone, 1 s on / 1 s off" : "your music, every Custom voice from the same live feed");
 }
+alignas(16) uint8_t g_hdr_blk[0xB0];   // header probe: the plugin's copy of the song's header block
 void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
 {
     if (!kOwnDecoder || !g_myvt_ready || !dec || !((flags >> 27) & 1)) return;
@@ -1617,6 +1619,15 @@ void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
                       hs[4] / 96000.0, ac, ac / 96000.0);
             if (Taken* tt = taken_by_dec(dec)) tt->total = hs[4] > 96000u * 120 ? hs[4] : 0;
         }
+        if (kHeaderProbe) {
+            const uint64_t hb = rq(reinterpret_cast<void*>(uintptr_t(tb + uint64_t(sid) * 0x868 + 0xC0)));
+            const uint64_t hbd = hb ? rq(reinterpret_cast<void*>(uintptr_t(hb + 0xA0))) : 0;
+            static std::atomic<int> k{0};
+            if (k.fetch_add(1) < 10)
+                g_log("header probe: Custom's slot %04X header block %llX (%s), its data %llX, slot header ptr %llX (data %+lld)",
+                      sid, (unsigned long long)hb, hb == uint64_t(uintptr_t(g_hdr_blk)) ? "the plugin's" : "the game's",
+                      (unsigned long long)hbd, (unsigned long long)hdr, (long long)(hdr - hbd));
+        }
     }
     g_log("own decoder: TOOK Custom's voice %p (slot %04X) decoder %llX: channels %u, rate %u, dec+D4 %u, dec+E0 %u", v, sid,
           (unsigned long long)dec, unsigned(v[0x78]), unsigned(*reinterpret_cast<uint16_t*>(v + 0xBC)), d4, e0);
@@ -1658,8 +1669,61 @@ void own_blocks_init()
         memcpy(o + 0xA0, &dp, 8);
     }
 }
+// Header probe. The slot loads a song with 43B2580: slot +0xC0 = this cache get with block index -1, the song's
+// header block (20CDFE0 then wants its state 4 and slot +0xD0 set). The first time The Vault's header comes back
+// loaded, the plugin logs it and keeps a copy; from then on it answers block -1 itself, so nothing at all is read
+// from the song file.
+uint8_t* g_hdr_data = nullptr;
+uint32_t g_hdr_size = 0;
+std::atomic<bool> g_hdr_ready{false};
+std::atomic<int> g_hdr_logs{0};
+void hdr_note(void* r)
+{
+    uint8_t* o = static_cast<uint8_t*>(r);
+    uint32_t st = 0, ref = 0, s90 = 0, s98 = 0;
+    uint64_t key = 0, data = 0;
+    rd(o + 4, &key, 8); rd(o + 0xC, &st, 4); rd(o + 0x8C, &ref, 4); rd(o + 0x90, &s90, 4); rd(o + 0x98, &s98, 4);
+    rd(o + 0xA0, &data, 8);
+    if (g_hdr_logs.fetch_add(1) < 8) {
+        g_log("header probe: the game's header block %p: key %llX state %u ref %u +90 %X +98 %X data %llX", r,
+              (unsigned long long)key, st, ref, s90, s98, (unsigned long long)data);
+        if (data) dump_bytes("header probe: header data", reinterpret_cast<void*>(uintptr_t(data)), 0x60);
+        dump_bytes("header probe: header block object", r, 0xB0);
+    }
+    if (st != 4 || !data || g_hdr_ready.load()) return;
+    const uint32_t n = (s98 && s98 <= 0x100000) ? s98 : (s90 && s90 <= 0x100000 ? s90 : 0);
+    if (!n) { g_log("header probe: header size not understood (+90 %X, +98 %X); not copied", s90, s98); return; }
+    uint8_t* copy = static_cast<uint8_t*>(VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!copy || !rd(reinterpret_cast<void*>(uintptr_t(data)), copy, n)) { g_log("header probe: header copy failed"); return; }
+    memset(g_hdr_blk, 0, sizeof g_hdr_blk);
+    memcpy(g_hdr_blk + 4, &key, 8);
+    const uint32_t st4 = 4, big = 0x100000;
+    memcpy(g_hdr_blk + 0xC, &st4, 4);
+    memcpy(g_hdr_blk + 0x8C, &big, 4);
+    memcpy(g_hdr_blk + 0x90, &s90, 4);
+    memcpy(g_hdr_blk + 0x98, &s98, 4);
+    const uint64_t cp = uint64_t(uintptr_t(copy));
+    memcpy(g_hdr_blk + 0xA0, &cp, 8);
+    g_hdr_data = copy;
+    g_hdr_size = n;
+    g_hdr_ready = true;
+    g_log("header probe: copied The Vault's header (%u bytes); from now on the plugin answers it", n);
+}
 void* __fastcall d_cache_get(void* cache, uint64_t key, uint32_t a3, uint32_t a4, uint8_t prio)
 {
+    if (kHeaderProbe && uint32_t(key) == kCustomAsset && uint32_t(key >> 32) == 0xFFFFFFFFu) {
+        if (g_hdr_ready.load()) {
+            uint32_t ref = 0x100000;
+            memcpy(g_hdr_blk + 0x8C, &ref, 4);
+            static std::atomic<int> k{0};
+            if (k.fetch_add(1) < 12) g_log("header probe: Custom's song header answered by the plugin (no disk read)");
+            return g_hdr_blk;
+        }
+        void* r = o_cache_get(cache, key, a3, a4, prio);
+        if (r) hdr_note(r);
+        else g_log("header probe: the game's header request returned nothing yet");
+        return r;
+    }
     if (g_blk_data && uint32_t(key) == kCustomAsset && (key >> 32) < 4) {
         const uint32_t b = uint32_t(key >> 32);
         uint32_t ref = 0x100000;
