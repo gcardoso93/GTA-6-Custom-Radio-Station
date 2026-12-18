@@ -2648,7 +2648,8 @@ void hist_dump_value(void* v)
 // own_hist3: Custom's own second table holding an exact copy of the shared 2BE42A81 entry (value 0x50: +8 storage of
 // cap x 0x10 slots, +0x20 ring x slot pointers into it, +0x30 cap2 x used slot pointers into it), all with the game's
 // allocator, pointers rebased onto the copies; built on the check's game thread just before the first check.
-constexpr bool kOwnHistory3 = true;
+constexpr bool kOwnHistory3 = true;   // own_hist3b: the entry is 0x68 bytes (the game frees it with size 0x68; own_hist3 copied 0x50 -> heap overrun, crash)
+constexpr size_t kHistValueSize = 0x68;
 void own_history_copy(uint8_t* cs)
 {
     static uint64_t shared = 0;
@@ -2669,8 +2670,8 @@ void own_history_copy(uint8_t* cs)
         if (!rd(reinterpret_cast<void*>(uintptr_t(nd)), &key, 4)) break;
         if (key == 0x2BE42A81u) { sv = rq(reinterpret_cast<void*>(uintptr_t(nd + 8))); break; }
     }
-    uint8_t v[0x50] = {};
-    if (!sv || !rd(reinterpret_cast<void*>(uintptr_t(sv)), v, 0x50)) return fail("no shared entry for 2BE42A81");
+    uint8_t v[kHistValueSize] = {};
+    if (!sv || !rd(reinterpret_cast<void*>(uintptr_t(sv)), v, kHistValueSize)) return fail("no shared entry for 2BE42A81");
     uint32_t cap = 0, ring = 0, cap2 = 0, cnt2 = 0, key = 0;
     uint64_t st = 0, sp = 0, up = 0;
     memcpy(&cap, v + 4, 4); memcpy(&st, v + 8, 8); memcpy(&ring, v + 0x10, 4); memcpy(&sp, v + 0x20, 8);
@@ -2681,7 +2682,7 @@ void own_history_copy(uint8_t* cs)
     uint8_t* ns = alloc(size_t(cap) * 0x10);
     uint8_t* np = ring ? alloc(size_t(ring) * 8) : nullptr;
     uint8_t* nu = cap2 ? alloc(size_t(cap2) * 8) : nullptr;
-    uint8_t* nv = alloc(0x50);
+    uint8_t* nv = alloc(kHistValueSize);
     uint8_t* nn = alloc(0x18);
     constexpr uint32_t kBuckets = 11;
     uint8_t* nb = alloc(8 * kBuckets);
@@ -2702,7 +2703,7 @@ void own_history_copy(uint8_t* cs)
     if (ring) rebase(np, sp, ring);
     if (cap2) { memset(nu, 0, size_t(cap2) * 8); rebase(nu, up, cnt2); }
     if (outside) return fail("slot pointers outside the storage");
-    memcpy(nv, v, 0x50);
+    memcpy(nv, v, kHistValueSize);
     p64(nv + 8, uint64_t(uintptr_t(ns)));
     p64(nv + 0x20, uint64_t(uintptr_t(np)));
     p64(nv + 0x30, uint64_t(uintptr_t(nu)));
