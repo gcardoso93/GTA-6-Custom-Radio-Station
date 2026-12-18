@@ -1096,8 +1096,20 @@ void RadioEngine::worker()
             // and the app itself is turned down so it isn't heard directly. If recording doesn't work, it
             // plays directly. Both capturable apps are desktop apps (Spotify, TIDAL).
             const SpotifyState sp = spotify_state();
-            const bool feed = play && game_feed_.load() && (media == 1 || media == 2 || media == 3) && sp.target == media &&
-                              sp.found && sp.desktop_app;
+            const bool feed_now = play && game_feed_.load() && (media == 1 || media == 2 || media == 3) && sp.target == media &&
+                                  sp.found && sp.desktop_app;
+            // Pause tail: the app takes about a second to really pause after it is told to (game paused, map). What
+            // it plays meanwhile is still recorded into Custom's reserve (and the app stays turned down), so after
+            // the pause the song carries on from the same point instead of jumping that second ahead. Ends when the
+            // app reports paused, at most 2 s.
+            static ULONGLONG s_tail_until = 0;
+            static bool s_was_feed = false;
+            const ULONGLONG t_now = GetTickCount64();
+            if (s_was_feed && !feed_now) s_tail_until = t_now + 2000;
+            s_was_feed = feed_now;
+            const bool tail = !feed_now && t_now < s_tail_until && sp.playing && sp.found && sp.desktop_app &&
+                              sp.target == media && game_feed_.load();
+            const bool feed = feed_now || tail;
             spotcap_set(feed, v, media);
             game_feed_set_live(feed && !spotcap_failed(media));
             spotify_set_volume(feed && !spotcap_failed(media) ? kSpotifyQuietVolume : std::min(1.0f, v * gain_.load()));
