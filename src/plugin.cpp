@@ -2964,8 +2964,18 @@ void VISE_CALL on_tick(void*, double dt)
         g_cfg.world_share > 0 || g_cfg.car_share > 0 || g_cfg.place_share > 0);
     const bool heard = g_game_sound && !in_vehicle &&
         (g_custom_speaker_near || ((left_car || world_mix_on) && fm::game_audio_custom_heard(1500)));
-    const bool active = ((selected && in_vehicle) || outside || heard) && !g_user_paused && !g_game_paused &&
-                        (focused || !g_cfg.pause_unfocused);
+    bool active = ((selected && in_vehicle) || outside || heard) && !g_user_paused && !g_game_paused &&
+                  (focused || !g_cfg.pause_unfocused);
+    // Getting into a car, the game reports "no station" for a moment before Custom. Stopping for that blip
+    // paused Spotify and the play sent a moment later could land before the pause, leaving it paused.
+    // A stop only counts once it lasts 0.4 s (your own pause and the game's pause still stop at once).
+    static double s_stop_for = 0.0;
+    if (!active && g_active && !g_user_paused && !g_game_paused) {
+        s_stop_for += dt;
+        if (s_stop_for < 0.4) active = true;
+    } else {
+        s_stop_for = 0.0;
+    }
     g_engine.set_clock_running(!g_user_paused && !g_game_paused && (focused || !g_cfg.pause_unfocused));
     // Custom tuned near you (your car, or a speaker), whether playing or paused.
     // (A speaker or car radio on Custom within 40 m counts too, before its song is recognized.)
