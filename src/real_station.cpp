@@ -140,7 +140,7 @@ constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
 constexpr bool kLookupTrace = false;
-constexpr bool kTrackTrace = true;  // probe track2: watch The Vault's track list ids from game start; each lookup (function, id, caller) logged once, records dumped // probe: log every record lookup of Custom's ids/refs and who called it
+constexpr bool kTrackTrace = false; // probe track2: watch The Vault's track list ids from game start; each lookup (function, id, caller) logged once, records dumped // probe: log every record lookup of Custom's ids/refs and who called it
 constexpr bool kTrackProbe = true;   // probe: dump Custom's track table (station +0x3B8: buckets, nodes, values, entries)
 constexpr bool kOwnSongRecords = false;  // own_song1: a copied sound record in a plugin chunk -> creation failed, then a crash
 constexpr bool kOwnRec = true;      // own_rec1: Custom's track gets the plugin's own sound record (id, ref and record answered by the lookup hooks)
@@ -2367,10 +2367,134 @@ bool rec_burst()
     const uint64_t old = t[i & 7].exchange(now);
     return i >= 7 && now - old < 3000;
 }
+// own_list1: Custom's own track list. The plugin's records, built from fixed bytes at start (no template from The
+// Vault at runtime): the sound record (as own_rec3), a track record (type 0x0F: name, sound id), a track list (type
+// 0x02: count, track ids), a show (type 0x11, +0x44 = list id) and Custom's own track table (11 buckets; category
+// 2BE42A81 -> one entry -> the show; F2E0DEB8 empty, as the game's). A watcher sets the table on Custom's station
+// (the clone took The Vault's shared table); The Vault keeps its own.
+constexpr bool kOwnList = true;
+constexpr uint32_t kOwnListId = 0x002FFE94u, kOwnListName = 0x5C0570E1u, kOwnListRef = 0xFE000200u;
+constexpr uint32_t kOwnTrackId = 0x002FFE95u, kOwnTrackName = 0x5C0570E0u, kOwnTrackRef = 0xFE000240u;
+constexpr uint32_t kVaultSoundId = 0x00217A96u;
+std::atomic<bool> g_list_ready{false};
+std::atomic<bool> g_list_off{false};
+uint8_t* g_tab_mem = nullptr;
+uint8_t g_tab_orig[0x18];
+std::atomic<bool> g_tab_orig_set{false};
+void p32(uint8_t* p, uint32_t v) { memcpy(p, &v, 4); }
+void p64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
+void own_records_build()
+{
+    g_rec_mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    g_tab_mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!g_rec_mem || !g_tab_mem) { g_log("own list: memory failed"); return; }
+    // Sound record (type 0x08) with its wave part (type 0x0C at +0x19), as the game's streaming radio sounds.
+    static const uint8_t snd[0x2E] = {0x08, 0x0B, 0x00, 0x01, 0x02, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xA8, 0xAA,
+                                      0xAA, 0x00, 0x00, 0x43, 0x82, 0x4C, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x00,
+                                      0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0xF2, 0xB3, 0x69, 0x00,
+                                      0x00, 0x02, 0x23, 0xB4, 0x12, 0x00, 0x24, 0xB4, 0x12, 0x00};
+    uint8_t* sr = g_rec_mem + 0x100;
+    memcpy(sr, snd, sizeof snd);
+    p32(sr + 0x15, kOwnChildId);
+    const uint16_t own = uint16_t(kOwnAsset);
+    memcpy(sr + 0x1B, &own, 2);
+    uint8_t* lr = g_rec_mem + 0x200;   // track list
+    p32(lr, 0xAAAAAA02u); p32(lr + 4, 0xAAu); p32(lr + 8, 1); p32(lr + 0xC, kOwnTrackId);
+    uint8_t* tr = g_rec_mem + 0x240;   // track
+    p32(tr, 0xAAAAAA0Fu); p32(tr + 4, 0xAAu); p32(tr + 8, kOwnTrackName); p32(tr + 0xC, kOwnSoundId); p32(tr + 0x10, 0xFFFFFFFFu);
+    uint8_t* sh = g_rec_mem + 0x300;   // show
+    p32(sh, 0xAA800011u); p32(sh + 4, 0xAAu); p32(sh + 8, 0x002000B2u); p32(sh + 0x10, 0x00000A00u); p32(sh + 0x44, kOwnListId);
+    // Table: buckets (11) at +0, nodes at +0x100/+0x120 {key, value, next}, values at +0x200/+0x220 {count, cap,
+    // entries}, the entry at +0x300 {show, +8 as the game's entry}.
+    uint8_t* t = g_tab_mem;
+    uint8_t* n1 = t + 0x100; uint8_t* n2 = t + 0x120;
+    uint8_t* v1 = t + 0x200; uint8_t* v2 = t + 0x220;
+    uint8_t* e1 = t + 0x300;
+    p32(n1, 0x2BE42A81u); p64(n1 + 8, uint64_t(uintptr_t(v1)));
+    p32(n2, 0xF2E0DEB8u); p64(n2 + 8, uint64_t(uintptr_t(v2)));
+    p32(v1, 1); p32(v1 + 4, 1); p64(v1 + 8, uint64_t(uintptr_t(e1)));
+    p64(e1, uint64_t(uintptr_t(sh)));
+    p64(t + 8 * (0x2BE42A81u % 11), uint64_t(uintptr_t(n1)));
+    p64(t + 8 * (0xF2E0DEB8u % 11), uint64_t(uintptr_t(n2)));
+    g_rec_from = kVaultSoundId;
+    g_rec_tried = true;
+    g_rec_ready = true;
+    g_list_ready = true;
+    g_log("own list: READY: Custom's table %p -> show %p (list %08X) -> list %p (track %08X) -> track %p (name %08X, sound %08X) "
+          "-> sound %p (wave part %08X, song %X)", t, sh, kOwnListId, lr, kOwnTrackId, tr, kOwnTrackName, kOwnSoundId, sr, kOwnChildId, kOwnAsset);
+}
+// Puts Custom's table on its station (and again if anything replaces it); stops once the fallback ran.
+void list_watch()
+{
+    int logs = 0;
+    bool compared = false;
+    for (;;) {
+        Sleep(250);
+        if (g_list_off.load() || !g_list_ready.load()) continue;
+        const uintptr_t c = wheel_clone();
+        if (!c) continue;
+        if (!compared && o_hash_ref2) {
+            // Compare the game's sound record for The Vault's track with the plugin's fixed bytes (game version check).
+            uint32_t ref = 0xFFFFFFFFu;
+            o_hash_ref2(kVaultSoundId, &ref);
+            void* st = rec_store(1);
+            uint8_t* gr = (st && ref + 2 >= 3) ? rec_find(st, ref) : nullptr;
+            uint8_t gb[0x2E] = {};
+            if (gr && rd(gr, gb, 0x2E)) {
+                compared = true;
+                int diff = 0;
+                for (int i = 0; i < 0x2E; ++i)
+                    if ((i < 0x15 || i > 0x18) && (i < 0x1B || i > 0x1C) && gb[i] != g_rec_mem[0x100 + i]) ++diff;
+                g_log("own list: the game's sound record for %08X %s the plugin's (%d bytes differ)", kVaultSoundId,
+                      diff ? "DIFFERS FROM" : "matches", diff);
+                if (diff) dump_bytes("own list: the game's sound record", gr, 0x2E);
+            }
+        }
+        uint8_t* cs = reinterpret_cast<uint8_t*>(c);
+        uint64_t cur = 0;
+        memcpy(&cur, cs + 0x3B8, 8);
+        if (cur == uint64_t(uintptr_t(g_tab_mem))) continue;
+        uint8_t old[0x18];
+        memcpy(old, cs + 0x3B8, 0x18);
+        uint32_t cnt = 0;
+        memcpy(&cnt, old + 8, 4);
+        // The entry's other fields as the game's (its entry for 2BE42A81 in the table being replaced).
+        if (cur && cnt == 11) {
+            const uint64_t nd = rq(reinterpret_cast<void*>(uintptr_t(cur + 8 * (0x2BE42A81u % 11))));
+            uint32_t key = 0;
+            if (nd && rd(reinterpret_cast<void*>(uintptr_t(nd)), &key, 4) && key == 0x2BE42A81u) {
+                const uint64_t val = rq(reinterpret_cast<void*>(uintptr_t(nd + 8)));
+                const uint64_t ents = val ? rq(reinterpret_cast<void*>(uintptr_t(val + 8))) : 0;
+                if (ents) rd(reinterpret_cast<void*>(uintptr_t(ents + 8)), g_tab_mem + 0x308, 8);
+            }
+        }
+        if (!g_tab_orig_set.exchange(true)) memcpy(g_tab_orig, old, 0x18);
+        const uint32_t eleven = 11, two = 2;
+        memcpy(cs + 0x3C0, &eleven, 4);
+        memcpy(cs + 0x3C8, &two, 4);
+        const uint64_t mine = uint64_t(uintptr_t(g_tab_mem));
+        memcpy(cs + 0x3B8, &mine, 8);
+        if (logs++ < 10)
+            g_log("own list: Custom's station %llX gets its own track table %p (was %llX, %u buckets)", (unsigned long long)c,
+                  g_tab_mem, (unsigned long long)cur, cnt);
+    }
+}
+void own_list_fallback(const char* why)
+{
+    if (g_list_off.exchange(true)) return;
+    const uintptr_t c = wheel_clone();
+    if (c && g_tab_orig_set.load()) memcpy(reinterpret_cast<uint8_t*>(c) + 0x3B8, g_tab_orig, 0x18);
+    g_log("own list: FALLBACK (%s): Custom's station gets The Vault's track table back", why);
+}
 using IdRefFn = bool(__fastcall*)(uint32_t id, uint32_t* ref);
 IdRefFn o_id_ref = nullptr;
 bool __fastcall d_id_ref(uint32_t id, uint32_t* ref)
 {
+    if (kOwnList && (id == kOwnListId || id == kOwnTrackId) && g_list_ready.load(std::memory_order_relaxed)) {
+        if (ref) *ref = id == kOwnListId ? kOwnListName : kOwnTrackName;
+        rec_log("list id->name 4E66290", id, reinterpret_cast<void*>(uintptr_t(*ref)), _ReturnAddress());
+        return true;
+    }
     if (kOwnRec && kOwnChild && id == kOwnChildId && g_rec_ready.load(std::memory_order_relaxed)) {
         if (ref) *ref = kOwnChildName;
         rec_log("child id->name 4E66290", id, reinterpret_cast<void*>(uintptr_t(kOwnChildName)), _ReturnAddress());
@@ -2387,6 +2511,11 @@ bool __fastcall d_id_ref(uint32_t id, uint32_t* ref)
 }
 void __fastcall d_hash_ref2(uint32_t hash, uint32_t* ref)
 {
+    if (kOwnList && (hash == kOwnListId || hash == kOwnTrackId) && g_list_ready.load(std::memory_order_relaxed)) {
+        *ref = hash == kOwnListId ? kOwnListRef : kOwnTrackRef;
+        rec_log("list id->ref 4DD3330", hash, reinterpret_cast<void*>(uintptr_t(*ref)), _ReturnAddress());
+        return;
+    }
     if (kOwnRec && kOwnChild && hash == kOwnChildId && g_rec_ready.load(std::memory_order_relaxed)) {
         *ref = kOwnChildRef;
         rec_log("child id->ref 4DD3330", hash, reinterpret_cast<void*>(uintptr_t(kOwnChildRef)), _ReturnAddress());
@@ -2404,6 +2533,11 @@ using RefRecFn = uint8_t*(__fastcall*)(void* store, uint32_t ref);
 RefRecFn o_ref_rec = nullptr;
 uint8_t* __fastcall d_ref_rec(void* store, uint32_t ref)
 {
+    if (kOwnList && (ref == kOwnListRef || ref == kOwnTrackRef) && g_list_ready.load(std::memory_order_relaxed)) {
+        uint8_t* r = g_rec_mem + (ref & 0xFFFFFFu);
+        rec_log("list ref->record 4DD3390", ref, r, _ReturnAddress());
+        return r;
+    }
     if (kOwnRec && kOwnChild && ref == kOwnChildRef && g_rec_ready.load(std::memory_order_relaxed)) {
         rec_log("child ref->record 4DD3390", ref, g_rec_mem + 0x119, _ReturnAddress());
         return g_rec_mem + 0x119;
@@ -2420,6 +2554,11 @@ using IdRecFn = uint8_t*(__fastcall*)(void* store, uint32_t id, uint32_t type, u
 IdRecFn o_id_rec = nullptr;
 uint8_t* __fastcall d_id_rec(void* store, uint32_t id, uint32_t type, uint8_t flag)
 {
+    if (kOwnList && (id == kOwnListId || id == kOwnTrackId || id == kOwnTrackName) && g_list_ready.load(std::memory_order_relaxed)) {
+        uint8_t* r = g_rec_mem + (id == kOwnListId ? 0x200 : 0x240);
+        rec_log("list id->record 4E7E150", id, r, _ReturnAddress());
+        return r;
+    }
     if (kOwnRec && kOwnChild && id == kOwnChildId && g_rec_ready.load(std::memory_order_relaxed)) {
         rec_log("child id->record 4E7E150", id, g_rec_mem + 0x119, _ReturnAddress());
         return g_rec_mem + 0x119;
@@ -2485,6 +2624,11 @@ uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64
             static std::atomic<int> k{0};
             if (k.fetch_add(1) < 10) g_log("own song: Custom's track starts with its own sound (instead of %08X)", uint32_t(a2));
             a2 = kOwnHash;
+        }
+        if (kOwnList && uint32_t(a2) == kOwnSoundId) {
+            static std::atomic<int> k{0};
+            if (k.fetch_add(1) < 10) g_log("own list: Custom's track comes from its own track list (sound %08X)", kOwnSoundId);
+            if (rec_burst()) own_list_fallback("8 Custom track starts within 3 s");
         }
         if (kOwnRec && g_own_ready.load() && !g_rec_off.load()) {
             own_rec_prepare(uint32_t(a2));
@@ -2852,6 +2996,10 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
         for (auto& h : hs) {
             void* t = g_base + h.rva;
             if (MH_CreateHook(t, h.d, h.o) != MH_OK || MH_EnableHook(t) != MH_OK) L("lookup trace: could not hook %s", h.n);
+        }
+        if (kOwnList) {
+            own_records_build();
+            std::thread(list_watch).detach();
         }
         if (kTrackTrace) {
             for (uint32_t v : {0x2BE42A81u, 0xF2E0DEB8u, 0x00217A94u, 0x00217A95u, 0xBFDB2016u, 0x002160A1u, 0xE6C6CA55u, 0x68DCF72Cu})
