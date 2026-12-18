@@ -136,7 +136,7 @@ constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
 constexpr bool kOwnBlocks = true;    // clean-up: the plugin answers the block reads of Custom's song (no disk read)
 constexpr bool kFastEnd = true;     // test: Custom's song jumps to 90 s before its end (track end + song end within minutes)
-constexpr bool kKeepTrack = true;    // clean-up: Custom's track never ends (no song change every 84 minutes)     // own decoder plays the test beep instead of your music   // test: Custom's song voice gets the plugin's decoder pump (test tone)    // option 2: read Custom's wave slot (block loader) details
+constexpr bool kKeepTrack = false;   // off: the end check runs only after the voice has ended; blocking it left Custom silent (fastend2)    // clean-up: Custom's track never ends (no song change every 84 minutes)     // own decoder plays the test beep instead of your music   // test: Custom's song voice gets the plugin's decoder pump (test tone)    // option 2: read Custom's wave slot (block loader) details
 constexpr bool kMonoTest = false;   // mix3: our stream attached as mono   // compare our stream's leaf with a song's leaf on the radio route
 thread_local int t_f8d = -1, t_f8e = -1;
 thread_local bool t_ours = false;   // inside our own test sound's create
@@ -1356,6 +1356,7 @@ struct Taken {
     std::atomic<uint64_t> cursor{0};     // this voice's place in your music (like a listener of a live station)
     std::atomic<bool> cursor_set{false};
     std::atomic<DWORD> last_pump{0};
+    std::atomic<uint32_t> total{0};      // the song file's length (samples, both channels): the voice ends there
 };
 Taken g_tk[8];
 std::atomic<uint32_t> g_tk_n{0};
@@ -1452,6 +1453,25 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
 {
     g_last_pump = GetTickCount();
     g_last_dec = uint64_t(uintptr_t(dec));
+    // The game ends a streamed voice when its song position (voice +0xAC) reaches the song file's length (fastend2:
+    // Custom went quiet at 481352480 of 481352000). The plugin is Custom's decoder and nothing is read from the file,
+    // so the position only counts: it is moved back by half the song (whole blocks) before it gets there.
+    if (Taken* tw = taken_by_dec(uint64_t(uintptr_t(dec)))) {
+        uint8_t* vv = static_cast<uint8_t*>(tw->voice.load());
+        const uint32_t tot = tw->total.load();
+        uint32_t ac = 0;
+        if (vv && tot && rd(vv + 0xAC, &ac, 4) && uint64_t(ac) + 96000ull * 20 >= tot) {
+            const uint32_t half = (tot / 2 / 0x2CA600u) * 0x2CA600u;
+            if (half && ac > half) {
+                const uint32_t na = ac - half;
+                memcpy(vv + 0xAC, &na, 4);
+                static std::atomic<int> k{0};
+                if (k.fetch_add(1) < 20)
+                    g_log("own decoder: Custom's song position %u (%.1f s) moved back to %u (%.1f s): the song file's end "
+                          "(%.1f s) is never reached", ac, ac / 96000.0, na, na / 96000.0, tot / 96000.0);
+            }
+        }
+    }
     uint8_t* d = static_cast<uint8_t*>(dec);
     uint8_t* ring = d + 0x100;
     uint32_t cap = 0;
@@ -1580,18 +1600,18 @@ void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
         t.voice = v;
     }
     *obj = uint64_t(uintptr_t(&g_myvt[1]));
-    if (kFastEnd) {
-        // Test: move the first taken voice's song position to 90 s before the end of the song file.
+    {
+        // The song file's length, from the slot's wave header ([blocks][block size][1][hash][samples][rate]).
         const uint64_t hdr = rq(reinterpret_cast<void*>(uintptr_t(tb + uint64_t(sid) * 0x868 + 0xD0)));
         uint32_t hs[6] = {};
         uint32_t ac = 0;
         memcpy(&ac, v + 0xAC, 4);
         if (hdr && rd(reinterpret_cast<void*>(uintptr_t(hdr)), hs, sizeof hs)) {
-            g_log("fast end: song header: blocks %u, block size %X, %u, hash %08X, samples %u, rate %u; voice position %u (%.1f s)",
-                  hs[0], hs[1], hs[2], hs[3], hs[4], hs[5], ac, ac / 96000.0);
-            uint64_t total = uint64_t(hs[0]) * 0x2CA600u;   // the song's blocks hold 0x2CA600 samples (both channels) each
-            if (hs[4] > 400000000u && hs[4] < 600000000u) total = hs[4];
-            else if (hs[4] > 200000000u && hs[4] < 300000000u) total = uint64_t(hs[4]) * 2;
+            static std::atomic<int> k{0};
+            if (k.fetch_add(1) < 5)
+                g_log("own decoder: song file: %u blocks, %u samples (%.1f s); voice starts at %u (%.1f s)", hs[0], hs[4],
+                      hs[4] / 96000.0, ac, ac / 96000.0);
+            if (Taken* tt = taken_by_dec(dec)) tt->total = hs[4] > 96000u * 120 ? hs[4] : 0;
         }
     }
     g_log("own decoder: TOOK Custom's voice %p (slot %04X) decoder %llX: channels %u, rate %u, dec+D4 %u, dec+E0 %u", v, sid,
