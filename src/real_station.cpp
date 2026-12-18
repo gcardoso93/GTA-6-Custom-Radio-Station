@@ -1680,28 +1680,30 @@ std::atomic<int> g_hdr_logs{0};
 void hdr_note(void* r)
 {
     uint8_t* o = static_cast<uint8_t*>(r);
-    uint32_t st = 0, ref = 0, s90 = 0, s98 = 0;
+    uint32_t st = 0, ref = 0, s30 = 0, s38 = 0;
     uint64_t key = 0, data = 0;
-    rd(o + 4, &key, 8); rd(o + 0xC, &st, 4); rd(o + 0x8C, &ref, 4); rd(o + 0x90, &s90, 4); rd(o + 0x98, &s98, 4);
+    rd(o + 4, &key, 8); rd(o + 0xC, &st, 4); rd(o + 0x8C, &ref, 4); rd(o + 0x30, &s30, 4); rd(o + 0x38, &s38, 4);
     rd(o + 0xA0, &data, 8);
-    if (g_hdr_logs.fetch_add(1) < 8) {
-        g_log("header probe: the game's header block %p: key %llX state %u ref %u +90 %X +98 %X data %llX", r,
-              (unsigned long long)key, st, ref, s90, s98, (unsigned long long)data);
+    const int nlog = g_hdr_logs.fetch_add(1);
+    if (nlog < 8)
+        g_log("header probe: the game's header block %p: key %llX state %u ref %u size +30 %X +38 %X data %llX", r,
+              (unsigned long long)key, st, ref, s30, s38, (unsigned long long)data);
+    if (nlog < 2) {
         if (data) dump_bytes("header probe: header data", reinterpret_cast<void*>(uintptr_t(data)), 0x60);
         dump_bytes("header probe: header block object", r, 0xB0);
     }
     if (st != 4 || !data || g_hdr_ready.load()) return;
-    const uint32_t n = (s98 && s98 <= 0x100000) ? s98 : (s90 && s90 <= 0x100000 ? s90 : 0);
-    if (!n) { g_log("header probe: header size not understood (+90 %X, +98 %X); not copied", s90, s98); return; }
+    // The header block keeps its size at +0x30 (0x6000 for The Vault's show; the audio blocks use +0x98).
+    const uint32_t n = (s30 && s30 <= 0x100000) ? s30 : (s38 && s38 <= 0x100000 ? s38 : 0);
+    if (!n) { g_log("header probe: header size not understood (+30 %X, +38 %X); not copied", s30, s38); return; }
     uint8_t* copy = static_cast<uint8_t*>(VirtualAlloc(nullptr, n, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!copy || !rd(reinterpret_cast<void*>(uintptr_t(data)), copy, n)) { g_log("header probe: header copy failed"); return; }
-    memset(g_hdr_blk, 0, sizeof g_hdr_blk);
-    memcpy(g_hdr_blk + 4, &key, 8);
+    // The whole block object is copied (any field the game reads is there), then made the plugin's: its own data,
+    // loaded, and a user count that never runs down (so the game never frees or unlinks it).
+    if (!rd(r, g_hdr_blk, sizeof g_hdr_blk)) { g_log("header probe: header block unreadable"); return; }
     const uint32_t st4 = 4, big = 0x100000;
     memcpy(g_hdr_blk + 0xC, &st4, 4);
     memcpy(g_hdr_blk + 0x8C, &big, 4);
-    memcpy(g_hdr_blk + 0x90, &s90, 4);
-    memcpy(g_hdr_blk + 0x98, &s98, 4);
     const uint64_t cp = uint64_t(uintptr_t(copy));
     memcpy(g_hdr_blk + 0xA0, &cp, 8);
     g_hdr_data = copy;
