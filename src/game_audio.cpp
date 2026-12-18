@@ -506,9 +506,12 @@ void analyse(Stream& s, uint64_t skey, const uint8_t* c, uint32_t frames, uint32
                         if (g_log) g_log("game-sound: recognized Custom's song by its station (the game's length for it lagged)");
                     }
                 }
-                if (custom != s.custom && g_log)
-                    g_log("game-sound: a stream %s Custom's song (%s, %.1f s)", custom ? "plays" : "no longer plays",
+                if (custom != s.custom && g_log) {
+                    uint32_t sid = 0;
+                    memcpy(&sid, c + 4, 4);
+                    g_log("game-sound: stream %u %s Custom's song (%s, %.1f s)", sid, custom ? "plays" : "no longer plays",
                           kCatalog[item - 1].title, kCatalog[item - 1].seconds);
+                }
                 // A stream taken as Custom's next song is given back only when several packets agree it is
                 // another song: one packet pair can match another song by chance (seen at a song's start).
                 if (s.next) {

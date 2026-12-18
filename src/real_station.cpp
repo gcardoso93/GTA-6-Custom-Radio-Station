@@ -58,7 +58,8 @@ constexpr uintptr_t kRbInitRva = 0x4EE9AE0;
 constexpr uintptr_t kPlayRva = 0x4A7A60;          // play: request bit 1 (was wrongly called "stop" before)
 constexpr uintptr_t kStopRva = 0x318010;          // stop (sound, release ms): request bit 2
 constexpr uintptr_t kParamsInitRva = 0x52B3070;
-constexpr uintptr_t kApplyReqRva = 0x520A870;     // sound vtable [12]: applies the creation request (route at request+0x8C)
+constexpr uintptr_t kApplyReqRva = 0x520A870;
+constexpr uintptr_t kVoiceStartRva = 0x7FC70;     // voice vtable (65F4F10): makes the voice's decoder ([voice+0x60])     // sound vtable [12]: applies the creation request (route at request+0x8C)
 constexpr uintptr_t kFlagByteRva = 0x6D82750;      // the byte the TV and the radio put at params+0x391
 constexpr uintptr_t kTvAttachRet1 = 0x1AD03E2, kTvAttachRet2 = 0x1AD0647;   // the TV's two attach calls
 // The game's external stream sounds: the TV's, and the TV code's fallback. Tried in turn, one per new
@@ -92,6 +93,7 @@ const Check kChecks[] = {
     {kClockRva, {0x56,0x48,0x83,0xEC,0x20,0x48,0x89,0xCE,0x48,0x8B,0x41,0x78}, "track player clock"},
     {kParamsInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0xC5,0xFA,0x10,0x0D,0x5A,0x3E}, "sound settings init"},
     {kApplyReqRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x28,0xF6,0x82,0x8F,0x00}, "sound request apply"},
+    {kVoiceStartRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x68,0x8B,0x81,0x14,0x01}, "voice start"},
     {kTvAttachRet1 - 5, {0xE8,0xCE,0x02,0x00,0x00,0x41,0x80,0x64,0x24,0x3C,0xFD,0x48}, "TV attach call 1"},
     {kTvAttachRet2 - 5, {0xE8,0x69,0x00,0x00,0x00,0x80,0xA6,0x54,0x01,0x00,0x00,0xFD}, "TV attach call 2"},
 };
@@ -192,7 +194,7 @@ std::vector<SongWatch> g_songs;   // under g_mx
 // While you sit in a car on Custom, the plugin makes test sounds by itself (one change each), plays a
 // beeping two-tone in a known on/off pattern into them, records the game's own output and checks if the
 // pattern is in it. Custom's own music is not fed meanwhile, so only the test sounds can be heard.
-constexpr bool kAutoTest = true;
+constexpr bool kAutoTest = false;   // link probe build: Custom plays the normal way
 constexpr bool kAtRun = true;
 constexpr bool kListenOnly = false;
 constexpr bool kFlagTest = false;
@@ -495,6 +497,14 @@ bool __fastcall d_attach(void* sound, void* rb, uint32_t channels, uint32_t rate
     return o_attach(sound, mine ? mine : rb, mine ? 2 : channels, mine ? 48000 : rate);
 }
 
+// ---- LINK PROBE: from Custom's song sound to its decoder stream ------------------------
+constexpr bool kLinkProbe = true;
+std::atomic<int> g_custom_route{-1};
+std::atomic<DWORD> g_custom_route_ms{0};
+std::mutex g_lmx;
+std::vector<void*> g_custom_leaves;   // type 17 sounds on Custom's route (under g_lmx)
+std::vector<void*> g_custom_tops;     // Custom's song sounds (under g_lmx)
+
 void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* params)
 {
     if (!g_enabled.load() || uintptr_t(_ReturnAddress()) != uintptr_t(g_base + kCreateRetRva))
@@ -545,6 +555,19 @@ void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* pa
         g_at.player = player;
         if (!g_at.have_base) g_at.base_ms = GetTickCount();
         g_at.have_base = true;
+    }
+    if (kLinkProbe) {   // Custom's song is made the normal way; only its pieces are noted
+        void* r = o_create(entity, hash, handle_at, params);
+        void* top = fn<ResolveFn>(kResolveRva)(handle_at);
+        g_custom_route = static_cast<uint8_t*>(params)[0x394] & 0x7F;
+        g_custom_route_ms = GetTickCount();
+        {
+            std::lock_guard<std::mutex> lk(g_lmx);
+            g_custom_tops.push_back(top);
+            if (g_custom_tops.size() > 32) g_custom_tops.erase(g_custom_tops.begin());
+        }
+        g_log("link: Custom's song sound %p (type %d) on route %02X", top, sound_type(top), g_custom_route.load());
+        return r;
     }
     if (make_stream(entity, player, handle_at, params)) return nullptr;
     g_log("real station: falling back to the hidden song for this one");
@@ -1176,6 +1199,14 @@ uint64_t __fastcall d_apply(void* sound, uint8_t* req, void* local, void* a4)
     void* parent = reinterpret_cast<void*>(rq(static_cast<uint8_t*>(sound) + 0x78));
     const int ptype = sound_type(parent);
     const bool radio = radio_route(route);
+    if (kLinkProbe && route == g_custom_route.load() && GetTickCount() - g_custom_route_ms.load() < 15000) {
+        {
+            std::lock_guard<std::mutex> lk(g_lmx);
+            g_custom_leaves.push_back(sound);
+            if (g_custom_leaves.size() > 64) g_custom_leaves.erase(g_custom_leaves.begin());
+        }
+        g_log("link: Custom piece sound %p class %X type %d route %02X", sound, vt, type, route);
+    }
     bool first = false, dump = false;
     uint32_t n = 0;
     {
@@ -1188,7 +1219,7 @@ uint64_t __fastcall d_apply(void* sound, uint8_t* req, void* local, void* a4)
     }
     uint8_t b7e[2] = {};
     rd(static_cast<uint8_t*>(sound) + 0x7E, b7e, 2);
-    if (first || (radio && g_route_lines.fetch_add(1) < 60))
+    if (first && !kLinkProbe)
         g_log("route: %s sound %p class %X type %d route %02X%s (req 8C..8F %02X %02X %02X %02X, +7E %02X +7F %02X) "
               "+78 %p (type %d), #%u",
               first ? "NEW" : "radio", sound, vt, type, route, radio ? " RADIO" : "", rq8[0], rq8[1], rq8[2], rq8[3],
@@ -1211,6 +1242,61 @@ uint64_t __fastcall d_apply(void* sound, uint8_t* req, void* local, void* a4)
         for (const RouteKey& x : copy)
             g_log("route:   class %X type %d route %02X%s parent type %d: %u", x.vt, x.type, x.route,
                   radio_route(x.route) ? " RADIO" : "", x.ptype, x.n);
+    }
+    return r;
+}
+
+using VoiceStartFn = uint64_t(__fastcall*)(void* voice, void* a2, void* a3, void* a4);
+VoiceStartFn o_voice = nullptr;
+std::atomic<int> g_voice_logs{0};
+uint64_t __fastcall d_voice(void* voice, void* a2, void* a3, void* a4)
+{
+    const uint64_t r = o_voice(voice, a2, a3, a4);
+    if (!voice) return r;
+    uint8_t* v = static_cast<uint8_t*>(voice);
+    const uint64_t dec = rq(v + 0x60);
+    uint32_t sid = 0xFFFFFFFF, flags = 0;
+    rd(v + 0x114, &flags, 4);
+    const uint32_t codec = (flags >> 17) & 0xF;
+    if (dec && codec == 0xB) rd(reinterpret_cast<uint8_t*>(dec) + 0x5B58, &sid, 4);
+    // which sounds does the voice point to?
+    uint64_t q[0x80] = {};
+    rd(v, q, sizeof q);
+    std::vector<void*> leaves, tops;
+    { std::lock_guard<std::mutex> lk(g_lmx); leaves = g_custom_leaves; tops = g_custom_tops; }
+    char hits[400];
+    int k = 0;
+    hits[0] = 0;
+    bool custom = false;
+    for (int i = 0; i < 0x80 && k < 360; ++i) {
+        if (q[i] < 0x10000 || (q[i] & 7)) continue;
+        const uint64_t vtp = rq(reinterpret_cast<void*>(q[i]));
+        const uint32_t vt = uint32_t(vtp - uintptr_t(g_base));
+        const bool snd = vt == 0x65F7E20 || vt == 0x65F9010 || vt == 0x65F9580 || vt == 0x65F7F30;
+        bool mine = false;
+        for (void* l : leaves) if (l == reinterpret_cast<void*>(q[i])) mine = true;
+        for (void* t : tops) if (t == reinterpret_cast<void*>(q[i])) mine = true;
+        if (snd || mine) {
+            k += std::snprintf(hits + k, sizeof hits - k, " +%X->%llX(class %X%s)", i * 8, (unsigned long long)q[i], vt,
+                               mine ? " CUSTOM" : "");
+            custom = custom || mine;
+        }
+    }
+    // the other way: does a Custom piece hold this voice's address?
+    for (void* l : leaves) {
+        uint64_t b[0x60] = {};
+        if (!rd(l, b, sizeof b)) continue;
+        for (int i = 0; i < 0x60; ++i)
+            if (b[i] == uint64_t(uintptr_t(voice)) && k < 360) {
+                k += std::snprintf(hits + k, sizeof hits - k, " [Custom piece %p +%X holds the voice]", l, i * 8);
+                custom = true;
+            }
+    }
+    if (custom || g_voice_logs.fetch_add(1) < 40) {
+        g_log("link: voice %p started: decoder %llX codec %u stream %u flags %08X%s%s", voice, (unsigned long long)dec,
+              codec, sid, flags, custom ? " CUSTOM" : "", hits);
+        static std::atomic<int> dumps{0};
+        if (custom && dumps.fetch_add(1) < 3) dump_bytes("custom voice", voice, 0x180);
     }
     return r;
 }
@@ -1279,6 +1365,13 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
             L("route probe: could not hook the request apply (probe off)");
         else
             L("route probe: on");
+    }
+    if (kLinkProbe) {
+        void* vs = g_base + kVoiceStartRva;
+        if (MH_CreateHook(vs, (void*)&d_voice, (void**)&o_voice) != MH_OK || MH_EnableHook(vs) != MH_OK)
+            L("link probe: could not hook voice start");
+        else
+            L("link probe: on");
     }
     std::thread(writer).detach();
     g_enabled = true;
