@@ -134,6 +134,7 @@ constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
 constexpr bool kOwnBlocks = true;    // clean-up: the plugin answers the block reads of Custom's song (no disk read)
+constexpr bool kFastEnd = true;     // test: Custom's song jumps to 90 s before its end (track end + song end within minutes)
 constexpr bool kKeepTrack = true;    // clean-up: Custom's track never ends (no song change every 84 minutes)     // own decoder plays the test beep instead of your music   // test: Custom's song voice gets the plugin's decoder pump (test tone)    // option 2: read Custom's wave slot (block loader) details
 constexpr bool kMonoTest = false;   // mix3: our stream attached as mono   // compare our stream's leaf with a song's leaf on the radio route
 thread_local int t_f8d = -1, t_f8e = -1;
@@ -1427,9 +1428,9 @@ void life_watch()
             stopped = false;
             g_log("own decoder: pumps RESUMED");
         }
-        if (!stopped && now - last_beat > 60000) {
+        if (!stopped && now - last_beat > (kFastEnd ? 15000u : 60000u)) {
             last_beat = now;
-            life_state("60 s check", g_last_dec.load());
+            life_state(kFastEnd ? "15 s check" : "60 s check", g_last_dec.load());
         }
     }
 }
@@ -1576,6 +1577,27 @@ void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
         t.voice = v;
     }
     *obj = uint64_t(uintptr_t(&g_myvt[1]));
+    if (kFastEnd) {
+        // Test: move the first taken voice's song position to 90 s before the end of the song file.
+        static std::atomic<int> jumped{0};
+        const uint64_t hdr = rq(reinterpret_cast<void*>(uintptr_t(tb + uint64_t(sid) * 0x868 + 0xD0)));
+        uint32_t hs[6] = {};
+        uint32_t ac = 0;
+        memcpy(&ac, v + 0xAC, 4);
+        if (hdr && rd(reinterpret_cast<void*>(uintptr_t(hdr)), hs, sizeof hs)) {
+            g_log("fast end: song header: blocks %u, block size %X, %u, hash %08X, samples %u, rate %u; voice position %u (%.1f s)",
+                  hs[0], hs[1], hs[2], hs[3], hs[4], hs[5], ac, ac / 96000.0);
+            uint64_t total = uint64_t(hs[0]) * 0x2CA600u;   // the song's blocks hold 0x2CA600 samples (both channels) each
+            if (hs[4] > 400000000u && hs[4] < 600000000u) total = hs[4];
+            else if (hs[4] > 200000000u && hs[4] < 300000000u) total = uint64_t(hs[4]) * 2;
+            if (total > 96000ull * 120 && jumped.fetch_add(1) == 0) {
+                const uint32_t to = uint32_t(total - 96000ull * 90);
+                memcpy(v + 0xAC, &to, 4);
+                g_log("fast end: voice position %u -> %u: 90 s before the song file's end (%llu = %.1f s)", ac, to,
+                      (unsigned long long)total, total / 96000.0);
+            }
+        }
+    }
     g_log("own decoder: TOOK Custom's voice %p (slot %04X) decoder %llX: channels %u, rate %u, dec+D4 %u, dec+E0 %u", v, sid,
           (unsigned long long)dec, unsigned(v[0x78]), unsigned(*reinterpret_cast<uint16_t*>(v + 0xBC)), d4, e0);
 }
@@ -1647,6 +1669,26 @@ uint64_t __fastcall d_track_end(void* player)
             const uint64_t st = rq(pl + 0x78);
             uint16_t idx = 0;
             if (st) rd(reinterpret_cast<uint8_t*>(uintptr_t(st)) + 8, &idx, 2);
+            if (kFastEnd) {
+                // Test: move this player's track so that it began (length - 90 s) ago: its end comes in 90 s.
+                static void* s_shifted[8] = {};
+                bool done = false;
+                for (void* p : s_shifted) done = done || p == player;
+                const double* clk = fn<double*(__fastcall*)(uint32_t)>(0x51D3C40)(idx);
+                double len = 0, start = 0;
+                rd(pl + 0x350, &len, 8);
+                rd(pl + 0x80, &start, 8);
+                if (!done && clk && len > 300.0) {
+                    for (void*& p : s_shifted) if (!p) { p = player; break; }
+                    const double now = *clk;
+                    const double ns = now - (len - 90.0), ne = ns + len;
+                    memcpy(pl + 0x80, &ns, 8);
+                    memcpy(pl + 0x70, &ne, 8);
+                    g_log("fast end: Custom's track (length %.1f s) start %.1f -> %.1f, end %.1f -> %.1f (clock %.1f): ends in 90 s",
+                          len, start, ns, end, ne, now);
+                    end = ne;
+                }
+            }
             static double s_logged_end = -1;
             if (end != s_logged_end && g_keep_logs.fetch_add(1) < 20) {
                 s_logged_end = end;
