@@ -2442,7 +2442,13 @@ constexpr bool kOwnList = true;
 // shared with its template station. Cleared, so the game builds Custom's own (its tables create their buckets when
 // the count is 0); cleared again only if the template's table comes back (clone rebuilt).
 constexpr bool kOwnHistory = false;  // own_hist1: cleared -> the game never rebuilt it and every pick fell back to The Vault's track
-constexpr bool kHistProbe = true;    // probe hist2: log the pick's history check (D6AEB0) for Custom's station
+constexpr bool kHistProbe = true; 
+// own_hist2: the pick checks Custom's category (2BE42A81) against the second table; the game never makes that table
+// for the clone, so the plugin builds Custom's own (one node 2BE42A81 -> an empty 16-entry list, shaped as the game's)
+// with the game's allocator, on the game thread that runs the check, right before the first check.
+constexpr bool kOwnHistory2 = true;
+std::atomic<uint64_t> g_hist_mine{0};
+std::atomic<bool> g_hist_failed{false};   // probe hist2: log the pick's history check (D6AEB0) for Custom's station
 uint64_t g_hist_shared = 0;
 constexpr uint32_t kOwnListId = 0x002FFE94u, kOwnListName = 0x5C0570E1u, kOwnListRef = 0xFE000200u;
 constexpr uint32_t kOwnTrackId = 0x002FFE95u, kOwnTrackName = 0x5C0570E0u, kOwnTrackRef = 0xFE000240u;
@@ -2572,8 +2578,58 @@ void list_watch()
 // the track's +8) must have a node in the station's second table; returns the node's value or null (rejected).
 using HistCheckFn = void*(__fastcall*)(void* station, uint8_t* track);
 HistCheckFn o_hist_check = nullptr;
+void own_history_install(uint8_t* cs)
+{
+    uint64_t cur = 0;
+    memcpy(&cur, cs + 0x3D0, 8);
+    // Only once, and again only if the shared table comes back (clone rebuilt); a table the game made or grew for
+    // Custom is left alone.
+    static uint64_t shared = 0;
+    if (g_hist_failed.load() || (cur && cur == g_hist_mine.load())) return;
+    if (g_hist_mine.load() && cur != shared) return;
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return;
+    struct Done { ~Done() { busy = false; } } done;
+    if (!shared) shared = cur;
+    auto alloc = fn<uint8_t*(__fastcall*)(size_t)>(0x4F97130);
+    // The shape of the shared table's node for 2BE42A81 (value: count, cap, entries, then two more dwords).
+    uint8_t tv[0x20] = {};
+    uint32_t tb = 0;
+    memcpy(&tb, cs + 0x3D8, 4);
+    if (cur && tb && tb < 1024) {
+        for (uint64_t nd = rq(reinterpret_cast<void*>(uintptr_t(cur + 8ull * (0x2BE42A81u % tb)))); nd; nd = rq(reinterpret_cast<void*>(uintptr_t(nd + 0x10)))) {
+            uint32_t key = 0;
+            if (!rd(reinterpret_cast<void*>(uintptr_t(nd)), &key, 4)) break;
+            if (key == 0x2BE42A81u) { const uint64_t v = rq(reinterpret_cast<void*>(uintptr_t(nd + 8))); if (v) rd(reinterpret_cast<void*>(uintptr_t(v)), tv, 0x20); break; }
+        }
+    }
+    constexpr uint32_t kBuckets = 11, kSlots = 16;
+    uint8_t* buckets = alloc(8 * kBuckets);
+    uint8_t* node = alloc(0x18);
+    uint8_t* val = alloc(0x20);
+    uint8_t* ents = alloc(0x10 * kSlots);
+    if (!buckets || !node || !val || !ents) { g_hist_failed = true; g_log("own history: allocation failed; Custom keeps the shared history"); return; }
+    memset(buckets, 0, 8 * kBuckets);
+    memset(node, 0, 0x18);
+    memset(ents, 0, 0x10 * kSlots);
+    memcpy(val, tv, 0x20);
+    p32(val, kSlots); p32(val + 4, kSlots); p64(val + 8, uint64_t(uintptr_t(ents)));
+    if (!tv[0x10] && !tv[0x11]) { p32(val + 0x10, kSlots); p32(val + 0x14, kSlots); }
+    p32(node, 0x2BE42A81u); p64(node + 8, uint64_t(uintptr_t(val)));
+    p64(buckets + 8 * (0x2BE42A81u % kBuckets), uint64_t(uintptr_t(node)));
+    const uint32_t nb = kBuckets, nn = 1;
+    memcpy(cs + 0x3D8, &nb, 4);
+    memcpy(cs + 0x3E0, &nn, 4);
+    const uint64_t bp = uint64_t(uintptr_t(buckets));
+    memcpy(cs + 0x3D0, &bp, 8);
+    g_hist_mine = bp;
+    g_log("own history: Custom gets its own second table %p (1 category 2BE42A81, empty; the game's memory) instead of the shared %llX "
+          "(%u buckets); shape from the shared node: %08X %08X .. %08X %08X (thread %lu)", buckets, (unsigned long long)cur, tb,
+          rd32p(uintptr_t(tv)), rd32p(uintptr_t(tv + 4)), rd32p(uintptr_t(tv + 0x10)), rd32p(uintptr_t(tv + 0x14)), GetCurrentThreadId());
+}
 void* __fastcall d_hist_check(void* station, uint8_t* track)
 {
+    if (kOwnHistory2 && station && uintptr_t(station) == wheel_clone()) own_history_install(static_cast<uint8_t*>(station));
     void* r = o_hist_check(station, track);
     const uintptr_t c = wheel_clone();
     if (c && uintptr_t(station) == c && track) {
