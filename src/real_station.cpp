@@ -139,8 +139,9 @@ constexpr bool kMixProbe = false;
 constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
-constexpr bool kLookupTrace = false; // probe: log every record lookup of Custom's ids/refs and who called it
-constexpr bool kTrackProbe = false;  // probe: dump Custom's track table (station +0x3B8: buckets, nodes, values, entries)
+constexpr bool kLookupTrace = false;
+constexpr bool kTrackTrace = true;  // probe track2: watch The Vault's track list ids from game start; each lookup (function, id, caller) logged once, records dumped // probe: log every record lookup of Custom's ids/refs and who called it
+constexpr bool kTrackProbe = true;   // probe: dump Custom's track table (station +0x3B8: buckets, nodes, values, entries)
 constexpr bool kOwnSongRecords = false;  // own_song1: a copied sound record in a plugin chunk -> creation failed, then a crash
 constexpr bool kOwnRec = true;      // own_rec1: Custom's track gets the plugin's own sound record (id, ref and record answered by the lookup hooks)
 constexpr bool kOwnSong = true;     // prototype: Custom plays its own song (own sound record, song number and header), not The Vault's
@@ -2205,7 +2206,7 @@ void track_probe(uint8_t* pl)
     g_log("track probe: player length %.2f start %.2f, track record %llX", len, start, (unsigned long long)trk);
 }
 // Lookup trace: which lookup functions resolve Custom's ids and refs, and from where.
-std::atomic<uint32_t> g_watch[12];
+std::atomic<uint32_t> g_watch[32];
 std::atomic<int> g_watch_n{0};
 std::atomic<int> g_trace_logs{0};
 std::atomic<bool> g_trace_on{false};
@@ -2213,20 +2214,54 @@ bool watched(uint32_t v)
 {
     if (!g_trace_on.load(std::memory_order_relaxed) || v + 2 < 3) return false;
     const int n = g_watch_n.load(std::memory_order_relaxed);
-    for (int i = 0; i < n && i < 12; ++i)
+    for (int i = 0; i < n && i < 32; ++i)
         if (g_watch[i].load(std::memory_order_relaxed) == v) return true;
     return false;
+}
+void watch_add_seed(uint32_t v)
+{
+    const int i = g_watch_n.load();
+    if (i >= 32) return;
+    g_watch[i] = v;
+    g_watch_n = i + 1;
 }
 void watch_add(uint32_t v)
 {
     if (v + 2 < 3 || watched(v)) return;
     const int i = g_watch_n.load();
-    if (i >= 12) return;
+    if (i >= 32) return;
     g_watch[i] = v;
     g_watch_n = i + 1;
 }
+std::atomic<uint64_t> g_trace_seen[512];
+bool trace_new(uint64_t key)
+{
+    if (!key) key = 1;
+    for (auto& s : g_trace_seen) {
+        uint64_t cur = s.load(std::memory_order_relaxed);
+        if (cur == key) return false;
+        if (!cur) {
+            if (s.compare_exchange_strong(cur, key)) return true;
+            if (cur == key) return false;
+        }
+    }
+    return false;
+}
 void trace_log(const char* fnm, uint32_t v, const void* res, const void* ret)
 {
+    if (kTrackTrace) {
+        const uint64_t key = (uint64_t(uintptr_t(fnm)) << 48) ^ (uint64_t(v) << 24) ^ uint64_t(uintptr_t(ret) - uintptr_t(g_base));
+        if (!trace_new(key)) return;
+        if (g_trace_logs.fetch_add(1) >= 400) return;
+        g_log("track trace: %s(%08X) -> %p, from game+%llX (thread %lu)", fnm, v, res,
+              (unsigned long long)(uintptr_t(ret) - uintptr_t(g_base)), GetCurrentThreadId());
+        if (res && uintptr_t(res) > 0x10000 && strstr(fnm, "record") && trace_new(0xD000000000000000ull ^ uintptr_t(res))) {
+            char t[64];
+            snprintf(t, sizeof t, "track trace: record of %08X", v);
+            dump_bytes(t, res, 0x80);
+        }
+        return;
+    }
     if (g_trace_logs.fetch_add(1) >= 120) return;
     g_log("lookup trace: %s(%08X) -> %p, called from game+%llX (thread %lu)", fnm, v, res,
           (unsigned long long)(uintptr_t(ret) - uintptr_t(g_base)), GetCurrentThreadId());
@@ -2817,6 +2852,12 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
         for (auto& h : hs) {
             void* t = g_base + h.rva;
             if (MH_CreateHook(t, h.d, h.o) != MH_OK || MH_EnableHook(t) != MH_OK) L("lookup trace: could not hook %s", h.n);
+        }
+        if (kTrackTrace) {
+            for (uint32_t v : {0x2BE42A81u, 0xF2E0DEB8u, 0x00217A94u, 0x00217A95u, 0xBFDB2016u, 0x002160A1u, 0xE6C6CA55u, 0x68DCF72Cu})
+                watch_add_seed(v);
+            g_trace_on = true;
+            L("track trace: PROBE: watching The Vault's track list ids from game start (each lookup logged once)");
         }
         L(kLookupTrace ? "lookup trace: PROBE: logging the lookups of Custom's ids at its first track start" : "own record: PROTOTYPE: Custom gets its own sound record (lookups answered by the plugin)");
     }
