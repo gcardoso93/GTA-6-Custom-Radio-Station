@@ -141,7 +141,8 @@ constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
 constexpr bool kLookupTrace = false;
 constexpr bool kTrackTrace = false; // probe track2: watch The Vault's track list ids from game start; each lookup (function, id, caller) logged once, records dumped // probe: log every record lookup of Custom's ids/refs and who called it
-constexpr bool kTrackProbe = true;   // probe: dump Custom's track table (station +0x3B8: buckets, nodes, values, entries)
+constexpr bool kTrackProbe = false;
+constexpr bool kLeftProbe = true;   // probe leftovers1: what ids 002000B2 / 0012B423 / 0012B424 are; Custom's second table (+0x3D0) over time  // probe: dump Custom's track table (station +0x3B8: buckets, nodes, values, entries)
 constexpr bool kOwnSongRecords = false;  // own_song1: a copied sound record in a plugin chunk -> creation failed, then a crash
 constexpr bool kOwnRec = true;      // own_rec1: Custom's track gets the plugin's own sound record (id, ref and record answered by the lookup hooks)
 constexpr bool kOwnSong = true;     // prototype: Custom plays its own song (own sound record, song number and header), not The Vault's
@@ -2188,6 +2189,70 @@ void track_probe_list(const char* tag, uintptr_t tab, uint32_t cnt)
         }
     }
 }
+// Leftovers probe: Custom's second table (+0x3D0: buckets of nodes {key, value, next}; value {count, cap, entries of
+// 0x10 with a record pointer at +8}). Logged at Custom's first track start and at later starts at least 60 s apart.
+void list2_summary(const char* when)
+{
+    const uintptr_t st = wheel_clone();
+    if (!st) return;
+    const uintptr_t tab = uintptr_t(rq(reinterpret_cast<void*>(st + 0x3D0)));
+    const uint32_t cnt = rd32p(st + 0x3D8);
+    g_log("leftovers: Custom's second table (%s): %llX, %u buckets", when, (unsigned long long)tab, cnt);
+    if (!tab || cnt > 64) return;
+    int nodes = 0;
+    for (uint32_t i = 0; i < cnt; ++i)
+        for (uint64_t nd = rq(reinterpret_cast<void*>(tab + 8ull * i)); nd && nodes < 40; nd = rq(reinterpret_cast<void*>(uintptr_t(nd + 0x10))), ++nodes) {
+            uint32_t key = 0, n = 0, cap = 0;
+            rd(reinterpret_cast<void*>(uintptr_t(nd)), &key, 4);
+            const uint64_t val = rq(reinterpret_cast<void*>(uintptr_t(nd + 8)));
+            if (val) { rd(reinterpret_cast<void*>(uintptr_t(val)), &n, 4); rd(reinterpret_cast<void*>(uintptr_t(val + 4)), &cap, 4); }
+            const uint64_t arr = val ? rq(reinterpret_cast<void*>(uintptr_t(val + 8))) : 0;
+            char line[512];
+            int o = snprintf(line, sizeof line, "leftovers:   %08X count %u cap %u:", key, n, cap);
+            for (uint32_t j = 0; arr && j < n && j < 16 && o < 440; ++j) {
+                uint8_t e[0x10] = {};
+                if (!rd(reinterpret_cast<void*>(uintptr_t(arr + 0x10ull * j)), e, 0x10)) break;
+                uint64_t ptr = 0, t0 = 0;
+                memcpy(&t0, e, 8);
+                memcpy(&ptr, e + 8, 8);
+                if (!ptr && !t0) continue;
+                uint32_t h[3] = {};
+                if (ptr) rd(reinterpret_cast<void*>(uintptr_t(ptr)), h, 12);
+                double tv = 0;
+                memcpy(&tv, &t0, 8);
+                o += snprintf(line + o, sizeof line - o, " [%u: t %.1f rec %llX %08X %08X]", j, tv, (unsigned long long)ptr, h[0], h[2]);
+            }
+            g_log("%s", line);
+        }
+}
+void left_probe_start()
+{
+    static std::atomic<int> dumps{0};
+    static std::atomic<DWORD> last{0};
+    const DWORD now = GetTickCount();
+    if (dumps.load() >= 3 || (dumps.load() > 0 && now - last.load() < 60000)) return;
+    const int d = dumps.fetch_add(1);
+    last = now;
+    char w[48];
+    snprintf(w, sizeof w, "Custom track start #%d", d + 1);
+    list2_summary(w);
+}
+void left_probe_ids()
+{
+    for (uint32_t id : {0x002000B2u, 0x0012B423u, 0x0012B424u, 0x00202359u}) {
+        uint32_t name = 0xFFFFFFFFu, ref = 0xFFFFFFFFu;
+        const bool hn = fn<bool(__fastcall*)(uint32_t, uint32_t*)>(0x4E66290)(id, &name);
+        fn<void(__fastcall*)(uint32_t, uint32_t*)>(0x4DD3330)(id, &ref);
+        g_log("leftovers: id %08X: name %s%08X, ref %08X", id, hn ? "" : "(none) ", name, ref);
+        for (int i = 0; i < 8 && ref + 2 >= 3; ++i)
+            if (void* st = rec_store(i))
+                if (uint8_t* r = rec_find(st, ref)) {
+                    char t[64];
+                    snprintf(t, sizeof t, "leftovers: id %08X in store %d", id, i);
+                    dump_bytes(t, r, 0x40);
+                }
+    }
+}
 void track_probe(uint8_t* pl)
 {
     static std::atomic<int> k{0};
@@ -2448,6 +2513,7 @@ void list_watch()
                 g_log("own list: the game's sound record for %08X %s the plugin's (%d bytes differ)", kVaultSoundId,
                       diff ? "DIFFERS FROM" : "matches", diff);
                 if (diff) dump_bytes("own list: the game's sound record", gr, 0x2E);
+                if (kLeftProbe) left_probe_ids();
             }
         }
         uint8_t* cs = reinterpret_cast<uint8_t*>(c);
@@ -2617,6 +2683,7 @@ uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64
     }
     if (custom && kRecordProbe) record_probe(pl);
     if (custom && kTrackProbe) track_probe(pl);
+    if (custom && kLeftProbe) left_probe_start();
     if (custom && kLookupTrace) trace_start(pl);
     if (custom && kOwnSong) {
         own_song_prepare(uint32_t(a2));
