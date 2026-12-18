@@ -134,6 +134,7 @@ constexpr bool kMixProbe = false;
 constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
+constexpr bool kRecordProbe = true; // probe: follow Custom's track record through the game's metadata (where does asset F8D come from)
 constexpr bool kHeaderProbe = true; // probe: log the song's header block (block -1); once it has loaded, the plugin answers it from its own copy
 constexpr bool kOwnBlocks = true;    // clean-up: the plugin answers the block reads of Custom's song (no disk read)
 constexpr bool kFastEnd = false;    // test: Custom's song jumps to 90 s before its end (track end + song end within minutes)
@@ -1710,6 +1711,19 @@ void hdr_note(void* r)
     g_hdr_size = n;
     g_hdr_ready = true;
     g_log("header probe: copied The Vault's header (%u bytes); from now on the plugin answers it", n);
+    HMODULE me = nullptr;
+    wchar_t path[MAX_PATH] = {};
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&hdr_note), &me) &&
+        GetModuleFileNameW(me, path, MAX_PATH)) {
+        std::wstring f(path);
+        f = f.substr(0, f.find_last_of(L"\\/") + 1) + L"gta6-custom-radio\\vault_header.bin";
+        if (FILE* fp = _wfopen(f.c_str(), L"wb")) {
+            fwrite(copy, 1, n, fp);
+            fclose(fp);
+            g_log("header probe: header saved to plugins\\gta6-custom-radio\\vault_header.bin");
+        }
+    }
 }
 void* __fastcall d_cache_get(void* cache, uint64_t key, uint32_t a3, uint32_t a4, uint8_t prio)
 {
@@ -1798,6 +1812,71 @@ void fe_pull_end()
     g_fe_end_done = true;
     g_log("fast end: Custom's track end %.1f -> %.1f (clock %.1f): the track's end time comes in 90 s", end, ne, now);
 }
+// Record probe. Metadata refs are (chunk << 24) | offset into the store's loaded chunks (4DD3390: store+0x58 array
+// of 0xF8-byte chunk entries, +0x10 base, +0x18 size; bounds-checked, returns 0 when not valid); 4DD3330 turns a
+// name hash into a ref. Starting at Custom's track (player +0x2F8, sound name hash at +0xC), each dword of a record
+// is tried as a ref and as a hash, two levels deep, and any record holding the asset id F8D is reported.
+using RefFindFn = uint8_t*(__fastcall*)(void* store, uint32_t ref);
+using HashRefFn = void(__fastcall*)(uint32_t hash, uint32_t* ref);
+std::atomic<int> g_rec_runs{0};
+int g_rec_found = 0;
+uint8_t* rec_find(void* store, uint32_t ref) { return ref + 2 >= 3 ? fn<RefFindFn>(0x4DD3390)(store, ref) : nullptr; }
+void rec_walk(void* store, uint8_t* rec, const char* path, int depth)
+{
+    uint8_t b[0x200] = {};
+    if (!rd(rec, b, sizeof b)) return;
+    for (int i = 0; i + 4 <= int(sizeof b); i += 4) {
+        uint32_t d;
+        memcpy(&d, b + i, 4);
+        if (d == kCustomAsset)
+            g_log("record probe: ASSET %X at %s +%X (record %p, type %02X)", kCustomAsset, path, i, rec, b[0]);
+    }
+    if (depth >= 2) return;
+    for (int i = 4; i + 4 <= 0x80; i += 4) {
+        uint32_t d;
+        memcpy(&d, b + i, 4);
+        if (!d || d == 0xFFFFFFFFu) continue;
+        uint8_t* c = rec_find(store, d);
+        const char* how = "ref";
+        if (!c) {
+            uint32_t ref = 0xFFFFFFFFu;
+            fn<HashRefFn>(0x4DD3330)(d, &ref);
+            if (ref != 0xFFFFFFFFu) { c = rec_find(store, ref); how = "hash"; }
+        }
+        if (!c || c == rec || g_rec_found > 40) continue;
+        ++g_rec_found;
+        char sub[96];
+        snprintf(sub, sizeof sub, "%s+%X(%s %08X)", path, i, how, d);
+        uint8_t t = 0;
+        rd(c, &t, 1);
+        g_log("record probe: %s -> record %p type %02X", sub, c, t);
+        dump_bytes(sub, c, 0x60);
+        rec_walk(store, c, sub, depth + 1);
+    }
+}
+void record_probe(uint8_t* pl)
+{
+    if (g_rec_runs.fetch_add(1) >= 2) return;
+    g_rec_found = 0;
+    const uint64_t trk = rq(pl + 0x2F8), t2 = rq(pl + 0x2F0);
+    g_log("record probe: Custom's player %p, track metadata %llX, +2F0 %llX", pl, (unsigned long long)trk, (unsigned long long)t2);
+    if (trk) dump_bytes("record probe: track +2F8", reinterpret_cast<void*>(uintptr_t(trk)), 0x40);
+    if (t2) dump_bytes("record probe: +2F0", reinterpret_cast<void*>(uintptr_t(t2)), 0x40);
+    if (!trk) return;
+    void* store = fn<void*(__fastcall*)(int)>(0x4DDB100)(2);
+    uint32_t hash = 0, ref = 0xFFFFFFFFu;
+    rd(reinterpret_cast<void*>(uintptr_t(trk + 0xC)), &hash, 4);
+    fn<HashRefFn>(0x4DD3330)(hash, &ref);
+    uint8_t* rec = (store && ref != 0xFFFFFFFFu) ? rec_find(store, ref) : nullptr;
+    uint16_t nchunks = 0;
+    if (store) rd(static_cast<uint8_t*>(store) + 0x60, &nchunks, 2);
+    g_log("record probe: store %p (%u chunks), sound hash %08X -> ref %08X -> record %p", store, nchunks, hash, ref, rec);
+    if (!rec) return;
+    dump_bytes("record probe: sound record", rec, 0x80);
+    rec_walk(store, rec, "sound", 0);
+    rec_walk(store, reinterpret_cast<uint8_t*>(uintptr_t(trk)), "track", 1);
+    g_log("record probe: done (%d records followed)", g_rec_found);
+}
 uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
                                   uint64_t a8)
 {
@@ -1831,6 +1910,7 @@ uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64
             }
         }
     }
+    if (custom && kRecordProbe) record_probe(pl);
     const uint64_t r = o_track_start(player, a2, a3, a4, a5, a6, a7, a8);
     if (custom) {
         static std::atomic<int> k{0};
@@ -2170,12 +2250,12 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
         else
             L("own decoder: Custom's song blocks come from the plugin");
     }
-    if (kOwnDecoder && kFastEnd) {
+    if (kOwnDecoder && (kFastEnd || kRecordProbe)) {
         void* ts = g_base + 0x245BA80;
         if (MH_CreateHook(ts, (void*)&d_track_start, (void**)&o_track_start) != MH_OK || MH_EnableHook(ts) != MH_OK)
             L("fast end: could not hook the track start; test off");
         else
-            L("fast end: TEST BUILD: Custom's track starts 90 s before its end, and its end time comes 90 s later");
+            L(kFastEnd ? "fast end: TEST BUILD: Custom's track starts 90 s before its end, and its end time comes 90 s later" : "record probe: watching Custom's track start");
     }
     if (kOwnDecoder && kKeepTrack) {
         void* te = g_base + 0x245AEE0;
