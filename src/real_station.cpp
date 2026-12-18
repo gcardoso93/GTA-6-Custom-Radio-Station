@@ -97,6 +97,8 @@ const Check kChecks[] = {
     {kVoiceStartRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x68,0x8B,0x81,0x14,0x01}, "voice start"},
     {0x1488D00, {0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53}, "block request"},
     {0x6EF0, {0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x60,0x48,0x8B}, "block submit"},
+    {0x11CA840, {0x41,0x57,0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x30,0x48}, "block cache get"},
+    {0x245AEE0, {0x56,0x48,0x83,0xEC,0x20,0x48,0x89,0xCE,0x48,0x8B,0x41,0x78}, "track end check"},
     {kLeafUpdateRva, {0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x83}, "leaf sound update"},
     {0x513D130, {0x44,0x0F,0xB6,0x51,0x7E,0x4C,0x8B,0x05,0x64,0x69,0xA3,0x05}, "sound slot value"},
     {kTvAttachRet1 - 5, {0xE8,0xCE,0x02,0x00,0x00,0x41,0x80,0x64,0x24,0x3C,0xFD,0x48}, "TV attach call 1"},
@@ -128,9 +130,11 @@ bool g_long_show = false;
 bool g_full_volume = false;   // real_station_volume=1: start the sound at 0 dB instead of the radio's -100 dB
 constexpr bool kLinkProbe = true;    // slot probe build: Custom plays the normal way
 constexpr bool kMixProbe = false;
-constexpr bool kSlotProbe = true;
+constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
-constexpr bool kOwnTone = false;     // own decoder plays the test beep instead of your music   // test: Custom's song voice gets the plugin's decoder pump (test tone)    // option 2: read Custom's wave slot (block loader) details
+constexpr bool kOwnTone = false;
+constexpr bool kOwnBlocks = true;    // clean-up: the plugin answers the block reads of Custom's song (no disk read)
+constexpr bool kKeepTrack = true;    // clean-up: Custom's track never ends (no song change every 84 minutes)     // own decoder plays the test beep instead of your music   // test: Custom's song voice gets the plugin's decoder pump (test tone)    // option 2: read Custom's wave slot (block loader) details
 constexpr bool kMonoTest = false;   // mix3: our stream attached as mono   // compare our stream's leaf with a song's leaf on the radio route
 thread_local int t_f8d = -1, t_f8e = -1;
 thread_local bool t_ours = false;   // inside our own test sound's create
@@ -1423,9 +1427,9 @@ void life_watch()
             stopped = false;
             g_log("own decoder: pumps RESUMED");
         }
-        if (!stopped && now - last_beat > 15000) {
+        if (!stopped && now - last_beat > 60000) {
             last_beat = now;
-            life_state("15 s check", g_last_dec.load());
+            life_state("60 s check", g_last_dec.load());
         }
     }
 }
@@ -1468,11 +1472,16 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
             size_t got = 0;
             if (t) {
                 if (!t->cursor_set.load()) {
-                    t->cursor = game_feed_reader_start(48000 * 35 / 100);
+                    t->cursor = game_feed_reader_start(48000 * 45 / 100);
                     t->cursor_set = true;
                 }
                 uint64_t c = t->cursor.load();
-                got = game_feed_peek(&c, buf, size_t(frames));
+                // Safety margin: stay at least 0.3 s behind the newest music, so a hiccup of the source
+                // (Spotify's recording comes in bursts) never empties the game's buffer.
+                const long long ahead = game_feed_reader_ahead(c) - 48000LL * 30 / 100;
+                size_t allow = ahead > 0 ? size_t(ahead) : 0;
+                if (allow > size_t(frames)) allow = size_t(frames);
+                got = allow ? game_feed_peek(&c, buf, allow) : 0;
                 t->cursor = c + got;
                 t->last_pump = GetTickCount();
             }
@@ -1569,6 +1578,85 @@ void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
     *obj = uint64_t(uintptr_t(&g_myvt[1]));
     g_log("own decoder: TOOK Custom's voice %p (slot %04X) decoder %llX: channels %u, rate %u, dec+D4 %u, dec+E0 %u", v, sid,
           (unsigned long long)dec, unsigned(v[0x78]), unsigned(*reinterpret_cast<uint16_t*>(v + 0xBC)), d4, e0);
+}
+
+// ---- clean-up: no disk read, no track end ----------------------------------------------------------
+// The block cache get (11CA840: cache, key = block << 32 | asset, ...) -> block object. For Custom's song the
+// plugin answers with its own placeholder blocks: a valid header (one stream, 0xFE packets, seek table) and
+// zeroed data. The data is never decoded (the plugin is the decoder), so nothing is read from the song file.
+using CacheGetFn = void*(__fastcall*)(void* cache, uint64_t key, uint32_t a3, uint32_t a4, uint8_t prio);
+CacheGetFn o_cache_get = nullptr;
+alignas(16) uint8_t g_blk[4][0xB0];
+uint8_t* g_blk_data = nullptr;
+std::atomic<int> g_blk_logs{0};
+void own_blocks_init()
+{
+    g_blk_data = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x80000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!g_blk_data) return;
+    uint32_t* h = reinterpret_cast<uint32_t*>(g_blk_data);
+    h[0] = 0xFFFFFFFFu;    // stream descriptor marker (0x18-byte descriptors)
+    h[1] = 0xFE;           // 2 KB packets in the block
+    h[2] = 0;
+    h[3] = 0x2CA600;       // samples (all channels) in the block, as the game's own blocks
+    h[4] = 0;
+    h[5] = 0;
+    uint32_t* seek = h + 6;   // seek table: 0xFE entries
+    for (uint32_t i = 0; i < 0xFE; ++i) seek[i] = i * (0x2CA600u / 0xFE);
+    for (int b = 0; b < 4; ++b) {
+        uint8_t* o = g_blk[b];
+        memset(o, 0, sizeof g_blk[b]);
+        const uint64_t key = (uint64_t(b) << 32) | kCustomAsset;
+        memcpy(o + 4, &key, 8);
+        const uint32_t st = 4, ref = 0x100000, sz = 0x2290, bs = 0x80000;
+        memcpy(o + 0xC, &st, 4);
+        memcpy(o + 0x8C, &ref, 4);
+        memcpy(o + 0x90, &sz, 4);
+        memcpy(o + 0x98, &bs, 4);
+        const uint64_t dp = uint64_t(uintptr_t(g_blk_data));
+        memcpy(o + 0xA0, &dp, 8);
+    }
+}
+void* __fastcall d_cache_get(void* cache, uint64_t key, uint32_t a3, uint32_t a4, uint8_t prio)
+{
+    if (g_blk_data && uint32_t(key) == kCustomAsset && (key >> 32) < 4) {
+        const uint32_t b = uint32_t(key >> 32);
+        uint32_t ref = 0x100000;
+        memcpy(g_blk[b] + 0x8C, &ref, 4);   // never runs down to zero
+        if (g_blk_logs.fetch_add(1) < 12) g_log("own decoder: block %u of Custom's song answered by the plugin (no disk read)", b);
+        return g_blk[b];
+    }
+    return o_cache_get(cache, key, a3, a4, prio);
+}
+// The track end check (player vtable [12], 245AEE0): ends the track when the station clock reaches its end.
+// Custom's track is the plugin's endless song: skipped for Custom's player.
+using TrackEndFn = uint64_t(__fastcall*)(void* player);
+TrackEndFn o_track_end = nullptr;
+std::atomic<int> g_keep_logs{0};
+uint64_t __fastcall d_track_end(void* player)
+{
+    if (player && rq(player) == uint64_t(uintptr_t(g_base + kPlayerVtRva))) {
+        const char* how = "";
+        uint8_t* pl = static_cast<uint8_t*>(player);
+        const uint64_t slot = rq(pl + 0x78);
+        const uint64_t station = slot ? rq(reinterpret_cast<void*>(uintptr_t(slot))) : 0;
+        const uintptr_t clone = wheel_clone();
+        (void)how;
+        if (clone && station == clone) {
+            double end = 0;
+            rd(pl + 0x70, &end, 8);
+            const uint64_t st = rq(pl + 0x78);
+            uint16_t idx = 0;
+            if (st) rd(reinterpret_cast<uint8_t*>(uintptr_t(st)) + 8, &idx, 2);
+            static double s_logged_end = -1;
+            if (end != s_logged_end && g_keep_logs.fetch_add(1) < 20) {
+                s_logged_end = end;
+                g_log("own decoder: Custom's track end (%.1f) checked: kept playing (endless song)", end);
+            }
+            // As the game's own "not yet" path: it returns the station clock entry.
+            return uint64_t(uintptr_t(fn<void*(__fastcall*)(uint32_t)>(0x51D3C40)(idx)));
+        }
+    }
+    return o_track_end(player);
 }
 
 using VoiceStartFn = uint64_t(__fastcall*)(void* voice, void* a2, void* a3, void* a4);
@@ -1893,6 +1981,21 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
             L("mix probe: on");
     }
     if (kOwnDecoder) own_decoder_init();
+    if (kOwnDecoder && kOwnBlocks) {
+        own_blocks_init();
+        void* cg = g_base + 0x11CA840;
+        if (!g_blk_data || MH_CreateHook(cg, (void*)&d_cache_get, (void**)&o_cache_get) != MH_OK || MH_EnableHook(cg) != MH_OK)
+            L("own decoder: could not hook the block cache (Custom's song is read from disk as before)");
+        else
+            L("own decoder: Custom's song blocks come from the plugin");
+    }
+    if (kOwnDecoder && kKeepTrack) {
+        void* te = g_base + 0x245AEE0;
+        if (MH_CreateHook(te, (void*)&d_track_end, (void**)&o_track_end) != MH_OK || MH_EnableHook(te) != MH_OK)
+            L("own decoder: could not hook the track end (Custom's song changes every 84 minutes as before)");
+        else
+            L("own decoder: Custom's track never ends");
+    }
     if (kSlotProbe) {
         void* br = g_base + kBlockReqRva;
         void* sb = g_base + kSubmitRva;
