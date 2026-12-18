@@ -59,6 +59,7 @@ constexpr uintptr_t kPlayRva = 0x4A7A60;          // play: request bit 1 (was wr
 constexpr uintptr_t kStopRva = 0x318010;          // stop (sound, release ms): request bit 2
 constexpr uintptr_t kParamsInitRva = 0x52B3070;
 constexpr uintptr_t kApplyReqRva = 0x520A870;
+constexpr uintptr_t kLeafUpdateRva = 0x17050;      // type 17 sound vtable [14]: per-frame, hands its voice to the mixer
 constexpr uintptr_t kVoiceStartRva = 0x7FC70;     // voice vtable (65F4F10): makes the voice's decoder ([voice+0x60])     // sound vtable [12]: applies the creation request (route at request+0x8C)
 constexpr uintptr_t kFlagByteRva = 0x6D82750;      // the byte the TV and the radio put at params+0x391
 constexpr uintptr_t kTvAttachRet1 = 0x1AD03E2, kTvAttachRet2 = 0x1AD0647;   // the TV's two attach calls
@@ -94,6 +95,7 @@ const Check kChecks[] = {
     {kParamsInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0xC5,0xFA,0x10,0x0D,0x5A,0x3E}, "sound settings init"},
     {kApplyReqRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x28,0xF6,0x82,0x8F,0x00}, "sound request apply"},
     {kVoiceStartRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x68,0x8B,0x81,0x14,0x01}, "voice start"},
+    {kLeafUpdateRva, {0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x83}, "leaf sound update"},
     {kTvAttachRet1 - 5, {0xE8,0xCE,0x02,0x00,0x00,0x41,0x80,0x64,0x24,0x3C,0xFD,0x48}, "TV attach call 1"},
     {kTvAttachRet2 - 5, {0xE8,0x69,0x00,0x00,0x00,0x80,0xA6,0x54,0x01,0x00,0x00,0xFD}, "TV attach call 2"},
 };
@@ -121,6 +123,10 @@ CreateFn o_create = nullptr;
 std::atomic<bool> g_enabled{false};
 bool g_long_show = false;
 bool g_full_volume = false;   // real_station_volume=1: start the sound at 0 dB instead of the radio's -100 dB
+constexpr bool kLinkProbe = false;
+constexpr bool kMixProbe = true;   // compare our stream's leaf with a song's leaf on the radio route
+thread_local int t_f8d = -1, t_f8e = -1;
+thread_local bool t_ours = false;   // inside our own test sound's create
 
 template <class F> F fn(uintptr_t rva) { return reinterpret_cast<F>(g_base + rva); }
 
@@ -364,7 +370,7 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     // Prototype 6: only resetting +384..+38C and +391..+397 together made it audible (still not in the
     // car). The stream path (0x4674D0) copies each of these into the sound's request; one at a time now.
     // Route probe: odd tune-ins keep the radio's route (expected silent), even ones reset +394 (heard, 2D).
-    const unsigned variant = (g_try.fetch_add(1) % 2) ? 6u : 0u;
+    const unsigned variant = kMixProbe ? 0u : ((g_try.fetch_add(1) % 2) ? 6u : 0u);
     fn<RefLookupFn>(kRefLookupRva)(table, n, &ref, kStreamSoundHash);
     g_log("real station: trying stream sound %08X (ref %llX)", kStreamSoundHash, (unsigned long long)ref);
     uint64_t ok = 0;
@@ -423,7 +429,9 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
     if (g_full_volume) { const float zero = 0.0f; memcpy(p + kVolumeAt, &zero, 4); }
     const uint8_t flags397 = p[0x397];
     p[0x397] |= 8;   // as the TV sets for its stream sound
+    t_ours = true;
     const bool made = fn<CreateByRefFn>(kCreateByRefRva)(entity, ref, handle_at, p);
+    t_ours = false;
     void* s = fn<ResolveFn>(kResolveRva)(handle_at);
     if (!made || !s) {
         g_log("real station: the game did not create the stream sound (made %d, sound %p)", made ? 1 : 0, s);
@@ -498,7 +506,6 @@ bool __fastcall d_attach(void* sound, void* rb, uint32_t channels, uint32_t rate
 }
 
 // ---- LINK PROBE: from Custom's song sound to its decoder stream ------------------------
-constexpr bool kLinkProbe = true;
 std::atomic<int> g_custom_route{-1};
 std::atomic<DWORD> g_custom_route_ms{0};
 std::mutex g_lmx;
@@ -800,8 +807,6 @@ bool g_rq_pending = false, g_rq_done = false;
 AtReq g_rq;
 double g_rq_r = 0;
 
-thread_local int t_f8d = -1, t_f8e = -1;
-thread_local bool t_ours = false;   // inside our own test sound's create
 void at_build(const AtReq& q, uint8_t* p)
 {
     alignas(16) uint8_t fresh[kParamsBytes];
@@ -1166,6 +1171,23 @@ void at_search_main()
 // sound type's default. The radio asks for 0x5B + station slot ("station N in the car"). Logged: every new
 // (class, type, route, parent type) combination once, every sound on a radio route (limited), memory of the
 // first two of each radio-route kind, and a count table each minute.
+// ---- MIX PROBE: a radio-route leaf (type 17) of a song vs of our stream ----------------
+struct MixLeaf { std::atomic<void*> s{nullptr}; uint8_t route = 0; bool ours = false; DWORD born = 0; int logged = 0; };
+MixLeaf g_ml[64];
+std::atomic<uint32_t> g_ml_n{0};
+std::atomic<int> g_ml_lines{0};
+void mix_note(void* s, uint8_t route, bool ours)
+{
+    // ours: made by the plugin (Custom's stream; its leaf is created inside make_stream's create)
+    const uint32_t i = g_ml_n.fetch_add(1) & 63;
+    g_ml[i].s = nullptr;
+    g_ml[i].route = route;
+    g_ml[i].ours = ours;
+    g_ml[i].born = GetTickCount();
+    g_ml[i].logged = 0;
+    g_ml[i].s = s;
+}
+
 constexpr bool kRouteProbe = true;
 using ApplyReqFn = uint64_t(__fastcall*)(void* sound, uint8_t* req, void* local, void* a4);
 ApplyReqFn o_apply = nullptr;
@@ -1182,6 +1204,14 @@ uint64_t __fastcall d_apply(void* sound, uint8_t* req, void* local, void* a4)
         if (t_f8e >= 0) req[0x8E] = uint8_t(t_f8e);
     }
     const uint64_t r = o_apply(sound, req, local, a4);
+    if (kMixProbe) {
+        uint8_t b = 0;
+        if (!sound || !req || !rd(req + 0x8C, &b, 1)) return r;
+        const uint8_t route = b & 0x7F;
+        if (route < 0x5B || route > 0x6A || sound_type(sound) != 17) return r;
+        mix_note(sound, route, t_ours);
+        return r;
+    }
     if (kLinkProbe) {   // light: only Custom's pieces, one byte read per sound
         const int cr = g_custom_route.load();
         if (cr < 0 || !sound || !req || GetTickCount() - g_custom_route_ms.load() > 15000) return r;
@@ -1322,6 +1352,62 @@ void real_station_custom_stream(uint32_t sid)
     }
 }
 namespace {
+using LeafUpdateFn = uint64_t(__fastcall*)(void* leaf, void* a2, void* a3, void* a4);
+LeafUpdateFn o_leaf = nullptr;
+uint64_t __fastcall d_leaf(void* leaf, void* a2, void* a3, void* a4)
+{
+    const uint64_t r = o_leaf(leaf, a2, a3, a4);
+    for (MixLeaf& m : g_ml) {
+        if (m.s.load(std::memory_order_relaxed) != leaf) continue;
+        const DWORD age = GetTickCount() - m.born;
+        const DWORD at[4] = {300, 2000, 8000, 30000};
+        if (m.logged >= 4 || age < at[m.logged] || g_ml_lines.load() > 400) break;
+        ++m.logged;
+        uint8_t* l = static_cast<uint8_t*>(leaf);
+        uint8_t f[0x28] = {};
+        rd(l + 0x218, f, sizeof f);
+        uint16_t w21c, w21e, w220, w22c, w22e, w230;
+        memcpy(&w21c, f + 4, 2); memcpy(&w21e, f + 6, 2); memcpy(&w220, f + 8, 2);
+        memcpy(&w22c, f + 0x14, 2); memcpy(&w22e, f + 0x16, 2); memcpy(&w230, f + 0x18, 2);
+        uint8_t fl[6] = {};
+        rd(l + 0x239, fl, 6);
+        g_log("mix: %s leaf %p route %02X age %lu ms: ret %llu, 21C %04X 21E %04X 220 %04X 22C %04X 22E %04X 230 %04X, "
+              "239..23E %02X %02X %02X %02X %02X %02X", m.ours ? "OURS" : "song", leaf, m.route, age,
+              (unsigned long long)r, w21c, w21e, w220, w22c, w22e, w230, fl[0], fl[1], fl[2], fl[3], fl[4], fl[5]);
+        g_ml_lines.fetch_add(1);
+        const uint64_t tbl = rq(g_base + 0x9CE1160);
+        if (tbl && w22e != 0xFFFF) {
+            const uint8_t* e = reinterpret_cast<const uint8_t*>(tbl + uint64_t(w22e) * 0x5C0);
+            uint32_t a[12] = {};
+            rd(e + 0x590, a, sizeof a);
+            uint32_t e500 = 0;
+            rd(e + 0x500, &e500, 4);
+            uint16_t ridx = 0xFFFF;
+            rd(e + 0x5B6, &ridx, 2);
+            g_log("mix:   group %04X: +500 %08X, +590.. %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X",
+                  w22e, e500, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
+            const uint64_t g = rq(g_base + 0xA924088);
+            const uint64_t ro = g ? rq(reinterpret_cast<void*>(g + 0x28)) : 0;
+            if (ro && ridx <= 0xFE) {
+                uint32_t b[8] = {};
+                rd(reinterpret_cast<void*>(ro + uint64_t(ridx) * 0x600 + 0x5A0), b, sizeof b);
+                g_log("mix:   route object %u: +5A0.. %08X %08X %08X %08X state(+5B0) %u %08X %08X %08X", ridx, b[0], b[1],
+                      b[2], b[3], b[4], b[5], b[6], b[7]);
+            } else {
+                g_log("mix:   route object index %04X (none)", ridx);
+            }
+        }
+        if (m.logged == 2) {
+            char tag[48];
+            std::snprintf(tag, sizeof tag, "%s leaf", m.ours ? "OURS" : "song");
+            static std::atomic<int> dumps{0};
+            if (dumps.fetch_add(1) < 6) dump_bytes(tag, leaf, 0x260);
+        }
+        break;
+    }
+    return r;
+}
+
 using RadioUpdateFn = void(__fastcall*)(void* radio);
 RadioUpdateFn o_radio_update = nullptr;
 void __fastcall d_radio_update(void* radio)
@@ -1386,6 +1472,13 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
             L("route probe: could not hook the request apply (probe off)");
         else
             L("route probe: on");
+    }
+    if (kMixProbe) {
+        void* lu = g_base + kLeafUpdateRva;
+        if (MH_CreateHook(lu, (void*)&d_leaf, (void**)&o_leaf) != MH_OK || MH_EnableHook(lu) != MH_OK)
+            L("mix probe: could not hook the leaf update");
+        else
+            L("mix probe: on");
     }
     if (kLinkProbe) {
         void* vs = g_base + kVoiceStartRva;
