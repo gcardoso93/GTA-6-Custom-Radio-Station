@@ -139,9 +139,10 @@ constexpr bool kMixProbe = false;
 constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
-constexpr bool kLookupTrace = true; // probe: log every record lookup of Custom's ids/refs and who called it
+constexpr bool kLookupTrace = false; // probe: log every record lookup of Custom's ids/refs and who called it
 constexpr bool kTrackProbe = false;  // probe: dump Custom's track table (station +0x3B8: buckets, nodes, values, entries)
 constexpr bool kOwnSongRecords = false;  // own_song1: a copied sound record in a plugin chunk -> creation failed, then a crash
+constexpr bool kOwnRec = true;      // own_rec1: Custom's track gets the plugin's own sound record (id, ref and record answered by the lookup hooks)
 constexpr bool kOwnSong = true;     // prototype: Custom plays its own song (own sound record, song number and header), not The Vault's
 constexpr bool kRecordProbe = false; // probe: follow Custom's track record through the game's metadata (where does asset F8D come from)
 constexpr bool kHeaderProbe = true; // probe: log the song's header block (block -1); once it has loaded, the plugin answers it from its own copy
@@ -2220,18 +2221,82 @@ void trace_log(const char* fnm, uint32_t v, const void* res, const void* ret)
     g_log("lookup trace: %s(%08X) -> %p, called from game+%llX (thread %lu)", fnm, v, res,
           (unsigned long long)(uintptr_t(ret) - uintptr_t(g_base)), GetCurrentThreadId());
 }
+using HashRef2Fn = void(__fastcall*)(uint32_t hash, uint32_t* ref);
+HashRef2Fn o_hash_ref2 = nullptr;
+// own_rec1: Custom's own sound record. A copy of Custom's streaming sound record (type 0x08 with its wave record
+// 0x0C inline, song number set to the plugin's own) in plugin memory. Its id keeps the store bits (20-23) of the
+// game's track sound ids; its ref has a chunk number no store has. The lookup hooks answer both, so nothing is added
+// to the game's stores.
+constexpr uint32_t kOwnSoundId = 0x002FFE96u;
+constexpr uint32_t kOwnSoundName = 0x5C0570DEu;
+constexpr uint32_t kOwnSoundRef = 0xFE000100u;
+uint8_t* g_rec_mem = nullptr;
+std::atomic<bool> g_rec_ready{false};
+std::atomic<bool> g_rec_off{false};
+std::atomic<bool> g_rec_tried{false};
+std::atomic<uint32_t> g_rec_from{0};
+std::atomic<int> g_rec_logs{0};
+void rec_log(const char* what, uint32_t v, const void* res, const void* ret)
+{
+    if (g_rec_logs.fetch_add(1) >= 40) return;
+    g_log("own record: %s(%08X) answered %p for game+%llX (thread %lu)", what, v, res,
+          (unsigned long long)(uintptr_t(ret) - uintptr_t(g_base)), GetCurrentThreadId());
+}
+void own_rec_prepare(uint32_t id)
+{
+    if (g_rec_tried.exchange(true) || !o_hash_ref2) return;
+    uint32_t ref = 0xFFFFFFFFu;
+    o_hash_ref2(id, &ref);
+    int which = -1;
+    uint8_t* r = (ref + 2 >= 3) ? rec_find_any(ref, &which) : nullptr;
+    uint8_t h[0x2E] = {};
+    uint16_t a = 0;
+    if (!r || !rd(r, h, 0x2E) || h[0] != 0x08 || h[0x19] != 0x0C || (memcpy(&a, h + 0x1B, 2), a != kCustomAsset)) {
+        g_log("own record: Custom's sound (id %08X, ref %08X, record %p) not as expected; Custom keeps own_song2", id, ref, r);
+        return;
+    }
+    g_rec_mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!g_rec_mem) return;
+    memcpy(g_rec_mem + 0x100, h, 0x2E);
+    const uint16_t own = uint16_t(kOwnAsset);
+    memcpy(g_rec_mem + 0x100 + 0x1B, &own, 2);
+    g_rec_from = id;
+    g_rec_ready = true;
+    dump_bytes("own record: Custom's own sound record", g_rec_mem + 0x100, 0x2E);
+    g_log("own record: READY: Custom's sound id %08X -> ref %08X -> plugin record %p (song %X); copied from id %08X ref %08X (store %d)",
+          kOwnSoundId, kOwnSoundRef, g_rec_mem + 0x100, kOwnAsset, id, ref, which);
+}
+// Several Custom track starts in a row means the game turned the own record down (own_song1 did that, then crashed):
+// stop handing it out and go back to own_song2.
+bool rec_burst()
+{
+    static std::atomic<uint64_t> t[4];
+    static std::atomic<int> n{0};
+    const uint64_t now = GetTickCount64();
+    const int i = n.fetch_add(1);
+    const uint64_t old = t[i & 3].exchange(now);
+    return i >= 3 && now - old < 3000;
+}
 using IdRefFn = bool(__fastcall*)(uint32_t id, uint32_t* ref);
 IdRefFn o_id_ref = nullptr;
 bool __fastcall d_id_ref(uint32_t id, uint32_t* ref)
 {
+    if (kOwnRec && id == kOwnSoundId && g_rec_ready.load(std::memory_order_relaxed)) {
+        if (ref) *ref = kOwnSoundName;
+        rec_log("id->name 4E66290", id, reinterpret_cast<void*>(uintptr_t(kOwnSoundName)), _ReturnAddress());
+        return true;
+    }
     const bool r = o_id_ref(id, ref);
     if (watched(id)) { trace_log("id->ref 4E66290", id, reinterpret_cast<void*>(uintptr_t(r && ref ? *ref : 0xFFFFFFFFu)), _ReturnAddress()); if (r && ref) watch_add(*ref); }
     return r;
 }
-using HashRef2Fn = void(__fastcall*)(uint32_t hash, uint32_t* ref);
-HashRef2Fn o_hash_ref2 = nullptr;
 void __fastcall d_hash_ref2(uint32_t hash, uint32_t* ref)
 {
+    if (kOwnRec && hash == kOwnSoundId && g_rec_ready.load(std::memory_order_relaxed)) {
+        *ref = kOwnSoundRef;
+        rec_log("id->ref 4DD3330", hash, reinterpret_cast<void*>(uintptr_t(kOwnSoundRef)), _ReturnAddress());
+        return;
+    }
     o_hash_ref2(hash, ref);
     if (watched(hash)) { trace_log("hash->ref 4DD3330", hash, reinterpret_cast<void*>(uintptr_t(*ref)), _ReturnAddress()); watch_add(*ref); }
 }
@@ -2239,6 +2304,10 @@ using RefRecFn = uint8_t*(__fastcall*)(void* store, uint32_t ref);
 RefRecFn o_ref_rec = nullptr;
 uint8_t* __fastcall d_ref_rec(void* store, uint32_t ref)
 {
+    if (kOwnRec && ref == kOwnSoundRef && g_rec_ready.load(std::memory_order_relaxed)) {
+        rec_log("ref->record 4DD3390", ref, g_rec_mem + 0x100, _ReturnAddress());
+        return g_rec_mem + 0x100;
+    }
     uint8_t* r = o_ref_rec(store, ref);
     if (watched(ref)) trace_log("ref->record 4DD3390", ref, r, _ReturnAddress());
     return r;
@@ -2247,6 +2316,10 @@ using IdRecFn = uint8_t*(__fastcall*)(void* store, uint32_t id, uint32_t type, u
 IdRecFn o_id_rec = nullptr;
 uint8_t* __fastcall d_id_rec(void* store, uint32_t id, uint32_t type, uint8_t flag)
 {
+    if (kOwnRec && id == kOwnSoundId && g_rec_ready.load(std::memory_order_relaxed)) {
+        rec_log("id->record 4E7E150", id, g_rec_mem + 0x100, _ReturnAddress());
+        return g_rec_mem + 0x100;
+    }
     uint8_t* r = o_id_rec(store, id, type, flag);
     if (watched(id)) trace_log("id->record 4E7E150", id, r, _ReturnAddress());
     return r;
@@ -2304,6 +2377,19 @@ uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64
             static std::atomic<int> k{0};
             if (k.fetch_add(1) < 10) g_log("own song: Custom's track starts with its own sound (instead of %08X)", uint32_t(a2));
             a2 = kOwnHash;
+        }
+        if (kOwnRec && g_own_ready.load() && !g_rec_off.load()) {
+            own_rec_prepare(uint32_t(a2));
+            if (g_rec_ready.load() && uint32_t(a2) == g_rec_from.load()) {
+                if (rec_burst()) {
+                    g_rec_off = true;
+                    g_log("own record: FALLBACK: 4 Custom track starts within 3 s; the game turns the own record down, back to own_song2");
+                } else {
+                    static std::atomic<int> k{0};
+                    if (k.fetch_add(1) < 10) g_log("own record: Custom's track starts with its own sound %08X (instead of %08X)", kOwnSoundId, uint32_t(a2));
+                    a2 = kOwnSoundId;
+                }
+            }
         }
     }
     const bool was_custom_start = tl_custom_start;
@@ -2649,7 +2735,7 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
         else
             L("own decoder: Custom's song blocks come from the plugin");
     }
-    if (kOwnDecoder && kLookupTrace) {
+    if (kOwnDecoder && (kLookupTrace || kOwnRec)) {
         struct H { uintptr_t rva; void* d; void** o; const char* n; } hs[] = {
             {0x4E66290, (void*)&d_id_ref, (void**)&o_id_ref, "id->ref"},
             {0x4DD3330, (void*)&d_hash_ref2, (void**)&o_hash_ref2, "hash->ref"},
@@ -2659,7 +2745,7 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
             void* t = g_base + h.rva;
             if (MH_CreateHook(t, h.d, h.o) != MH_OK || MH_EnableHook(t) != MH_OK) L("lookup trace: could not hook %s", h.n);
         }
-        L("lookup trace: PROBE: logging the lookups of Custom's ids at its first track start");
+        L(kLookupTrace ? "lookup trace: PROBE: logging the lookups of Custom's ids at its first track start" : "own record: PROTOTYPE: Custom gets its own sound record (lookups answered by the plugin)");
     }
     if (kOwnDecoder && kOwnSong && !kOwnSongRecords) {
         void* pp = g_base + 0x8404B0;
