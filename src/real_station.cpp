@@ -1587,7 +1587,7 @@ constexpr uint32_t kOwnAsset = 0xFF7E;      // Custom's own song number (no game
 constexpr uint32_t kOwnHash = 0x5C0570DEu;  // Custom's own sound name
 // own_rec2: Custom's own wave name. The game's names keep flags in the top 3 bits (The Vault's wave 69B3F224, its
 // stream 29B3F224 and 09B3F224 in the song header share the low 29 bits); the plugin's keep the same flags.
-constexpr bool kOwnWave = true;
+constexpr bool kOwnWave = false;  // own_rec2: an own wave name in the header -> the game rejected the header (silence)
 constexpr uint32_t kOwnWaveLow = 0x05C070DEu;
 constexpr uint32_t wave_name(uint32_t game) { return kOwnWave ? ((game & 0xE0000000u) | kOwnWaveLow) : game; }
 alignas(16) uint8_t g_hdr_blk[0xB0];   // header probe: the plugin's copy of the song's header block
@@ -2282,6 +2282,27 @@ void own_rec_prepare(uint32_t id)
     const uint32_t nw = wave_name(wv);
     memcpy(g_rec_mem + 0x100 + 0x1F, &nw, 4);
     g_log("own record: wave name %08X -> %08X (header streams %08X / %08X)", wv, nw, wave_name(0x29B3F224), wave_name(0x09B3F224));
+    // Probe: the record's child list at +0x13 (type 0x0C, count, then a u32 that looks like a ref or id): what does it
+    // point at in each store, as a ref and as an id?
+    uint32_t cref = 0;
+    memcpy(&cref, h + 0x15, 4);
+    g_log("own record: child list at +13: type %02X count %u value %08X", h[0x13], h[0x14], cref);
+    for (int i = 0; i < 8; ++i)
+        if (void* st = rec_store(i))
+            if (uint8_t* c = rec_find(st, cref)) {
+                g_log("own record: child %08X as a ref in store %d -> %p", cref, i, c);
+                dump_bytes("own record: child (ref)", c, 0x60);
+            }
+    uint32_t cr2 = 0xFFFFFFFFu;
+    o_hash_ref2(cref, &cr2);
+    g_log("own record: child %08X as an id -> ref %08X", cref, cr2);
+    if (cr2 + 2 >= 3)
+        for (int i = 0; i < 8; ++i)
+            if (void* st = rec_store(i))
+                if (uint8_t* c = rec_find(st, cr2)) {
+                    g_log("own record: child id %08X -> ref %08X in store %d -> %p", cref, cr2, i, c);
+                    dump_bytes("own record: child (id)", c, 0x60);
+                }
     g_rec_from = id;
     g_rec_ready = true;
     dump_bytes("own record: Custom's own sound record", g_rec_mem + 0x100, 0x2E);
