@@ -2446,7 +2446,7 @@ constexpr bool kHistProbe = true;
 // own_hist2: the pick checks Custom's category (2BE42A81) against the second table; the game never makes that table
 // for the clone, so the plugin builds Custom's own (one node 2BE42A81 -> an empty 16-entry list, shaped as the game's)
 // with the game's allocator, on the game thread that runs the check, right before the first check.
-constexpr bool kOwnHistory2 = true;
+constexpr bool kOwnHistory2 = false;  // own_hist2: crashed at once (the node value is a larger pool: +0x10..+0x30 ring, free count, pointer arrays)
 std::atomic<uint64_t> g_hist_mine{0};
 std::atomic<bool> g_hist_failed{false};   // probe hist2: log the pick's history check (D6AEB0) for Custom's station
 uint64_t g_hist_shared = 0;
@@ -2627,12 +2627,31 @@ void own_history_install(uint8_t* cs)
           "(%u buckets); shape from the shared node: %08X %08X .. %08X %08X (thread %lu)", buckets, (unsigned long long)cur, tb,
           rd32p(uintptr_t(tv)), rd32p(uintptr_t(tv + 4)), rd32p(uintptr_t(tv + 0x10)), rd32p(uintptr_t(tv + 0x14)), GetCurrentThreadId());
 }
+// Probe hist3: the whole node value the check returns for Custom (a pool: D6AF90 uses +0x10 ring size, +0x14 free,
+// +0x18 index, +0x1C head, +0x20 slot pointer array, +0x28 cap, +0x2C count, +0x30 used array).
+void hist_dump_value(void* v)
+{
+    static std::atomic<int> k{0};
+    if (!v || k.fetch_add(1) >= 2) return;
+    uint8_t* p = static_cast<uint8_t*>(v);
+    dump_bytes("history value: node value", p, 0x60);
+    uint64_t a8 = 0, a20 = 0, a30 = 0;
+    uint32_t ring = 0, cap = 0, cnt = 0;
+    rd(p + 8, &a8, 8); rd(p + 0x20, &a20, 8); rd(p + 0x30, &a30, 8);
+    rd(p + 0x10, &ring, 4); rd(p + 0x28, &cap, 4); rd(p + 0x2C, &cnt, 4);
+    g_log("history value: +8 %llX, +10 ring %u, +20 %llX, +28 cap %u, +2C count %u, +30 %llX", (unsigned long long)a8, ring,
+          (unsigned long long)a20, cap, cnt, (unsigned long long)a30);
+    if (a8) dump_bytes("history value: +8 array", reinterpret_cast<void*>(uintptr_t(a8)), 0x60);
+    if (a20) dump_bytes("history value: +20 array", reinterpret_cast<void*>(uintptr_t(a20)), ring && ring <= 64 ? ring * 8 : 0x80);
+    if (a30) dump_bytes("history value: +30 array", reinterpret_cast<void*>(uintptr_t(a30)), cap && cap <= 64 ? cap * 8 : 0x80);
+}
 void* __fastcall d_hist_check(void* station, uint8_t* track)
 {
     if (kOwnHistory2 && station && uintptr_t(station) == wheel_clone()) own_history_install(static_cast<uint8_t*>(station));
     void* r = o_hist_check(station, track);
     const uintptr_t c = wheel_clone();
     if (c && uintptr_t(station) == c && track) {
+        hist_dump_value(r);
         static std::atomic<int> k{0};
         uint32_t h[8] = {};
         rd(track, h, 0x20);
