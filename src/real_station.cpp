@@ -129,7 +129,8 @@ bool g_full_volume = false;   // real_station_volume=1: start the sound at 0 dB 
 constexpr bool kLinkProbe = true;    // slot probe build: Custom plays the normal way
 constexpr bool kMixProbe = false;
 constexpr bool kSlotProbe = true;
-constexpr bool kOwnDecoder = true;   // test: Custom's song voice gets the plugin's decoder pump (test tone)    // option 2: read Custom's wave slot (block loader) details
+constexpr bool kOwnDecoder = true;
+constexpr bool kOwnTone = false;     // own decoder plays the test beep instead of your music   // test: Custom's song voice gets the plugin's decoder pump (test tone)    // option 2: read Custom's wave slot (block loader) details
 constexpr bool kMonoTest = false;   // mix3: our stream attached as mono   // compare our stream's leaf with a song's leaf on the radio route
 thread_local int t_f8d = -1, t_f8e = -1;
 thread_local bool t_ours = false;   // inside our own test sound's create
@@ -641,6 +642,7 @@ void dump_sound(const char* when, Feed& f)
 
 constexpr int32_t kTargetFill = 14400 * 4;   // keep 0.3 s in the game's buffer
 
+void own_readers(uint64_t* slowest, bool* any);
 void writer()
 {
     std::vector<int16_t> pcm(4800 * 2);
@@ -709,6 +711,7 @@ void writer()
             f.last_fill = section(f.rb, &after) ? after.fill : sec.fill + int32_t(got * 4);
             if (f.cursor < slowest) slowest = f.cursor;
         }
+        own_readers(&slowest, &any);
         game_feed_set_reader(any ? slowest : 0, any);
         for (TvFeed& t : g_tv) {   // the TV test tone
             Section sec{};
@@ -1335,9 +1338,19 @@ std::atomic<uint64_t> g_pump_bytes{0};
 std::atomic<int> g_pump_logs{0};
 std::atomic<DWORD> g_pump_sum{0};
 std::atomic<int32_t> g_pump_minfill{0x7FFFFFFF};
+std::atomic<uint32_t> g_pump_dry{0};   // pumps that got less music than there was room for
 double g_tone_phase = 0.0;
 uint64_t g_tone_n = 0;
-struct Taken { std::atomic<void*> voice{nullptr}; std::atomic<uint64_t> dec{0}; DWORD born = 0; uint16_t sid = 0; uint8_t entry = 0; };
+struct Taken {
+    std::atomic<void*> voice{nullptr};
+    std::atomic<uint64_t> dec{0};
+    DWORD born = 0;
+    uint16_t sid = 0;
+    uint8_t entry = 0;
+    std::atomic<uint64_t> cursor{0};     // this voice's place in your music (like a listener of a live station)
+    std::atomic<bool> cursor_set{false};
+    std::atomic<DWORD> last_pump{0};
+};
 Taken g_tk[8];
 std::atomic<uint32_t> g_tk_n{0};
 std::atomic<DWORD> g_last_pump{0};
@@ -1416,6 +1429,17 @@ void life_watch()
         }
     }
 }
+void own_readers(uint64_t* slowest, bool* any)
+{
+    if (!kOwnDecoder || kOwnTone) return;
+    const DWORD now = GetTickCount();
+    for (Taken& t : g_tk) {
+        if (!t.dec.load() || !t.cursor_set.load() || now - t.last_pump.load() > 1000) continue;
+        const uint64_t c = t.cursor.load();
+        if (c < *slowest) *slowest = c;
+        *any = true;
+    }
+}
 uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
 {
     g_last_pump = GetTickCount();
@@ -1439,6 +1463,26 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
         if (space > int32_t(sizeof buf)) space = int32_t(sizeof buf);
         const int frames = space / 4;
         const double step = 2.0 * 3.14159265358979 * 440.0 / 48000.0;
+        if (!kOwnTone) {
+            Taken* t = taken_by_dec(uint64_t(uintptr_t(dec)));
+            size_t got = 0;
+            if (t) {
+                if (!t->cursor_set.load()) {
+                    t->cursor = game_feed_reader_start(48000 * 35 / 100);
+                    t->cursor_set = true;
+                }
+                uint64_t c = t->cursor.load();
+                got = game_feed_peek(&c, buf, size_t(frames));
+                t->cursor = c + got;
+                t->last_pump = GetTickCount();
+            }
+            if (got < size_t(frames)) g_pump_dry.fetch_add(1);
+            if (got) {
+                written = fn<RingWriteFn>(kRingWriteRva)(ring, buf, uint32_t(got * 4), 0, 1);
+                g_pump_bytes.fetch_add(written);
+            }
+            space = int32_t(got * 4);
+        } else
         for (int i = 0; i < frames; ++i) {
             const bool on = ((g_tone_n / 48000) % 2) == 0;
             const int16_t v = on ? int16_t(8000.0 * std::sin(g_tone_phase)) : int16_t(0);
@@ -1448,8 +1492,10 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
             if (g_tone_phase > 6.283185307179586) g_tone_phase -= 6.283185307179586;
             ++g_tone_n;
         }
-        written = fn<RingWriteFn>(kRingWriteRva)(ring, buf, uint32_t(space), 0, 1);
-        g_pump_bytes.fetch_add(written);
+        if (kOwnTone) {
+            written = fn<RingWriteFn>(kRingWriteRva)(ring, buf, uint32_t(space), 0, 1);
+            g_pump_bytes.fetch_add(written);
+        }
     }
     if (g_pump_logs.load() < 6) {
         g_pump_logs.fetch_add(1);
@@ -1461,8 +1507,11 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
     const DWORD now = GetTickCount();
     DWORD last = g_pump_sum.load();
     if (now - last > 30000 && g_pump_sum.compare_exchange_strong(last, now)) {
-        g_log("own decoder: %u pumps, %llu bytes written so far (%.1f s of audio), lowest fill since last %d bytes", calls,
-              (unsigned long long)g_pump_bytes.load(), double(g_pump_bytes.load()) / 192000.0, g_pump_minfill.load());
+        Taken* t = taken_by_dec(uint64_t(uintptr_t(dec)));
+        g_log("own decoder: %u pumps, %llu bytes written so far (%.1f s of audio), lowest fill since last %d bytes, short pumps %u, "
+              "music ready ahead of this voice %lld frames", calls, (unsigned long long)g_pump_bytes.load(),
+              double(g_pump_bytes.load()) / 192000.0, g_pump_minfill.load(), g_pump_dry.exchange(0),
+              t ? game_feed_reader_ahead(t->cursor.load()) : -1ll);
         g_pump_minfill = 0x7FFFFFFF;
     }
     return 0;
@@ -1482,8 +1531,8 @@ void own_decoder_init()
     g_myvt[1 + 2] = uint64_t(uintptr_t(&my_deact));
     std::thread(life_watch).detach();
     g_myvt_ready = true;
-    g_log("own decoder: ready (Custom's song voice, asset %X, gets the plugin's pump: 440 Hz tone, 1 s on / 1 s off)",
-          kCustomAsset);
+    g_log("own decoder: ready (Custom's song voice, asset %X, gets the plugin's pump: %s)", kCustomAsset,
+          kOwnTone ? "440 Hz tone, 1 s on / 1 s off" : "your music, every Custom voice from the same live feed");
 }
 void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
 {
@@ -1512,6 +1561,8 @@ void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
         t.born = GetTickCount();
         t.sid = sid;
         t.entry = v[0xBE];
+        t.cursor_set = false;
+        t.last_pump = 0;
         t.dec = dec;
         t.voice = v;
     }
