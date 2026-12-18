@@ -2441,7 +2441,8 @@ constexpr bool kOwnList = true;
 // own_hist1: Custom's second table (+0x3D0 pointer, +0x3D8 buckets, +0x3E0 nodes) is a played history that the clone
 // shared with its template station. Cleared, so the game builds Custom's own (its tables create their buckets when
 // the count is 0); cleared again only if the template's table comes back (clone rebuilt).
-constexpr bool kOwnHistory = true;
+constexpr bool kOwnHistory = false;  // own_hist1: cleared -> the game never rebuilt it and every pick fell back to The Vault's track
+constexpr bool kHistProbe = true;    // probe hist2: log the pick's history check (D6AEB0) for Custom's station
 uint64_t g_hist_shared = 0;
 constexpr uint32_t kOwnListId = 0x002FFE94u, kOwnListName = 0x5C0570E1u, kOwnListRef = 0xFE000200u;
 constexpr uint32_t kOwnTrackId = 0x002FFE95u, kOwnTrackName = 0x5C0570E0u, kOwnTrackRef = 0xFE000240u;
@@ -2566,6 +2567,41 @@ void list_watch()
             g_log("own list: Custom's station %llX gets its own track table %p (was %llX, %u buckets)", (unsigned long long)c,
                   g_tab_mem, (unsigned long long)cur, cnt);
     }
+}
+// The pick's check (D6AEB0: station, track record): the track's category (track +0x1C id -> type 0x1C record, else
+// the track's +8) must have a node in the station's second table; returns the node's value or null (rejected).
+using HistCheckFn = void*(__fastcall*)(void* station, uint8_t* track);
+HistCheckFn o_hist_check = nullptr;
+void* __fastcall d_hist_check(void* station, uint8_t* track)
+{
+    void* r = o_hist_check(station, track);
+    const uintptr_t c = wheel_clone();
+    if (c && uintptr_t(station) == c && track) {
+        static std::atomic<int> k{0};
+        uint32_t h[8] = {};
+        rd(track, h, 0x20);
+        uint32_t ckey = 0;
+        uint32_t ref = 0xFFFFFFFFu;
+        if (h[7] && o_hash_ref2) {
+            o_hash_ref2(h[7], &ref);
+            void* st2 = rec_store(2);
+            uint8_t* cr = (st2 && ref + 2 >= 3) ? rec_find(st2, ref) : nullptr;
+            if (cr) rd(cr + 8, &ckey, 4);
+        }
+        const uint64_t key = (uint64_t(h[2]) << 32) | (r ? 1u : 0u);
+        static std::atomic<uint64_t> seen[64];
+        bool fresh = true;
+        for (auto& x : seen) {
+            uint64_t cur = x.load();
+            if (cur == key) { fresh = false; break; }
+            if (!cur && x.compare_exchange_strong(cur, key)) break;
+        }
+        if (fresh && k.fetch_add(1) < 60)
+            g_log("history check: Custom's pick tests track %p (type %02X, name %08X, sound %08X, +14 %08X %08X, category id %08X -> key %08X): %s %p (from game+%llX)",
+                  track, h[0] & 0xFF, h[2], h[3], h[5], h[6], h[7], ckey, r ? "ACCEPTED" : "rejected", r,
+                  (unsigned long long)(uintptr_t(_ReturnAddress()) - uintptr_t(g_base)));
+    }
+    return r;
 }
 void own_list_fallback(const char* why)
 {
@@ -3085,6 +3121,13 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
         for (auto& h : hs) {
             void* t = g_base + h.rva;
             if (MH_CreateHook(t, h.d, h.o) != MH_OK || MH_EnableHook(t) != MH_OK) L("lookup trace: could not hook %s", h.n);
+        }
+        if (kHistProbe) {
+            void* hc = g_base + 0xD6AEB0;
+            if (MH_CreateHook(hc, (void*)&d_hist_check, (void**)&o_hist_check) != MH_OK || MH_EnableHook(hc) != MH_OK)
+                L("history check: could not hook the pick's check");
+            else
+                L("history check: PROBE: logging the pick's history check for Custom");
         }
         if (kOwnList) {
             own_records_build();
