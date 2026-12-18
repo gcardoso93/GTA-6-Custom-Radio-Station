@@ -1337,8 +1337,89 @@ std::atomic<DWORD> g_pump_sum{0};
 std::atomic<int32_t> g_pump_minfill{0x7FFFFFFF};
 double g_tone_phase = 0.0;
 uint64_t g_tone_n = 0;
+struct Taken { std::atomic<void*> voice{nullptr}; std::atomic<uint64_t> dec{0}; DWORD born = 0; uint16_t sid = 0; uint8_t entry = 0; };
+Taken g_tk[8];
+std::atomic<uint32_t> g_tk_n{0};
+std::atomic<DWORD> g_last_pump{0};
+std::atomic<uint64_t> g_last_dec{0};
+using Fn4 = uint64_t(__fastcall*)(void*, void*, void*, void*);
+Taken* taken_by_dec(uint64_t dec)
+{
+    for (Taken& t : g_tk)
+        if (t.dec.load() == dec) return &t;
+    return nullptr;
+}
+// One line with everything that could tell why the game stops the voice.
+void life_state(const char* why, uint64_t dec)
+{
+    Taken* t = taken_by_dec(dec);
+    uint8_t* v = t ? static_cast<uint8_t*>(t->voice.load()) : nullptr;
+    uint8_t* d = reinterpret_cast<uint8_t*>(uintptr_t(dec));
+    uint32_t vf = 0, vfc = 0, ve8 = 0, vac = 0;
+    if (v) { rd(v + 0x114, &vf, 4); rd(v + 0xFC, &vfc, 4); rd(v + 0xE8, &ve8, 4); rd(v + 0xAC, &vac, 4); }
+    uint32_t dd0 = 0, de8 = 0, df4 = 0;
+    rd(d + 0xD0, &dd0, 4); rd(d + 0xE8, &de8, 4); rd(d + 0xF4, &df4, 4);
+    uint32_t b[2][6] = {};
+    uint8_t last[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        uint8_t* bb = d + 0x10 + i * 0x60;
+        rd(bb + 0x10, &b[i][0], 4); rd(bb + 0x2C, &b[i][1], 4); rd(bb + 0x38, &b[i][2], 4);
+        rd(bb + 0x48, &b[i][3], 4); rd(bb + 0x4C, &b[i][4], 4); rd(bb + 0x50, &b[i][5], 4); rd(bb + 0x59, &last[i], 1);
+    }
+    uint32_t enext = 0;
+    uint8_t elast = 0;
+    if (t) {
+        const uint64_t tb = rq(g_base + 0xA9246E8);
+        if (tb) {
+            uint8_t* e = reinterpret_cast<uint8_t*>(uintptr_t(tb + uint64_t(t->sid) * 0x868 + 0x4E0 + uint64_t(t->entry) * 0x10));
+            rd(e + 4, &enext, 4); rd(e + 0xF, &elast, 1);
+        }
+    }
+    g_log("own decoder: %s: voice %p age %lu s, voice flags %08X starve %u e8 %u ac %u | decoder state %u blocks-left %u cur %u | "
+          "buf0 [%X %u %u %u %u/%u last %u] buf1 [%X %u %u %u %u/%u last %u] | slot listener next %u last %u",
+          why, v, t ? (GetTickCount() - t->born) / 1000 : 0, vf, vfc, ve8, vac, dd0, de8, df4, b[0][0], b[0][1], b[0][2],
+          b[0][3], b[0][4], b[0][5], last[0], b[1][0], b[1][1], b[1][2], b[1][3], b[1][4], b[1][5], last[1], enext, elast);
+}
+uint64_t g_orig_dtor = 0;
+uint64_t __fastcall my_dtor(void* dec, void* a2, void* a3, void* a4)
+{
+    life_state("DECODER DESTROYED (the game ended the voice)", uint64_t(uintptr_t(dec)));
+    if (Taken* t = taken_by_dec(uint64_t(uintptr_t(dec)))) { t->dec = 0; t->voice = nullptr; }
+    return reinterpret_cast<Fn4>(g_orig_dtor)(dec, a2, a3, a4);
+}
+uint64_t g_orig_deact = 0;
+uint64_t __fastcall my_deact(void* dec, void* a2, void* a3, void* a4)
+{
+    life_state("decoder deactivated", uint64_t(uintptr_t(dec)));
+    return reinterpret_cast<Fn4>(g_orig_deact)(dec, a2, a3, a4);
+}
+void life_watch()
+{
+    bool stopped = false;
+    DWORD last_beat = GetTickCount();
+    for (;;) {
+        Sleep(500);
+        const DWORD lp = g_last_pump.load();
+        if (!lp) continue;
+        const DWORD now = GetTickCount();
+        if (!stopped && now - lp > 1500) {
+            stopped = true;
+            g_log("own decoder: pumps STOPPED %lu ms ago", now - lp);
+            life_state("state at stop", g_last_dec.load());
+        } else if (stopped && now - lp < 500) {
+            stopped = false;
+            g_log("own decoder: pumps RESUMED");
+        }
+        if (!stopped && now - last_beat > 15000) {
+            last_beat = now;
+            life_state("15 s check", g_last_dec.load());
+        }
+    }
+}
 uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
 {
+    g_last_pump = GetTickCount();
+    g_last_dec = uint64_t(uintptr_t(dec));
     uint8_t* d = static_cast<uint8_t*>(dec);
     uint8_t* ring = d + 0x100;
     uint32_t cap = 0;
@@ -1370,7 +1451,7 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
         written = fn<RingWriteFn>(kRingWriteRva)(ring, buf, uint32_t(space), 0, 1);
         g_pump_bytes.fetch_add(written);
     }
-    if (g_pump_logs.load() < 16) {
+    if (g_pump_logs.load() < 6) {
         g_pump_logs.fetch_add(1);
         int32_t after = 0;
         memcpy(&after, reinterpret_cast<uint8_t*>(uintptr_t(arr)) + 8, 4);
@@ -1379,7 +1460,7 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
     }
     const DWORD now = GetTickCount();
     DWORD last = g_pump_sum.load();
-    if (now - last > 5000 && g_pump_sum.compare_exchange_strong(last, now)) {
+    if (now - last > 30000 && g_pump_sum.compare_exchange_strong(last, now)) {
         g_log("own decoder: %u pumps, %llu bytes written so far (%.1f s of audio), lowest fill since last %d bytes", calls,
               (unsigned long long)g_pump_bytes.load(), double(g_pump_bytes.load()) / 192000.0, g_pump_minfill.load());
         g_pump_minfill = 0x7FFFFFFF;
@@ -1395,6 +1476,11 @@ void own_decoder_init()
     }
     if (!rd(vt - 8, g_myvt, sizeof g_myvt)) { g_log("own decoder: could not copy the decoder class; test off"); return; }
     g_myvt[1 + 5] = uint64_t(uintptr_t(&my_pump));
+    g_orig_dtor = g_myvt[1 + 0];
+    g_myvt[1 + 0] = uint64_t(uintptr_t(&my_dtor));
+    g_orig_deact = g_myvt[1 + 2];
+    g_myvt[1 + 2] = uint64_t(uintptr_t(&my_deact));
+    std::thread(life_watch).detach();
     g_myvt_ready = true;
     g_log("own decoder: ready (Custom's song voice, asset %X, gets the plugin's pump: 440 Hz tone, 1 s on / 1 s off)",
           kCustomAsset);
@@ -1411,7 +1497,7 @@ void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
     uint32_t asset = 0;
     if (!c0 || !rd(reinterpret_cast<void*>(uintptr_t(c0 + 4)), &asset, 4)) return;
     static std::atomic<int> seen{0};
-    if (seen.fetch_add(1) < 40) g_log("own decoder: streamed voice %p slot %04X asset %X", v, sid, asset);
+    if (seen.fetch_add(1) < 20) g_log("own decoder: streamed voice %p slot %04X asset %X", v, sid, asset);
     if (asset != kCustomAsset) return;
     uint64_t* obj = reinterpret_cast<uint64_t*>(uintptr_t(dec));
     if (*obj != uint64_t(uintptr_t(g_base + kXApuDecVtRva))) {
@@ -1421,6 +1507,14 @@ void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
     uint32_t d4 = 0, e0 = 0;
     memcpy(&d4, reinterpret_cast<uint8_t*>(uintptr_t(dec)) + 0xD4, 4);
     memcpy(&e0, reinterpret_cast<uint8_t*>(uintptr_t(dec)) + 0xE0, 4);
+    {
+        Taken& t = g_tk[g_tk_n.fetch_add(1) & 7];
+        t.born = GetTickCount();
+        t.sid = sid;
+        t.entry = v[0xBE];
+        t.dec = dec;
+        t.voice = v;
+    }
     *obj = uint64_t(uintptr_t(&g_myvt[1]));
     g_log("own decoder: TOOK Custom's voice %p (slot %04X) decoder %llX: channels %u, rate %u, dec+D4 %u, dec+E0 %u", v, sid,
           (unsigned long long)dec, unsigned(v[0x78]), unsigned(*reinterpret_cast<uint16_t*>(v + 0xBC)), d4, e0);
