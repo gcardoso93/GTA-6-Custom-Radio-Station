@@ -125,7 +125,8 @@ std::atomic<bool> g_enabled{false};
 bool g_long_show = false;
 bool g_full_volume = false;   // real_station_volume=1: start the sound at 0 dB instead of the radio's -100 dB
 constexpr bool kLinkProbe = false;
-constexpr bool kMixProbe = true;   // compare our stream's leaf with a song's leaf on the radio route
+constexpr bool kMixProbe = true;
+constexpr bool kMonoTest = true;   // mix3: our stream attached as mono   // compare our stream's leaf with a song's leaf on the radio route
 thread_local int t_f8d = -1, t_f8e = -1;
 thread_local bool t_ours = false;   // inside our own test sound's create
 
@@ -460,7 +461,9 @@ bool make_stream(void* entity, uint8_t* player, void* handle_at, void* params)
         f->player = player;
         f->rb = rb;
     }
-    const bool attached = fn<AttachFn>(kAttachRva)(s21, f->rb, 2, 48000);
+    // mix3: mono test (radio songs are split into mono leaves). The stereo music is read as mono, so it plays
+    // too fast and choppy: only whether it is heard matters.
+    const bool attached = fn<AttachFn>(kAttachRva)(s21, f->rb, kMonoTest ? 1 : 2, 48000);
     if (!attached) {
         g_log("real station: could not attach the ring buffer; stopping the sound");
         fn<StopFn>(kStopRva)(s, 0);
@@ -1355,7 +1358,7 @@ void real_station_custom_stream(uint32_t sid)
 namespace {
 using LeafUpdateFn = uint64_t(__fastcall*)(void* leaf, void* a2, void* a3, void* a4);
 LeafUpdateFn o_leaf = nullptr;
-constexpr bool kForce4F = true;   // our stream's leaf gets the flag a song's parent sets (settings+0x4F = 1)
+constexpr bool kForce4F = false;   // our stream's leaf gets the flag a song's parent sets (settings+0x4F = 1)
 using SoundDwordFn = uint32_t(__fastcall*)(void* sound);   // 513D130: the value sent with voice parameter 0x0CCD73F9
 uint64_t __fastcall d_leaf(void* leaf, void* a2, void* a3, void* a4)
 {
