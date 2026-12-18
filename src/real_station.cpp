@@ -2645,8 +2645,86 @@ void hist_dump_value(void* v)
     if (a20) dump_bytes("history value: +20 array", reinterpret_cast<void*>(uintptr_t(a20)), ring && ring <= 64 ? ring * 8 : 0x80);
     if (a30) dump_bytes("history value: +30 array", reinterpret_cast<void*>(uintptr_t(a30)), cap && cap <= 64 ? cap * 8 : 0x80);
 }
+// own_hist3: Custom's own second table holding an exact copy of the shared 2BE42A81 entry (value 0x50: +8 storage of
+// cap x 0x10 slots, +0x20 ring x slot pointers into it, +0x30 cap2 x used slot pointers into it), all with the game's
+// allocator, pointers rebased onto the copies; built on the check's game thread just before the first check.
+constexpr bool kOwnHistory3 = true;
+void own_history_copy(uint8_t* cs)
+{
+    static uint64_t shared = 0;
+    static std::atomic<bool> busy{false};
+    uint64_t cur = 0;
+    memcpy(&cur, cs + 0x3D0, 8);
+    if (g_hist_failed.load() || !cur || cur == g_hist_mine.load()) return;
+    if (g_hist_mine.load() && cur != shared) return;   // a table the game made for Custom: leave it
+    if (busy.exchange(true)) return;
+    struct Done { ~Done() { busy = false; } } done;
+    auto fail = [&](const char* why) { g_hist_failed = true; g_log("own history: %s; Custom keeps the shared history", why); };
+    uint32_t tb = 0;
+    memcpy(&tb, cs + 0x3D8, 4);
+    if (!tb || tb > 1024) return fail("shared table not as expected");
+    uint64_t sv = 0;
+    for (uint64_t nd = rq(reinterpret_cast<void*>(uintptr_t(cur + 8ull * (0x2BE42A81u % tb)))); nd; nd = rq(reinterpret_cast<void*>(uintptr_t(nd + 0x10)))) {
+        uint32_t key = 0;
+        if (!rd(reinterpret_cast<void*>(uintptr_t(nd)), &key, 4)) break;
+        if (key == 0x2BE42A81u) { sv = rq(reinterpret_cast<void*>(uintptr_t(nd + 8))); break; }
+    }
+    uint8_t v[0x50] = {};
+    if (!sv || !rd(reinterpret_cast<void*>(uintptr_t(sv)), v, 0x50)) return fail("no shared entry for 2BE42A81");
+    uint32_t cap = 0, ring = 0, cap2 = 0, cnt2 = 0, key = 0;
+    uint64_t st = 0, sp = 0, up = 0;
+    memcpy(&cap, v + 4, 4); memcpy(&st, v + 8, 8); memcpy(&ring, v + 0x10, 4); memcpy(&sp, v + 0x20, 8);
+    memcpy(&cap2, v + 0x28, 4); memcpy(&cnt2, v + 0x2C, 4); memcpy(&up, v + 0x30, 8); memcpy(&key, v + 0x38, 4);
+    if (!cap || cap > 256 || !st || ring > cap || (ring && !sp) || cnt2 > cap2 || cap2 > 256 || (cap2 && !up) || key != 0x2BE42A81u)
+        return fail("shared entry not as expected");
+    auto alloc = fn<uint8_t*(__fastcall*)(size_t)>(0x4F97130);
+    uint8_t* ns = alloc(size_t(cap) * 0x10);
+    uint8_t* np = ring ? alloc(size_t(ring) * 8) : nullptr;
+    uint8_t* nu = cap2 ? alloc(size_t(cap2) * 8) : nullptr;
+    uint8_t* nv = alloc(0x50);
+    uint8_t* nn = alloc(0x18);
+    constexpr uint32_t kBuckets = 11;
+    uint8_t* nb = alloc(8 * kBuckets);
+    if (!ns || (ring && !np) || (cap2 && !nu) || !nv || !nn || !nb) return fail("allocation failed");
+    if (!rd(reinterpret_cast<void*>(uintptr_t(st)), ns, size_t(cap) * 0x10)) return fail("storage unreadable");
+    const uint64_t lo = st, hi = st + uint64_t(cap) * 0x10;
+    int outside = 0;
+    auto rebase = [&](uint8_t* arr, uint64_t src, uint32_t n) {
+        rd(reinterpret_cast<void*>(uintptr_t(src)), arr, size_t(n) * 8);
+        for (uint32_t i = 0; i < n; ++i) {
+            uint64_t q = 0;
+            memcpy(&q, arr + 8ull * i, 8);
+            if (q >= lo && q < hi) q = uint64_t(uintptr_t(ns)) + (q - lo);
+            else if (q) ++outside;
+            memcpy(arr + 8ull * i, &q, 8);
+        }
+    };
+    if (ring) rebase(np, sp, ring);
+    if (cap2) { memset(nu, 0, size_t(cap2) * 8); rebase(nu, up, cnt2); }
+    if (outside) return fail("slot pointers outside the storage");
+    memcpy(nv, v, 0x50);
+    p64(nv + 8, uint64_t(uintptr_t(ns)));
+    p64(nv + 0x20, uint64_t(uintptr_t(np)));
+    p64(nv + 0x30, uint64_t(uintptr_t(nu)));
+    memset(nn, 0, 0x18);
+    p32(nn, 0x2BE42A81u);
+    p64(nn + 8, uint64_t(uintptr_t(nv)));
+    memset(nb, 0, 8 * kBuckets);
+    p64(nb + 8 * (0x2BE42A81u % kBuckets), uint64_t(uintptr_t(nn)));
+    if (!shared) shared = cur;
+    const uint32_t b11 = kBuckets, one = 1;
+    memcpy(cs + 0x3D8, &b11, 4);
+    memcpy(cs + 0x3E0, &one, 4);
+    const uint64_t bp = uint64_t(uintptr_t(nb));
+    memcpy(cs + 0x3D0, &bp, 8);
+    g_hist_mine = bp;
+    g_log("own history: Custom gets its own second table %p: a copy of the shared 2BE42A81 entry (%u slots, ring %u, used %u/%u) "
+          "in the game's memory, instead of the shared %llX (%u buckets) (thread %lu)", nb, cap, ring, cnt2, cap2,
+          (unsigned long long)cur, tb, GetCurrentThreadId());
+}
 void* __fastcall d_hist_check(void* station, uint8_t* track)
 {
+    if (kOwnHistory3 && station && uintptr_t(station) == wheel_clone()) own_history_copy(static_cast<uint8_t*>(station));
     if (kOwnHistory2 && station && uintptr_t(station) == wheel_clone()) own_history_install(static_cast<uint8_t*>(station));
     void* r = o_hist_check(station, track);
     const uintptr_t c = wheel_clone();
