@@ -2248,11 +2248,20 @@ void own_rec_prepare(uint32_t id)
     uint32_t ref = 0xFFFFFFFFu;
     o_hash_ref2(id, &ref);
     int which = -1;
-    uint8_t* r = (ref + 2 >= 3) ? rec_find_any(ref, &which) : nullptr;
+    uint8_t* r = nullptr;
     uint8_t h[0x2E] = {};
-    uint16_t a = 0;
-    if (!r || !rd(r, h, 0x2E) || h[0] != 0x08 || h[0x19] != 0x0C || (memcpy(&a, h + 0x1B, 2), a != kCustomAsset)) {
-        g_log("own record: Custom's sound (id %08X, ref %08X, record %p) not as expected; Custom keeps own_song2", id, ref, r);
+    for (int i = 0; i < 8 && !r && ref + 2 >= 3; ++i)
+        if (void* st = rec_store(i))
+            if (uint8_t* c = rec_find(st, ref)) {
+                uint8_t t[0x2E] = {};
+                uint16_t a = 0;
+                const bool ok = rd(c, t, 0x2E) && t[0] == 0x08 && t[0x19] == 0x0C && (memcpy(&a, t + 0x1B, 2), a == kCustomAsset);
+                g_log("own record: store %d ref %08X -> %p (%s)", i, ref, c, ok ? "Custom's sound record" : "something else");
+                if (!ok) dump_bytes("own record: not it", c, 0x2E);
+                if (ok) { r = c; which = i; memcpy(h, t, 0x2E); }
+            }
+    if (!r) {
+        g_log("own record: Custom's sound (id %08X, ref %08X) not found in any store; Custom keeps own_song2", id, ref);
         return;
     }
     g_rec_mem = static_cast<uint8_t*>(VirtualAlloc(nullptr, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -2266,16 +2275,16 @@ void own_rec_prepare(uint32_t id)
     g_log("own record: READY: Custom's sound id %08X -> ref %08X -> plugin record %p (song %X); copied from id %08X ref %08X (store %d)",
           kOwnSoundId, kOwnSoundRef, g_rec_mem + 0x100, kOwnAsset, id, ref, which);
 }
-// Several Custom track starts in a row means the game turned the own record down (own_song1 did that, then crashed):
+// Many Custom track starts in a row (the game normally does 2-4 per tune-in) means the game turned the own record down (own_song1 did that, then crashed):
 // stop handing it out and go back to own_song2.
 bool rec_burst()
 {
-    static std::atomic<uint64_t> t[4];
+    static std::atomic<uint64_t> t[8];
     static std::atomic<int> n{0};
     const uint64_t now = GetTickCount64();
     const int i = n.fetch_add(1);
-    const uint64_t old = t[i & 3].exchange(now);
-    return i >= 3 && now - old < 3000;
+    const uint64_t old = t[i & 7].exchange(now);
+    return i >= 7 && now - old < 3000;
 }
 using IdRefFn = bool(__fastcall*)(uint32_t id, uint32_t* ref);
 IdRefFn o_id_ref = nullptr;
@@ -2383,7 +2392,7 @@ uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64
             if (g_rec_ready.load() && uint32_t(a2) == g_rec_from.load()) {
                 if (rec_burst()) {
                     g_rec_off = true;
-                    g_log("own record: FALLBACK: 4 Custom track starts within 3 s; the game turns the own record down, back to own_song2");
+                    g_log("own record: FALLBACK: 8 Custom track starts within 3 s; the game turns the own record down, back to own_song2");
                 } else {
                     static std::atomic<int> k{0};
                     if (k.fetch_add(1) < 10) g_log("own record: Custom's track starts with its own sound %08X (instead of %08X)", kOwnSoundId, uint32_t(a2));
