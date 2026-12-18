@@ -128,7 +128,8 @@ bool g_long_show = false;
 bool g_full_volume = false;   // real_station_volume=1: start the sound at 0 dB instead of the radio's -100 dB
 constexpr bool kLinkProbe = true;    // slot probe build: Custom plays the normal way
 constexpr bool kMixProbe = false;
-constexpr bool kSlotProbe = true;    // option 2: read Custom's wave slot (block loader) details
+constexpr bool kSlotProbe = true;
+constexpr bool kOwnDecoder = true;   // test: Custom's song voice gets the plugin's decoder pump (test tone)    // option 2: read Custom's wave slot (block loader) details
 constexpr bool kMonoTest = false;   // mix3: our stream attached as mono   // compare our stream's leaf with a song's leaf on the radio route
 thread_local int t_f8d = -1, t_f8e = -1;
 thread_local bool t_ours = false;   // inside our own test sound's create
@@ -1319,6 +1320,112 @@ uint64_t __fastcall d_apply(void* sound, uint8_t* req, void* local, void* a4)
     return r;
 }
 
+// ---- the plugin's own decoder (test): Custom's song voice keeps the game's decoder object, but its per-tick
+// pump (vtable [5]) is the plugin's: it fills the decoder's PCM ring (decoder+0x100) itself instead of asking
+// the audio hardware to decode the song. Nothing is decoded, no pieces are used up, the song never ends.
+constexpr uintptr_t kXApuDecVtRva = 0x65F4730;   // the hardware (format 11) decoder's class
+constexpr uintptr_t kDecPumpRva = 0x4E641F0;     // its vtable [5]
+constexpr uintptr_t kRingWriteRva = 0x4E64F00;   // (ring, data, bytes, section, commit) -> bytes written
+constexpr uint32_t kCustomAsset = 0xF8D;         // Custom's hidden long show (the slot probe saw it as Custom's song)
+using RingWriteFn = uint32_t(__fastcall*)(void* ring, const void* data, uint32_t bytes, uint32_t section, uint8_t commit);
+uint64_t g_myvt[64];
+bool g_myvt_ready = false;
+std::atomic<uint32_t> g_pump_calls{0};
+std::atomic<uint64_t> g_pump_bytes{0};
+std::atomic<int> g_pump_logs{0};
+std::atomic<DWORD> g_pump_sum{0};
+std::atomic<int32_t> g_pump_minfill{0x7FFFFFFF};
+double g_tone_phase = 0.0;
+uint64_t g_tone_n = 0;
+uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
+{
+    uint8_t* d = static_cast<uint8_t*>(dec);
+    uint8_t* ring = d + 0x100;
+    uint32_t cap = 0;
+    memcpy(&cap, ring + 0xC, 4);
+    uint64_t arr = 0;
+    memcpy(&arr, ring + 0x38, 8);
+    if (!arr || !cap) return 0;
+    int32_t fill = 0;
+    memcpy(&fill, reinterpret_cast<uint8_t*>(uintptr_t(arr)) + 8, 4);
+    const uint32_t calls = g_pump_calls.fetch_add(1) + 1;
+    if (fill < g_pump_minfill.load()) g_pump_minfill = fill;
+    int32_t space = int32_t(cap) - fill - 0x400;
+    space &= ~3;
+    uint32_t written = 0;
+    if (space > 0) {
+        thread_local int16_t buf[0x5A00 / 2];
+        if (space > int32_t(sizeof buf)) space = int32_t(sizeof buf);
+        const int frames = space / 4;
+        const double step = 2.0 * 3.14159265358979 * 440.0 / 48000.0;
+        for (int i = 0; i < frames; ++i) {
+            const bool on = ((g_tone_n / 48000) % 2) == 0;
+            const int16_t v = on ? int16_t(8000.0 * std::sin(g_tone_phase)) : int16_t(0);
+            buf[2 * i] = v;
+            buf[2 * i + 1] = v;
+            g_tone_phase += step;
+            if (g_tone_phase > 6.283185307179586) g_tone_phase -= 6.283185307179586;
+            ++g_tone_n;
+        }
+        written = fn<RingWriteFn>(kRingWriteRva)(ring, buf, uint32_t(space), 0, 1);
+        g_pump_bytes.fetch_add(written);
+    }
+    if (g_pump_logs.load() < 16) {
+        g_pump_logs.fetch_add(1);
+        int32_t after = 0;
+        memcpy(&after, reinterpret_cast<uint8_t*>(uintptr_t(arr)) + 8, 4);
+        g_log("own decoder: pump #%u on %p: ring cap %u fill %d -> wrote %u (asked %d) -> fill %d", calls, dec, cap, fill,
+              written, space, after);
+    }
+    const DWORD now = GetTickCount();
+    DWORD last = g_pump_sum.load();
+    if (now - last > 5000 && g_pump_sum.compare_exchange_strong(last, now)) {
+        g_log("own decoder: %u pumps, %llu bytes written so far (%.1f s of audio), lowest fill since last %d bytes", calls,
+              (unsigned long long)g_pump_bytes.load(), double(g_pump_bytes.load()) / 192000.0, g_pump_minfill.load());
+        g_pump_minfill = 0x7FFFFFFF;
+    }
+    return 0;
+}
+void own_decoder_init()
+{
+    const uint8_t* vt = g_base + kXApuDecVtRva;
+    if (rq(vt + 5 * 8) != uint64_t(uintptr_t(g_base + kDecPumpRva))) {
+        g_log("own decoder: the decoder class is not what was expected; test off");
+        return;
+    }
+    if (!rd(vt - 8, g_myvt, sizeof g_myvt)) { g_log("own decoder: could not copy the decoder class; test off"); return; }
+    g_myvt[1 + 5] = uint64_t(uintptr_t(&my_pump));
+    g_myvt_ready = true;
+    g_log("own decoder: ready (Custom's song voice, asset %X, gets the plugin's pump: 440 Hz tone, 1 s on / 1 s off)",
+          kCustomAsset);
+}
+void own_decoder_take(uint8_t* v, uint64_t dec, uint32_t flags)
+{
+    if (!kOwnDecoder || !g_myvt_ready || !dec || !((flags >> 27) & 1)) return;
+    uint16_t sid = 0xFFFF;
+    memcpy(&sid, v + 0x68, 2);
+    if (sid == 0xFFFF) return;
+    const uint64_t tb = rq(g_base + 0xA9246E8);
+    if (!tb) return;
+    const uint64_t c0 = rq(reinterpret_cast<void*>(uintptr_t(tb + uint64_t(sid) * 0x868 + 0xC0)));
+    uint32_t asset = 0;
+    if (!c0 || !rd(reinterpret_cast<void*>(uintptr_t(c0 + 4)), &asset, 4)) return;
+    static std::atomic<int> seen{0};
+    if (seen.fetch_add(1) < 40) g_log("own decoder: streamed voice %p slot %04X asset %X", v, sid, asset);
+    if (asset != kCustomAsset) return;
+    uint64_t* obj = reinterpret_cast<uint64_t*>(uintptr_t(dec));
+    if (*obj != uint64_t(uintptr_t(g_base + kXApuDecVtRva))) {
+        g_log("own decoder: Custom's voice %p has an unexpected decoder class; left alone", v);
+        return;
+    }
+    uint32_t d4 = 0, e0 = 0;
+    memcpy(&d4, reinterpret_cast<uint8_t*>(uintptr_t(dec)) + 0xD4, 4);
+    memcpy(&e0, reinterpret_cast<uint8_t*>(uintptr_t(dec)) + 0xE0, 4);
+    *obj = uint64_t(uintptr_t(&g_myvt[1]));
+    g_log("own decoder: TOOK Custom's voice %p (slot %04X) decoder %llX: channels %u, rate %u, dec+D4 %u, dec+E0 %u", v, sid,
+          (unsigned long long)dec, unsigned(v[0x78]), unsigned(*reinterpret_cast<uint16_t*>(v + 0xBC)), d4, e0);
+}
+
 using VoiceStartFn = uint64_t(__fastcall*)(void* voice, void* a2, void* a3, void* a4);
 VoiceStartFn o_voice = nullptr;
 std::atomic<int> g_voice_logs{0};
@@ -1337,6 +1444,7 @@ uint64_t __fastcall d_voice(void* voice, void* a2, void* a3, void* a4)
     if (dec && ((flags >> 17) & 0xF) == 0xB) memcpy(&sid, reinterpret_cast<uint8_t*>(dec) + 0x5B58, 4);
     const uint32_t i = g_vn_n.fetch_add(1) & 255;
     g_vn[i] = VoiceNote{voice, dec, sid, GetTickCount()};
+    own_decoder_take(v, dec, flags);
     if (kSlotProbe) {
         uint16_t id = 0xFFFF;
         memcpy(&id, v + 0x68, 2);
@@ -1639,6 +1747,7 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
         else
             L("mix probe: on");
     }
+    if (kOwnDecoder) own_decoder_init();
     if (kSlotProbe) {
         void* br = g_base + kBlockReqRva;
         void* sb = g_base + kSubmitRva;
