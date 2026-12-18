@@ -54,11 +54,13 @@ long long game_feed_depth();
 long long game_feed_hand_depth();
 // Native radio (real_station.cpp): a reader outside the game's file streams. Start position
 // (lead frames behind the newest), copy from a position as 16-bit stereo (frames copied; the position may
-// jump on a skip), the slowest reader for game_feed_depth, and how far behind the newest a position is.
+// jump on a skip), the slowest reader for game_feed_depth, and how much a position has ready to play (from the newest song / skip on).
 uint64_t game_feed_reader_start(unsigned lead_frames);
 size_t game_feed_peek(uint64_t* cursor, int16_t* out, size_t max_frames);
 void game_feed_set_reader(uint64_t cursor, bool on);
 long long game_feed_reader_ahead(uint64_t cursor);
+// Frames written into the buffer so far (for the log: how fast music comes in).
+uint64_t game_feed_written();
 // The feed is a live source (Spotify recorded as it plays): the game reads it further behind.
 void game_feed_set_live(bool on);
 // How loud the next moment of your music on Custom is against the 3 s before it: 0 = silent, 1 = the same.
