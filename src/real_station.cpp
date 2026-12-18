@@ -2438,6 +2438,11 @@ bool rec_burst()
 // 2BE42A81 -> one entry -> the show; F2E0DEB8 empty, as the game's). A watcher sets the table on Custom's station
 // (the clone took The Vault's shared table); The Vault keeps its own.
 constexpr bool kOwnList = true;
+// own_hist1: Custom's second table (+0x3D0 pointer, +0x3D8 buckets, +0x3E0 nodes) is a played history that the clone
+// shared with its template station. Cleared, so the game builds Custom's own (its tables create their buckets when
+// the count is 0); cleared again only if the template's table comes back (clone rebuilt).
+constexpr bool kOwnHistory = true;
+uint64_t g_hist_shared = 0;
 constexpr uint32_t kOwnListId = 0x002FFE94u, kOwnListName = 0x5C0570E1u, kOwnListRef = 0xFE000200u;
 constexpr uint32_t kOwnTrackId = 0x002FFE95u, kOwnTrackName = 0x5C0570E0u, kOwnTrackRef = 0xFE000240u;
 constexpr uint32_t kVaultSoundId = 0x00217A96u;
@@ -2513,10 +2518,27 @@ void list_watch()
                 g_log("own list: the game's sound record for %08X %s the plugin's (%d bytes differ)", kVaultSoundId,
                       diff ? "DIFFERS FROM" : "matches", diff);
                 if (diff) dump_bytes("own list: the game's sound record", gr, 0x2E);
-                if (kLeftProbe) left_probe_ids();
+                if (kLeftProbe && false) left_probe_ids();
             }
         }
         uint8_t* cs = reinterpret_cast<uint8_t*>(c);
+        if (kOwnHistory) {
+            uint64_t h = 0;
+            memcpy(&h, cs + 0x3D0, 8);
+            if (h && (!g_hist_shared || h == g_hist_shared)) {
+                uint32_t hb = 0, hn = 0;
+                memcpy(&hb, cs + 0x3D8, 4);
+                memcpy(&hn, cs + 0x3E0, 4);
+                if (!g_hist_shared) g_hist_shared = h;
+                const uint32_t z = 0;
+                memcpy(cs + 0x3D8, &z, 4);
+                memcpy(cs + 0x3E0, &z, 4);
+                const uint64_t z8 = 0;
+                memcpy(cs + 0x3D0, &z8, 8);
+                g_log("own history: Custom's played history cleared (was the template station's %llX: %u buckets, %u categories)",
+                      (unsigned long long)h, hb, hn);
+            }
+        }
         uint64_t cur = 0;
         memcpy(&cur, cs + 0x3B8, 8);
         if (cur == uint64_t(uintptr_t(g_tab_mem))) continue;
