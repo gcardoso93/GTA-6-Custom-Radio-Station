@@ -1182,6 +1182,20 @@ uint64_t __fastcall d_apply(void* sound, uint8_t* req, void* local, void* a4)
         if (t_f8e >= 0) req[0x8E] = uint8_t(t_f8e);
     }
     const uint64_t r = o_apply(sound, req, local, a4);
+    if (kLinkProbe) {   // light: only Custom's pieces, one byte read per sound
+        const int cr = g_custom_route.load();
+        if (cr < 0 || !sound || !req || GetTickCount() - g_custom_route_ms.load() > 15000) return r;
+        uint8_t b = 0;
+        if (!rd(req + 0x8C, &b, 1) || (b & 0x7F) != cr) return r;
+        {
+            std::lock_guard<std::mutex> lk(g_lmx);
+            g_custom_leaves.push_back(sound);
+            if (g_custom_leaves.size() > 64) g_custom_leaves.erase(g_custom_leaves.begin());
+        }
+        g_log("link: Custom piece sound %p class %X type %d route %02X", sound,
+              unsigned(uintptr_t(rq(sound)) - uintptr_t(g_base)), sound_type(sound), cr);
+        return r;
+    }
     if (t_ours && sound && req) {
         uint8_t before[4] = {};
         rd(req + 0x8C, before, 4);
@@ -1249,58 +1263,65 @@ uint64_t __fastcall d_apply(void* sound, uint8_t* req, void* local, void* a4)
 using VoiceStartFn = uint64_t(__fastcall*)(void* voice, void* a2, void* a3, void* a4);
 VoiceStartFn o_voice = nullptr;
 std::atomic<int> g_voice_logs{0};
+struct VoiceNote { void* voice; uint64_t dec; uint32_t sid; DWORD ms; };
+VoiceNote g_vn[256];
+std::atomic<uint32_t> g_vn_n{0};
 uint64_t __fastcall d_voice(void* voice, void* a2, void* a3, void* a4)
 {
     const uint64_t r = o_voice(voice, a2, a3, a4);
     if (!voice) return r;
     uint8_t* v = static_cast<uint8_t*>(voice);
-    const uint64_t dec = rq(v + 0x60);
-    uint32_t sid = 0xFFFFFFFF, flags = 0;
-    rd(v + 0x114, &flags, 4);
-    const uint32_t codec = (flags >> 17) & 0xF;
-    if (dec && codec == 0xB) rd(reinterpret_cast<uint8_t*>(dec) + 0x5B58, &sid, 4);
-    // which sounds does the voice point to?
-    uint64_t q[0x80] = {};
-    rd(v, q, sizeof q);
-    std::vector<void*> leaves, tops;
-    { std::lock_guard<std::mutex> lk(g_lmx); leaves = g_custom_leaves; tops = g_custom_tops; }
-    char hits[400];
-    int k = 0;
-    hits[0] = 0;
-    bool custom = false;
-    for (int i = 0; i < 0x80 && k < 360; ++i) {
-        if (q[i] < 0x10000 || (q[i] & 7)) continue;
-        const uint64_t vtp = rq(reinterpret_cast<void*>(q[i]));
-        const uint32_t vt = uint32_t(vtp - uintptr_t(g_base));
-        const bool snd = vt == 0x65F7E20 || vt == 0x65F9010 || vt == 0x65F9580 || vt == 0x65F7F30;
-        bool mine = false;
-        for (void* l : leaves) if (l == reinterpret_cast<void*>(q[i])) mine = true;
-        for (void* t : tops) if (t == reinterpret_cast<void*>(q[i])) mine = true;
-        if (snd || mine) {
-            k += std::snprintf(hits + k, sizeof hits - k, " +%X->%llX(class %X%s)", i * 8, (unsigned long long)q[i], vt,
-                               mine ? " CUSTOM" : "");
-            custom = custom || mine;
-        }
-    }
-    // the other way: does a Custom piece hold this voice's address?
-    for (void* l : leaves) {
-        uint64_t b[0x60] = {};
-        if (!rd(l, b, sizeof b)) continue;
-        for (int i = 0; i < 0x60; ++i)
-            if (b[i] == uint64_t(uintptr_t(voice)) && k < 360) {
-                k += std::snprintf(hits + k, sizeof hits - k, " [Custom piece %p +%X holds the voice]", l, i * 8);
-                custom = true;
-            }
-    }
-    if (custom || g_voice_logs.fetch_add(1) < 40) {
-        g_log("link: voice %p started: decoder %llX codec %u stream %u flags %08X%s%s", voice, (unsigned long long)dec,
-              codec, sid, flags, custom ? " CUSTOM" : "", hits);
-        static std::atomic<int> dumps{0};
-        if (custom && dumps.fetch_add(1) < 3) dump_bytes("custom voice", voice, 0x180);
-    }
+    uint64_t dec = 0;
+    uint32_t flags = 0, sid = 0xFFFFFFFF;
+    memcpy(&dec, v + 0x60, 8);
+    memcpy(&flags, v + 0x114, 4);
+    if (dec && ((flags >> 17) & 0xF) == 0xB) memcpy(&sid, reinterpret_cast<uint8_t*>(dec) + 0x5B58, 4);
+    const uint32_t i = g_vn_n.fetch_add(1) & 255;
+    g_vn[i] = VoiceNote{voice, dec, sid, GetTickCount()};
     return r;
 }
 
+// Pure compare (no reads through the values): which 8-byte slots of a hold one of the addresses.
+void cross(const char* what, const void* obj, size_t n, const std::vector<std::pair<uint64_t, const char*>>& addrs)
+{
+    uint64_t b[0x100] = {};
+    n = n > sizeof b ? sizeof b : n;
+    if (!rd(obj, b, n)) return;
+    for (size_t i = 0; i < n / 8; ++i)
+        for (const auto& a : addrs)
+            if (a.first && (b[i] == a.first || (b[i] >= a.first && b[i] < a.first + 0x200)))
+                g_log("link:   %s %p +%zX = %llX -> %s%s", what, obj, i * 8, (unsigned long long)b[i], a.second,
+                      b[i] == a.first ? "" : " (inside)");
+}
+} // namespace (reopened below)
+void real_station_custom_stream(uint32_t sid)
+{
+    static std::atomic<int> times{0};
+    if (!kLinkProbe || !g_enabled.load() || times.fetch_add(1) >= 4) return;
+    VoiceNote vn{};
+    const uint32_t n = g_vn_n.load();
+    for (uint32_t k = 0; k < 256 && k < n; ++k) {
+        const VoiceNote& x = g_vn[(n - 1 - k) & 255];
+        if (x.sid == sid) { vn = x; break; }
+    }
+    std::vector<void*> leaves, tops;
+    { std::lock_guard<std::mutex> lk(g_lmx); leaves = g_custom_leaves; tops = g_custom_tops; }
+    g_log("link: CUSTOM STREAM %u (from fingerprint): voice %p decoder %llX (noted %lu ms ago); %zu Custom songs, %zu pieces",
+          sid, vn.voice, (unsigned long long)vn.dec, vn.voice ? GetTickCount() - vn.ms : 0, tops.size(), leaves.size());
+    if (!vn.voice) return;
+    std::vector<std::pair<uint64_t, const char*>> snd;
+    for (size_t i = tops.size() > 2 ? tops.size() - 2 : 0; i < tops.size(); ++i) snd.push_back({uint64_t(uintptr_t(tops[i])), "Custom song"});
+    for (size_t i = leaves.size() > 8 ? leaves.size() - 8 : 0; i < leaves.size(); ++i) snd.push_back({uint64_t(uintptr_t(leaves[i])), "Custom piece"});
+    cross("voice", vn.voice, 0x400, snd);
+    cross("decoder", reinterpret_cast<void*>(vn.dec), 0x100, snd);
+    const std::vector<std::pair<uint64_t, const char*>> vd = {{uint64_t(uintptr_t(vn.voice)), "the voice"}, {vn.dec, "the decoder"}};
+    for (const auto& x : snd) cross(x.second, reinterpret_cast<void*>(x.first), 0x300, vd);
+    if (times.load() <= 2) {
+        dump_bytes("custom voice", vn.voice, 0x200);
+        for (const auto& x : snd) dump_bytes(x.second, reinterpret_cast<void*>(x.first), 0x300);
+    }
+}
+namespace {
 using RadioUpdateFn = void(__fastcall*)(void* radio);
 RadioUpdateFn o_radio_update = nullptr;
 void __fastcall d_radio_update(void* radio)
