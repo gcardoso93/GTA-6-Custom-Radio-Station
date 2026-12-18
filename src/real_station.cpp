@@ -95,6 +95,8 @@ const Check kChecks[] = {
     {kParamsInitRva, {0x56,0x57,0x48,0x83,0xEC,0x28,0xC5,0xFA,0x10,0x0D,0x5A,0x3E}, "sound settings init"},
     {kApplyReqRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x28,0xF6,0x82,0x8F,0x00}, "sound request apply"},
     {kVoiceStartRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x68,0x8B,0x81,0x14,0x01}, "voice start"},
+    {0x1488D00, {0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53}, "block request"},
+    {0x6EF0, {0x41,0x56,0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x60,0x48,0x8B}, "block submit"},
     {kLeafUpdateRva, {0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x83}, "leaf sound update"},
     {0x513D130, {0x44,0x0F,0xB6,0x51,0x7E,0x4C,0x8B,0x05,0x64,0x69,0xA3,0x05}, "sound slot value"},
     {kTvAttachRet1 - 5, {0xE8,0xCE,0x02,0x00,0x00,0x41,0x80,0x64,0x24,0x3C,0xFD,0x48}, "TV attach call 1"},
@@ -124,9 +126,10 @@ CreateFn o_create = nullptr;
 std::atomic<bool> g_enabled{false};
 bool g_long_show = false;
 bool g_full_volume = false;   // real_station_volume=1: start the sound at 0 dB instead of the radio's -100 dB
-constexpr bool kLinkProbe = false;
-constexpr bool kMixProbe = true;
-constexpr bool kMonoTest = true;   // mix3: our stream attached as mono   // compare our stream's leaf with a song's leaf on the radio route
+constexpr bool kLinkProbe = true;    // slot probe build: Custom plays the normal way
+constexpr bool kMixProbe = false;
+constexpr bool kSlotProbe = true;    // option 2: read Custom's wave slot (block loader) details
+constexpr bool kMonoTest = false;   // mix3: our stream attached as mono   // compare our stream's leaf with a song's leaf on the radio route
 thread_local int t_f8d = -1, t_f8e = -1;
 thread_local bool t_ours = false;   // inside our own test sound's create
 
@@ -514,7 +517,24 @@ std::atomic<int> g_custom_route{-1};
 std::atomic<DWORD> g_custom_route_ms{0};
 std::mutex g_lmx;
 std::vector<void*> g_custom_leaves;   // type 17 sounds on Custom's route (under g_lmx)
-std::vector<void*> g_custom_tops;     // Custom's song sounds (under g_lmx)
+std::vector<void*> g_custom_tops;
+// Custom's song ids (song sound+0x7C = voice+0x68 = wave slot index); stored as id+1, 0 = empty
+std::atomic<uint32_t> g_cid[8];
+std::atomic<uint32_t> g_cid_n{0};
+void note_cid(uint32_t id, const char* how)
+{
+    if (id >= 0xFFFF) return;
+    for (auto& x : g_cid)
+        if (x.load() == id + 1) return;
+    g_cid[g_cid_n.fetch_add(1) & 7] = id + 1;
+    g_log("slot: Custom song id %04X (from %s)", id, how);
+}
+bool is_cid(uint32_t id)
+{
+    for (auto& x : g_cid)
+        if (x.load(std::memory_order_relaxed) == id + 1) return true;
+    return false;
+}     // Custom's song sounds (under g_lmx)
 
 void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* params)
 {
@@ -578,6 +598,11 @@ void* __fastcall d_create(void* entity, uint32_t hash, void* handle_at, void* pa
             if (g_custom_tops.size() > 32) g_custom_tops.erase(g_custom_tops.begin());
         }
         g_log("link: Custom's song sound %p (type %d) on route %02X", top, sound_type(top), g_custom_route.load());
+        if (kSlotProbe && top) {
+            uint16_t id = 0xFFFF;
+            rd(static_cast<uint8_t*>(top) + 0x7C, &id, 2);
+            note_cid(id, "Custom's song sound");
+        }
         return r;
     }
     if (make_stream(entity, player, handle_at, params)) return nullptr;
@@ -1192,7 +1217,7 @@ void mix_note(void* s, uint8_t route, bool ours)
     g_ml[i].s = s;
 }
 
-constexpr bool kRouteProbe = true;
+constexpr bool kRouteProbe = false;
 using ApplyReqFn = uint64_t(__fastcall*)(void* sound, uint8_t* req, void* local, void* a4);
 ApplyReqFn o_apply = nullptr;
 struct RouteKey { uint32_t vt; int type; uint8_t route; int ptype; uint32_t n; uint32_t dumps; };
@@ -1312,6 +1337,27 @@ uint64_t __fastcall d_voice(void* voice, void* a2, void* a3, void* a4)
     if (dec && ((flags >> 17) & 0xF) == 0xB) memcpy(&sid, reinterpret_cast<uint8_t*>(dec) + 0x5B58, 4);
     const uint32_t i = g_vn_n.fetch_add(1) & 255;
     g_vn[i] = VoiceNote{voice, dec, sid, GetTickCount()};
+    if (kSlotProbe) {
+        uint16_t id = 0xFFFF;
+        memcpy(&id, v + 0x68, 2);
+        const unsigned codec = (flags >> 17) & 0xF;
+        const uint64_t dvt = dec ? rq(reinterpret_cast<void*>(uintptr_t(dec))) : 0;
+        const unsigned long long dcls = dvt ? (unsigned long long)(dvt - uint64_t(uintptr_t(g_base))) : 0ull;
+        if (id != 0xFFFF && is_cid(id)) {
+            static std::atomic<int> k{0};
+            const int kk = k.fetch_add(1);
+            if (kk < 20) {
+                g_log("slot: CUSTOM voice start %p id %04X codec %u flags %08X entry %u decoder %llX class %llX", voice,
+                      id, codec, flags, unsigned(v[0xBE]), (unsigned long long)dec, dcls);
+                if (kk < 2) dump_bytes("custom voice start", voice, 0x120);
+            }
+        } else if ((flags >> 27) & 1) {
+            static std::atomic<int> k{0};
+            if (k.fetch_add(1) < 15)
+                g_log("slot: other streamed voice %p id %04X codec %u flags %08X decoder class %llX", voice, id, codec,
+                      flags, dcls);
+        }
+    }
     return r;
 }
 
@@ -1343,6 +1389,12 @@ void real_station_custom_stream(uint32_t sid)
     g_log("link: CUSTOM STREAM %u (from fingerprint): voice %p decoder %llX (noted %lu ms ago); %zu Custom songs, %zu pieces",
           sid, vn.voice, (unsigned long long)vn.dec, vn.voice ? GetTickCount() - vn.ms : 0, tops.size(), leaves.size());
     if (!vn.voice) return;
+    if (kSlotProbe) {
+        uint16_t id = 0xFFFF;
+        rd(static_cast<uint8_t*>(vn.voice) + 0x68, &id, 2);
+        note_cid(id, "game_audio's Custom stream");
+        if (times.load() > 1) return;
+    }
     std::vector<std::pair<uint64_t, const char*>> snd;
     for (size_t i = tops.size() > 2 ? tops.size() - 2 : 0; i < tops.size(); ++i) snd.push_back({uint64_t(uintptr_t(tops[i])), "Custom song"});
     for (size_t i = leaves.size() > 8 ? leaves.size() - 8 : 0; i < leaves.size(); ++i) snd.push_back({uint64_t(uintptr_t(leaves[i])), "Custom piece"});
@@ -1423,6 +1475,98 @@ uint64_t __fastcall d_leaf(void* leaf, void* a2, void* a3, void* a4)
     return r;
 }
 
+// ---- option 2 slot probe (read only): the wave slot's block loader --------------------------
+constexpr uintptr_t kBlockReqRva = 0x1488D00;   // (slot, block): asks the block cache for one block of the song file
+constexpr uintptr_t kSubmitRva = 0x6EF0;        // (voice, desc): builds the decoder's block description and submits it
+constexpr uintptr_t kSlotTableRva = 0xA9246E8;  // wave slots, 0x868 bytes each, indexed by the song id
+void* P(uint64_t a) { return reinterpret_cast<void*>(uintptr_t(a)); }
+int slot_id(const void* slot)
+{
+    const uint64_t tb = rq(g_base + kSlotTableRva);
+    if (!tb || !slot) return -1;
+    const int64_t d = int64_t(uintptr_t(slot)) - int64_t(tb);
+    if (d < 0 || d % 0x868 || d / 0x868 >= 8192) return -1;
+    return int(d / 0x868);
+}
+std::atomic<int> g_slot_lines{0};
+void log_slot(const char* who, uint8_t* s, int id, bool full)
+{
+    const uint64_t c0 = rq(s + 0xC0), c8 = rq(s + 0xC8), d0 = rq(s + 0xD0);
+    uint32_t c0v[4] = {}, d0v[6] = {}, last = 0;
+    if (c0) rd(P(c0), c0v, sizeof c0v);
+    if (d0) rd(P(d0), d0v, sizeof d0v);
+    if (d0 && d0v[0] && d0v[0] < 1000000) rd(P(d0 + 8 + uint64_t(d0v[0] - 1) * 4), &last, 4);
+    uint8_t b840 = 0, b860 = 0;
+    uint32_t w854 = 0, w85c = 0, w818 = 0;
+    rd(s + 0x840, &b840, 1); rd(s + 0x860, &b860, 1); rd(s + 0x854, &w854, 4); rd(s + 0x85C, &w85c, 4); rd(s + 0x818, &w818, 4);
+    g_log("slot: %s slot %04X %p: C0 %llX [%08X %08X %08X %08X] C8 %llX D0 %llX [count %u, %08X | %08X %08X %08X %08X .. "
+          "last %08X] 840 %u 854 %08X 85C %u 860 %u 818 %u",
+          who, id, s, (unsigned long long)c0, c0v[0], c0v[1], c0v[2], c0v[3], (unsigned long long)c8,
+          (unsigned long long)d0, d0v[0], d0v[1], d0v[2], d0v[3], d0v[4], d0v[5], last, b840, w854, w85c, b860, w818);
+    if (!full) return;
+    for (int n = 0; n < 32; ++n) {
+        uint8_t e[16] = {};
+        if (!rd(s + 0x4E0 + n * 16, e, 16)) break;
+        if (!e[0xC]) continue;
+        uint32_t a = 0, b = 0;
+        memcpy(&a, e, 4); memcpy(&b, e + 4, 4);
+        g_log("slot:   listener %d: +0 %08X next %u state %u +D %u +E %u last %u", n, a, b, e[0xC], e[0xD], e[0xE], e[0xF]);
+    }
+}
+using BlockReqFn = void(__fastcall*)(void* slot, uint32_t block);
+BlockReqFn o_blockreq = nullptr;
+std::atomic<uint32_t> g_sreq[8192];
+std::atomic<int> g_other_lines{0};
+void __fastcall d_blockreq(void* slot, uint32_t block)
+{
+    uint8_t* s = static_cast<uint8_t*>(slot);
+    uint8_t flip = 0;
+    if (s) rd(s + 0x860, &flip, 1);
+    o_blockreq(slot, block);
+    const int id = slot_id(slot);
+    if (id < 0) return;
+    const uint32_t n = g_sreq[id].fetch_add(1) + 1;
+    const bool cust = is_cid(uint32_t(id));
+    bool want = false, full = false;
+    if (cust) { want = n <= 30 || n % 25 == 0; full = n <= 3 || n % 100 == 0; }
+    else want = n <= 2 && g_other_lines.fetch_add(1) < 60;
+    if (!want || g_slot_lines.fetch_add(1) > 1500) return;
+    const uint64_t ob = rq(s + 0x6E0 + (flip & 1) * 0x18);
+    uint64_t key = 0, data = 0;
+    uint32_t st = 0, rc = 0, sz = 0, x98 = 0;
+    uint8_t pr = 0;
+    if (ob) {
+        rd(P(ob + 4), &key, 8); rd(P(ob + 0xC), &st, 4); rd(P(ob + 0x8C), &rc, 4); rd(P(ob + 0x90), &sz, 4);
+        rd(P(ob + 0x98), &x98, 4); data = rq(P(ob + 0xA0)); rd(P(ob + 0xAA), &pr, 1);
+    }
+    const char* who = cust ? "CUSTOM" : "other";
+    g_log("slot: %s request block %u (#%u) on slot %04X: obj %llX key %016llX state %u ref %u size %u 98 %u data %llX prio %u",
+          who, block, n, id, (unsigned long long)ob, (unsigned long long)key, st, rc, sz, x98, (unsigned long long)data, pr);
+    log_slot(who, s, id, full);
+    if (cust && n <= 2 && ob) dump_bytes("custom block obj", P(ob), 0xB0);
+}
+using SubmitFn = uint64_t(__fastcall*)(void* voice, void* desc, void* a3, void* a4);
+SubmitFn o_submit = nullptr;
+uint64_t __fastcall d_submit(void* voice, void* desc, void* a3, void* a4)
+{
+    if (voice && desc) {
+        uint8_t* v = static_cast<uint8_t*>(voice);
+        uint16_t id = 0xFFFF;
+        rd(v + 0x68, &id, 2);
+        if (id != 0xFFFF && is_cid(id)) {
+            static std::atomic<uint32_t> n{0};
+            const uint32_t k = n.fetch_add(1);
+            if (k < 8 || k % 50 == 0) {
+                uint32_t fl = 0;
+                rd(v + 0x114, &fl, 4);
+                g_log("slot: CUSTOM submit #%u voice %p id %04X codec %u flags %08X", k, voice, id, (fl >> 17) & 0xF, fl);
+                dump_bytes("custom submit desc", desc, 0x38);
+            }
+        }
+    }
+    return o_submit(voice, desc, a3, a4);
+}
+
 using RadioUpdateFn = void(__fastcall*)(void* radio);
 RadioUpdateFn o_radio_update = nullptr;
 void __fastcall d_radio_update(void* radio)
@@ -1494,6 +1638,13 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
             L("mix probe: could not hook the leaf update");
         else
             L("mix probe: on");
+    }
+    if (kSlotProbe) {
+        void* br = g_base + kBlockReqRva;
+        void* sb = g_base + kSubmitRva;
+        const bool a = MH_CreateHook(br, (void*)&d_blockreq, (void**)&o_blockreq) == MH_OK && MH_EnableHook(br) == MH_OK;
+        const bool b = MH_CreateHook(sb, (void*)&d_submit, (void**)&o_submit) == MH_OK && MH_EnableHook(sb) == MH_OK;
+        L("slot probe: block request hook %s, submit hook %s", a ? "on" : "FAILED", b ? "on" : "FAILED");
     }
     if (kLinkProbe) {
         void* vs = g_base + kVoiceStartRva;
