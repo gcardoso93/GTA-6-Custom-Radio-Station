@@ -101,6 +101,7 @@ const Check kChecks[] = {
     {0x245AEE0, {0x56,0x48,0x83,0xEC,0x20,0x48,0x89,0xCE,0x48,0x8B,0x41,0x78}, "track end check"},
     {0x245BA80, {0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53}, "track start"},
     {0x4DD3330, {0x56,0x48,0x83,0xEC,0x30,0x48,0x89,0xD6,0x48,0x8D,0x54,0x24}, "sound name lookup"},
+    {0x8404B0, {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x44,0x89,0xCE}, "sound prepare"},
     {0x4DD3390, {0x8D,0x42,0x02,0x83,0xF8,0x03,0x73,0x03,0x31,0xC0,0xC3,0x0F}, "record lookup"},
     {kLeafUpdateRva, {0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x83}, "leaf sound update"},
     {0x513D130, {0x44,0x0F,0xB6,0x51,0x7E,0x4C,0x8B,0x05,0x64,0x69,0xA3,0x05}, "sound slot value"},
@@ -136,6 +137,7 @@ constexpr bool kMixProbe = false;
 constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
+constexpr bool kOwnSongRecords = false;  // own_song1: a copied sound record in a plugin chunk -> creation failed, then a crash
 constexpr bool kOwnSong = true;     // prototype: Custom plays its own song (own sound record, song number and header), not The Vault's
 constexpr bool kRecordProbe = false; // probe: follow Custom's track record through the game's metadata (where does asset F8D come from)
 constexpr bool kHeaderProbe = true; // probe: log the song's header block (block -1); once it has loaded, the plugin answers it from its own copy
@@ -1730,10 +1732,60 @@ void own_build_header()
     memcpy(o + 0xA0, &dp, 8);
     put32(0xA8, 0x080081FF);
 }
+// The sound prepare (8404B0: sound, wave slot, ...), called by the track start right after the sound is created:
+// for Custom's track (flag set around the track start on this thread) the streaming-wave child (type 0xC) gets
+// Custom's song number before the sound opens its song (43D3310 reads child +0x130 while sound +0x1C0 is unset).
+thread_local bool tl_custom_start = false;
+using SongPrepareFn = uint64_t(__fastcall*)(void* sound, void* slot, uint64_t a3, uint64_t a4);
+SongPrepareFn o_song_prepare = nullptr;
+uint64_t __fastcall d_song_prepare(void* sound, void* slot, uint64_t a3, uint64_t a4)
+{
+    if (tl_custom_start && g_own_ready.load() && sound) {
+        uint8_t* ch = fn<uint8_t*(__fastcall*)(void*, uint32_t, uint32_t)>(0x5181870)(sound, 0xC, 0);
+        uint32_t a130 = 0, a100 = 0, s1c0 = 0;
+        if (ch) { rd(ch + 0x130, &a130, 4); rd(ch + 0x100, &a100, 4); }
+        rd(static_cast<uint8_t*>(sound) + 0x1C0, &s1c0, 4);
+        static std::atomic<int> k{0};
+        const bool kk = k.fetch_add(1) < 12;
+        if (ch && a130 == kCustomAsset) {
+            const uint32_t own = kOwnAsset;
+            memcpy(ch + 0x130, &own, 4);
+            if (a100 == kCustomAsset) memcpy(ch + 0x100, &own, 4);
+            if (s1c0 == kCustomAsset) memcpy(static_cast<uint8_t*>(sound) + 0x1C0, &own, 4);
+            if (kk) g_log("own song: Custom's sound %p gets song number %X (was %X; sound +1C0 %X)", sound, kOwnAsset, a130, s1c0);
+        } else if (kk) {
+            g_log("own song: Custom's sound %p not changed (wave child %p, song %X, sound +1C0 %X)", sound, ch, a130, s1c0);
+        }
+    }
+    return o_song_prepare(sound, slot, a3, a4);
+}
 void own_song_prepare(uint32_t hash)
 {
-    if (g_own_ready.load() || g_own_failed.load() || !o_hash_ref) return;
+    if (g_own_ready.load() || g_own_failed.load() || (kOwnSongRecords && !o_hash_ref)) return;
     g_own_failed = true;   // until it all worked
+    if (!kOwnSongRecords) {
+        // own_song2: no records; only the song (header and blocks) is the plugin's, and Custom's live sound object
+        // gets the song number when it is prepared (d_prepare).
+        own_build_header();
+        g_oblk = static_cast<uint8_t(*)[0xB0]>(VirtualAlloc(nullptr, kOwnBlockCount * 0xB0, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (!g_own_hdr || !g_oblk || !g_blk_data) { g_log("own song: memory for the song failed"); return; }
+        for (uint32_t b = 0; b < kOwnBlockCount; ++b) {
+            uint8_t* o = g_oblk[b];
+            const uint64_t key = (uint64_t(b) << 32) | kOwnAsset;
+            memcpy(o + 4, &key, 8);
+            const uint32_t st4 = 4, big = 0x100000, sz = 0x2290, bs = 0x80000;
+            memcpy(o + 0xC, &st4, 4);
+            memcpy(o + 0x8C, &big, 4);
+            memcpy(o + 0x90, &sz, 4);
+            memcpy(o + 0x98, &bs, 4);
+            const uint64_t dp = uint64_t(uintptr_t(g_blk_data));
+            memcpy(o + 0xA0, &dp, 8);
+        }
+        g_own_failed = false;
+        g_own_ready = true;
+        g_log("own song: READY: song number %X with the plugin's own header and blocks (Custom's sound objects get it when prepared)", kOwnAsset);
+        return;
+    }
     uint32_t ref = 0xFFFFFFFFu;
     o_hash_ref(hash, &ref);
     void* st = nullptr;
@@ -2116,13 +2168,16 @@ uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64
     if (custom && kRecordProbe) record_probe(pl);
     if (custom && kOwnSong) {
         own_song_prepare(uint32_t(a2));
-        if (g_own_ready.load()) {
+        if (g_own_ready.load() && kOwnSongRecords) {
             static std::atomic<int> k{0};
             if (k.fetch_add(1) < 10) g_log("own song: Custom's track starts with its own sound (instead of %08X)", uint32_t(a2));
             a2 = kOwnHash;
         }
     }
+    const bool was_custom_start = tl_custom_start;
+    tl_custom_start = custom && kOwnSong;
     const uint64_t r = o_track_start(player, a2, a3, a4, a5, a6, a7, a8);
+    tl_custom_start = was_custom_start;
     if (custom && kRecordProbe) record_probe_after(pl);
     if (custom) {
         static std::atomic<int> k{0};
@@ -2462,7 +2517,14 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
         else
             L("own decoder: Custom's song blocks come from the plugin");
     }
-    if (kOwnDecoder && kOwnSong) {
+    if (kOwnDecoder && kOwnSong && !kOwnSongRecords) {
+        void* pp = g_base + 0x8404B0;
+        if (MH_CreateHook(pp, (void*)&d_song_prepare, (void**)&o_song_prepare) != MH_OK || MH_EnableHook(pp) != MH_OK)
+            L("own song: could not hook the sound prepare; Custom keeps The Vault's song");
+        else
+            L("own song: PROTOTYPE 2: Custom's sound gets its own song number %X (header and blocks from the plugin)", kOwnAsset);
+    }
+    if (kOwnDecoder && kOwnSong && kOwnSongRecords) {
         void* hr = g_base + 0x4DD3330;
         if (MH_CreateHook(hr, (void*)&d_hash_ref, (void**)&o_hash_ref) != MH_OK || MH_EnableHook(hr) != MH_OK)
             L("own song: could not hook the sound name lookup; Custom keeps The Vault's song");
