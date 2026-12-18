@@ -2240,13 +2240,20 @@ HashRef2Fn o_hash_ref2 = nullptr;
 constexpr uint32_t kOwnSoundId = 0x002FFE96u;
 constexpr uint32_t kOwnSoundName = 0x5C0570DEu;
 constexpr uint32_t kOwnSoundRef = 0xFE000100u;
+// own_rec3: the record's child list (+0x13: type 0x0C, count 1, child id) names its wave record by id; the game's id
+// resolves to the original record +0x19 in game memory, so the copy's song number was never read. The copy gets its
+// own child id, answered with the copy's +0x19.
+constexpr bool kOwnChild = true;
+constexpr uint32_t kOwnChildId = 0x002FFE97u;
+constexpr uint32_t kOwnChildName = 0x5C0570DFu;
+constexpr uint32_t kOwnChildRef = kOwnSoundRef + 0x19;
 uint8_t* g_rec_mem = nullptr;
 std::atomic<bool> g_rec_tried{false};
 std::atomic<uint32_t> g_rec_from{0};
 std::atomic<int> g_rec_logs{0};
 void rec_log(const char* what, uint32_t v, const void* res, const void* ret)
 {
-    if (g_rec_logs.fetch_add(1) >= 40) return;
+    if (g_rec_logs.fetch_add(1) >= 60) return;
     g_log("own record: %s(%08X) answered %p for game+%llX (thread %lu)", what, v, res,
           (unsigned long long)(uintptr_t(ret) - uintptr_t(g_base)), GetCurrentThreadId());
 }
@@ -2287,7 +2294,12 @@ void own_rec_prepare(uint32_t id)
     uint32_t cref = 0;
     memcpy(&cref, h + 0x15, 4);
     g_log("own record: child list at +13: type %02X count %u value %08X", h[0x13], h[0x14], cref);
-    for (int i = 0; i < 8; ++i)
+    if (kOwnChild && h[0x13] == 0x0C && h[0x14] == 1) {
+        const uint32_t cid = kOwnChildId;
+        memcpy(g_rec_mem + 0x100 + 0x15, &cid, 4);
+        g_log("own record: child id %08X -> own %08X (ref %08X = the copy +19)", cref, kOwnChildId, kOwnChildRef);
+    }
+    for (int i = 0; i < 8 && !kOwnChild; ++i)
         if (void* st = rec_store(i))
             if (uint8_t* c = rec_find(st, cref)) {
                 g_log("own record: child %08X as a ref in store %d -> %p", cref, i, c);
@@ -2297,7 +2309,7 @@ void own_rec_prepare(uint32_t id)
     o_hash_ref2(cref, &cr2);
     g_log("own record: child %08X as an id -> ref %08X", cref, cr2);
     if (cr2 + 2 >= 3)
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < 8 && !kOwnChild; ++i)
             if (void* st = rec_store(i))
                 if (uint8_t* c = rec_find(st, cr2)) {
                     g_log("own record: child id %08X -> ref %08X in store %d -> %p", cref, cr2, i, c);
@@ -2324,6 +2336,11 @@ using IdRefFn = bool(__fastcall*)(uint32_t id, uint32_t* ref);
 IdRefFn o_id_ref = nullptr;
 bool __fastcall d_id_ref(uint32_t id, uint32_t* ref)
 {
+    if (kOwnRec && kOwnChild && id == kOwnChildId && g_rec_ready.load(std::memory_order_relaxed)) {
+        if (ref) *ref = kOwnChildName;
+        rec_log("child id->name 4E66290", id, reinterpret_cast<void*>(uintptr_t(kOwnChildName)), _ReturnAddress());
+        return true;
+    }
     if (kOwnRec && id == kOwnSoundId && g_rec_ready.load(std::memory_order_relaxed)) {
         if (ref) *ref = kOwnSoundName;
         rec_log("id->name 4E66290", id, reinterpret_cast<void*>(uintptr_t(kOwnSoundName)), _ReturnAddress());
@@ -2335,6 +2352,11 @@ bool __fastcall d_id_ref(uint32_t id, uint32_t* ref)
 }
 void __fastcall d_hash_ref2(uint32_t hash, uint32_t* ref)
 {
+    if (kOwnRec && kOwnChild && hash == kOwnChildId && g_rec_ready.load(std::memory_order_relaxed)) {
+        *ref = kOwnChildRef;
+        rec_log("child id->ref 4DD3330", hash, reinterpret_cast<void*>(uintptr_t(kOwnChildRef)), _ReturnAddress());
+        return;
+    }
     if (kOwnRec && hash == kOwnSoundId && g_rec_ready.load(std::memory_order_relaxed)) {
         *ref = kOwnSoundRef;
         rec_log("id->ref 4DD3330", hash, reinterpret_cast<void*>(uintptr_t(kOwnSoundRef)), _ReturnAddress());
@@ -2347,6 +2369,10 @@ using RefRecFn = uint8_t*(__fastcall*)(void* store, uint32_t ref);
 RefRecFn o_ref_rec = nullptr;
 uint8_t* __fastcall d_ref_rec(void* store, uint32_t ref)
 {
+    if (kOwnRec && kOwnChild && ref == kOwnChildRef && g_rec_ready.load(std::memory_order_relaxed)) {
+        rec_log("child ref->record 4DD3390", ref, g_rec_mem + 0x119, _ReturnAddress());
+        return g_rec_mem + 0x119;
+    }
     if (kOwnRec && ref == kOwnSoundRef && g_rec_ready.load(std::memory_order_relaxed)) {
         rec_log("ref->record 4DD3390", ref, g_rec_mem + 0x100, _ReturnAddress());
         return g_rec_mem + 0x100;
@@ -2359,6 +2385,10 @@ using IdRecFn = uint8_t*(__fastcall*)(void* store, uint32_t id, uint32_t type, u
 IdRecFn o_id_rec = nullptr;
 uint8_t* __fastcall d_id_rec(void* store, uint32_t id, uint32_t type, uint8_t flag)
 {
+    if (kOwnRec && kOwnChild && id == kOwnChildId && g_rec_ready.load(std::memory_order_relaxed)) {
+        rec_log("child id->record 4E7E150", id, g_rec_mem + 0x119, _ReturnAddress());
+        return g_rec_mem + 0x119;
+    }
     if (kOwnRec && id == kOwnSoundId && g_rec_ready.load(std::memory_order_relaxed)) {
         rec_log("id->record 4E7E150", id, g_rec_mem + 0x100, _ReturnAddress());
         return g_rec_mem + 0x100;
