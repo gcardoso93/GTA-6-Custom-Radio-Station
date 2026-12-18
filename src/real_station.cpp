@@ -102,6 +102,8 @@ const Check kChecks[] = {
     {0x245BA80, {0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x56,0x57,0x55,0x53}, "track start"},
     {0x4DD3330, {0x56,0x48,0x83,0xEC,0x30,0x48,0x89,0xD6,0x48,0x8D,0x54,0x24}, "sound name lookup"},
     {0x8404B0, {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x44,0x89,0xCE}, "sound prepare"},
+    {0x4E7E150, {0x56,0x48,0x83,0xEC,0x40,0x44,0x88,0x4C,0x24,0x28,0x44,0x89}, "record find by id"},
+    {0x4E66290, {0x56,0x57,0x48,0x83,0xEC,0x28,0x83,0xF9,0xFD,0x77,0x2C,0xB8}, "id to ref"},
     {0x4DD3390, {0x8D,0x42,0x02,0x83,0xF8,0x03,0x73,0x03,0x31,0xC0,0xC3,0x0F}, "record lookup"},
     {kLeafUpdateRva, {0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x83}, "leaf sound update"},
     {0x513D130, {0x44,0x0F,0xB6,0x51,0x7E,0x4C,0x8B,0x05,0x64,0x69,0xA3,0x05}, "sound slot value"},
@@ -137,7 +139,8 @@ constexpr bool kMixProbe = false;
 constexpr bool kSlotProbe = false;
 constexpr bool kOwnDecoder = true;
 constexpr bool kOwnTone = false;
-constexpr bool kTrackProbe = true;   // probe: dump Custom's track table (station +0x3B8: buckets, nodes, values, entries)
+constexpr bool kLookupTrace = true; // probe: log every record lookup of Custom's ids/refs and who called it
+constexpr bool kTrackProbe = false;  // probe: dump Custom's track table (station +0x3B8: buckets, nodes, values, entries)
 constexpr bool kOwnSongRecords = false;  // own_song1: a copied sound record in a plugin chunk -> creation failed, then a crash
 constexpr bool kOwnSong = true;     // prototype: Custom plays its own song (own sound record, song number and header), not The Vault's
 constexpr bool kRecordProbe = false; // probe: follow Custom's track record through the game's metadata (where does asset F8D come from)
@@ -2190,6 +2193,75 @@ void track_probe(uint8_t* pl)
     rd(pl + 0x80, &start, 8);
     g_log("track probe: player length %.2f start %.2f, track record %llX", len, start, (unsigned long long)trk);
 }
+// Lookup trace: which lookup functions resolve Custom's ids and refs, and from where.
+std::atomic<uint32_t> g_watch[12];
+std::atomic<int> g_watch_n{0};
+std::atomic<int> g_trace_logs{0};
+std::atomic<bool> g_trace_on{false};
+bool watched(uint32_t v)
+{
+    if (!g_trace_on.load(std::memory_order_relaxed) || v + 2 < 3) return false;
+    const int n = g_watch_n.load(std::memory_order_relaxed);
+    for (int i = 0; i < n && i < 12; ++i)
+        if (g_watch[i].load(std::memory_order_relaxed) == v) return true;
+    return false;
+}
+void watch_add(uint32_t v)
+{
+    if (v + 2 < 3 || watched(v)) return;
+    const int i = g_watch_n.load();
+    if (i >= 12) return;
+    g_watch[i] = v;
+    g_watch_n = i + 1;
+}
+void trace_log(const char* fnm, uint32_t v, const void* res, const void* ret)
+{
+    if (g_trace_logs.fetch_add(1) >= 120) return;
+    g_log("lookup trace: %s(%08X) -> %p, called from game+%llX (thread %lu)", fnm, v, res,
+          (unsigned long long)(uintptr_t(ret) - uintptr_t(g_base)), GetCurrentThreadId());
+}
+using IdRefFn = bool(__fastcall*)(uint32_t id, uint32_t* ref);
+IdRefFn o_id_ref = nullptr;
+bool __fastcall d_id_ref(uint32_t id, uint32_t* ref)
+{
+    const bool r = o_id_ref(id, ref);
+    if (watched(id)) { trace_log("id->ref 4E66290", id, reinterpret_cast<void*>(uintptr_t(r && ref ? *ref : 0xFFFFFFFFu)), _ReturnAddress()); if (r && ref) watch_add(*ref); }
+    return r;
+}
+using HashRef2Fn = void(__fastcall*)(uint32_t hash, uint32_t* ref);
+HashRef2Fn o_hash_ref2 = nullptr;
+void __fastcall d_hash_ref2(uint32_t hash, uint32_t* ref)
+{
+    o_hash_ref2(hash, ref);
+    if (watched(hash)) { trace_log("hash->ref 4DD3330", hash, reinterpret_cast<void*>(uintptr_t(*ref)), _ReturnAddress()); watch_add(*ref); }
+}
+using RefRecFn = uint8_t*(__fastcall*)(void* store, uint32_t ref);
+RefRecFn o_ref_rec = nullptr;
+uint8_t* __fastcall d_ref_rec(void* store, uint32_t ref)
+{
+    uint8_t* r = o_ref_rec(store, ref);
+    if (watched(ref)) trace_log("ref->record 4DD3390", ref, r, _ReturnAddress());
+    return r;
+}
+using IdRecFn = uint8_t*(__fastcall*)(void* store, uint32_t id, uint32_t type, uint8_t flag);
+IdRecFn o_id_rec = nullptr;
+uint8_t* __fastcall d_id_rec(void* store, uint32_t id, uint32_t type, uint8_t flag)
+{
+    uint8_t* r = o_id_rec(store, id, type, flag);
+    if (watched(id)) trace_log("id->record 4E7E150", id, r, _ReturnAddress());
+    return r;
+}
+void trace_start(uint8_t* pl)
+{
+    if (g_trace_on.load()) return;
+    const uint64_t trk = rq(pl + 0x2F8);
+    uint32_t snd = 0, nm = 0, x1c = 0;
+    if (trk) { rd(reinterpret_cast<void*>(uintptr_t(trk + 0xC)), &snd, 4); rd(reinterpret_cast<void*>(uintptr_t(trk + 8)), &nm, 4); rd(reinterpret_cast<void*>(uintptr_t(trk + 0x1C)), &x1c, 4); }
+    watch_add(snd); watch_add(nm); watch_add(x1c);
+    watch_add(snd - 1); watch_add(snd - 2);   // the show's list and show ids sit just before (00217A94/95)
+    g_trace_on = true;
+    g_log("lookup trace: watching Custom's ids %08X %08X %08X %08X %08X (and the refs they resolve to)", snd, nm, x1c, snd - 1, snd - 2);
+}
 uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7,
                                   uint64_t a8)
 {
@@ -2225,6 +2297,7 @@ uint64_t __fastcall d_track_start(void* player, uint64_t a2, uint64_t a3, uint64
     }
     if (custom && kRecordProbe) record_probe(pl);
     if (custom && kTrackProbe) track_probe(pl);
+    if (custom && kLookupTrace) trace_start(pl);
     if (custom && kOwnSong) {
         own_song_prepare(uint32_t(a2));
         if (g_own_ready.load() && kOwnSongRecords) {
@@ -2575,6 +2648,18 @@ bool real_station_install(LogFn L, bool long_show, bool full_volume)
             L("own decoder: could not hook the block cache (Custom's song is read from disk as before)");
         else
             L("own decoder: Custom's song blocks come from the plugin");
+    }
+    if (kOwnDecoder && kLookupTrace) {
+        struct H { uintptr_t rva; void* d; void** o; const char* n; } hs[] = {
+            {0x4E66290, (void*)&d_id_ref, (void**)&o_id_ref, "id->ref"},
+            {0x4DD3330, (void*)&d_hash_ref2, (void**)&o_hash_ref2, "hash->ref"},
+            {0x4DD3390, (void*)&d_ref_rec, (void**)&o_ref_rec, "ref->record"},
+            {0x4E7E150, (void*)&d_id_rec, (void**)&o_id_rec, "id->record"}};
+        for (auto& h : hs) {
+            void* t = g_base + h.rva;
+            if (MH_CreateHook(t, h.d, h.o) != MH_OK || MH_EnableHook(t) != MH_OK) L("lookup trace: could not hook %s", h.n);
+        }
+        L("lookup trace: PROBE: logging the lookups of Custom's ids at its first track start");
     }
     if (kOwnDecoder && kOwnSong && !kOwnSongRecords) {
         void* pp = g_base + 0x8404B0;
