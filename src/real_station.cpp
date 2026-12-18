@@ -96,6 +96,7 @@ const Check kChecks[] = {
     {kApplyReqRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x28,0xF6,0x82,0x8F,0x00}, "sound request apply"},
     {kVoiceStartRva, {0x56,0x57,0x55,0x53,0x48,0x83,0xEC,0x68,0x8B,0x81,0x14,0x01}, "voice start"},
     {kLeafUpdateRva, {0x41,0x57,0x41,0x56,0x41,0x54,0x56,0x57,0x55,0x53,0x48,0x83}, "leaf sound update"},
+    {0x513D130, {0x44,0x0F,0xB6,0x51,0x7E,0x4C,0x8B,0x05,0x64,0x69,0xA3,0x05}, "sound slot value"},
     {kTvAttachRet1 - 5, {0xE8,0xCE,0x02,0x00,0x00,0x41,0x80,0x64,0x24,0x3C,0xFD,0x48}, "TV attach call 1"},
     {kTvAttachRet2 - 5, {0xE8,0x69,0x00,0x00,0x00,0x80,0xA6,0x54,0x01,0x00,0x00,0xFD}, "TV attach call 2"},
 };
@@ -1354,8 +1355,17 @@ void real_station_custom_stream(uint32_t sid)
 namespace {
 using LeafUpdateFn = uint64_t(__fastcall*)(void* leaf, void* a2, void* a3, void* a4);
 LeafUpdateFn o_leaf = nullptr;
+constexpr bool kForce4F = true;   // our stream's leaf gets the flag a song's parent sets (settings+0x4F = 1)
+using SoundDwordFn = uint32_t(__fastcall*)(void* sound);   // 513D130: the value sent with voice parameter 0x0CCD73F9
 uint64_t __fastcall d_leaf(void* leaf, void* a2, void* a3, void* a4)
 {
+    if (kForce4F && a3) {
+        for (MixLeaf& m : g_ml)
+            if (m.s.load(std::memory_order_relaxed) == leaf) {
+                if (m.ours) static_cast<uint8_t*>(a3)[0x4F] = 1;
+                break;
+            }
+    }
     const uint64_t r = o_leaf(leaf, a2, a3, a4);
     for (MixLeaf& m : g_ml) {
         if (m.s.load(std::memory_order_relaxed) != leaf) continue;
@@ -1371,6 +1381,8 @@ uint64_t __fastcall d_leaf(void* leaf, void* a2, void* a3, void* a4)
         memcpy(&w22c, f + 0x14, 2); memcpy(&w22e, f + 0x16, 2); memcpy(&w230, f + 0x18, 2);
         uint8_t fl[6] = {};
         rd(l + 0x239, fl, 6);
+        g_log("mix: %s leaf %p settings+4F %u value %08X", m.ours ? "OURS" : "song", leaf,
+              a3 ? static_cast<uint8_t*>(a3)[0x4F] : 0xFFu, fn<SoundDwordFn>(0x513D130)(leaf));
         g_log("mix: %s leaf %p route %02X age %lu ms: ret %llu, 21C %04X 21E %04X 220 %04X 22C %04X 22E %04X 230 %04X, "
               "239..23E %02X %02X %02X %02X %02X %02X", m.ours ? "OURS" : "song", leaf, m.route, age,
               (unsigned long long)r, w21c, w21e, w220, w22c, w22e, w230, fl[0], fl[1], fl[2], fl[3], fl[4], fl[5]);
